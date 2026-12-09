@@ -610,6 +610,52 @@ function M.build_rows(all_wts, opts)
 		end
 	end
 
+	-- 1.5. FREQUENT / HARPOON section (top 1..5 visited or locally pinned workspaces)
+	local frequent_wts = type(opts.frequent_wts) == "table" and opts.frequent_wts or {}
+	local local_pins = type(opts.local_pins) == "table" and opts.local_pins or {}
+	if #frequent_wts > 0 then
+		local freq_statuses = {}
+		for _, fwt in ipairs(frequent_wts) do
+			table.insert(freq_statuses, get_rolled(fwt))
+		end
+		local freq_sec_status = M.rollup_status(nil, freq_statuses)
+		local sec_id = "sec:frequent"
+		local sec_col = is_collapsed(sec_id, false)
+		table.insert(rows, {
+			id = sec_id,
+			kind = "section",
+			label = string.format("⭐ FREQUENT (%d)", #frequent_wts),
+			depth = 0,
+			prefix = "",
+			has_children = true,
+			collapsed = sec_col,
+			status = freq_sec_status,
+		})
+		if not sec_col then
+			for idx, fwt in ipairs(frequent_wts) do
+				local fid = cli.wt_id(fwt)
+				local is_bot = is_bot_root(fwt)
+				local pin_mark = local_pins[fid] and " ★" or ""
+				table.insert(rows, {
+					id = "fav:" .. fid,
+					kind = is_bot and "bot" or "worktree",
+					label = string.format("[%d] %s%s", idx, pinned_display_name(fwt), pin_mark),
+					depth = 1,
+					prefix = "  ",
+					has_children = false,
+					collapsed = false,
+					status = get_rolled(fwt),
+					wt = fwt,
+					bot_name = fwt.bot,
+					slot = idx,
+					is_current = current_wt_id ~= nil and fid == current_wt_id,
+					is_gui_active = active_gui_ws_id ~= nil and fid == active_gui_ws_id,
+					parent_id = sec_id,
+				})
+			end
+		end
+	end
+
 	-- 2. PINNED section
 	if #pinned > 0 then
 		table.sort(pinned, function(a, b)

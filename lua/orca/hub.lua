@@ -6,6 +6,7 @@ local mrs_mod = require("orca.mrs")
 local bot_mod = require("orca.bot")
 local files_mod = require("orca.files")
 local tree_mod = require("orca.tree")
+local mru_mod = require("orca.mru")
 local sidebar_mod = require("orca.sidebar")
 local notify_mod = require("orca.notify")
 
@@ -323,6 +324,7 @@ local function open_help_float(tab_id)
 		"- `]n` / `[n` — Jump cursor to next / previous needs-you row",
 		"- `<CR>` — Load selected worktree / bot into Tab `3 Chat` + inline reply (stays in `:Orca`), or toggle fold on section/repo",
 		"- `e` — Open worktree in a full 3-pane code tab (`[Orca Sidebar | Dir Tree 50% | Live Chat 50%]`)",
+		"- `P` — Pin / unpin hovered workspace in `⭐ FREQUENT` (`<leader>o1`..`5` instant jump)",
 		"- `m` — Reply to selected bot / worktree's active agent (multi-line composer)",
 		"- `l` / `h` / `za` — Expand / collapse node (or jump to parent / detail pane)",
 		"- `W` — Collapse or expand the `WORKSPACES` section",
@@ -1001,11 +1003,21 @@ function M.open(opts)
 			return
 		end
 		local cur_id = state.current_wt and cli.wt_id(state.current_wt) or nil
+		local freq_wts = mru_mod.top_workspaces(state.all_wts, 5)
+		local local_pins = {}
+		for _, fwt in ipairs(freq_wts) do
+			local fid = cli.wt_id(fwt)
+			if mru_mod.is_pinned(fid) then
+				local_pins[fid] = true
+			end
+		end
 		local rows, global_status = tree_mod.build_rows(state.all_wts, {
 			collapsed = state.collapsed,
 			bot_needs = state.bot_needs,
 			live_agents = live_state.agents,
 			live_ws_statuses = live_state.workspace_statuses,
+			frequent_wts = freq_wts,
+			local_pins = local_pins,
 			current_wt_id = cur_id,
 			active_gui_ws_id = live_state.active_gui_ws_id,
 		})
@@ -3153,6 +3165,7 @@ function M.open(opts)
 			if row.kind == "section" or row.kind == "repo" then
 				toggle_fold(row)
 			elseif row.kind == "worktree" and row.wt then
+				mru_mod.record_visit(row.wt)
 				select_tree_node(row)
 				local best = tree_mod.pick_best_agent(row.wt, live_state.agents)
 				if best and best.session_id then
@@ -3166,6 +3179,9 @@ function M.open(opts)
 					vim.api.nvim_set_current_win(win)
 				end
 			elseif row.kind == "bot" then
+				if row.wt then
+					mru_mod.record_visit(row.wt)
+				end
 				select_tree_node(row)
 				if row.has_children then
 					toggle_fold(row)
@@ -3239,6 +3255,14 @@ function M.open(opts)
 			local row = current_tree_row()
 			if row and row.wt then
 				require("orca").open_worktree(row.wt, row.label)
+			end
+		end, tmap)
+		vim.keymap.set("n", "P", function()
+			local row = current_tree_row()
+			if row and row.wt then
+				local pinned = mru_mod.toggle_pin(row.wt)
+				cli.notify((pinned and "Pinned " or "Unpinned ") .. (row.wt.displayName or row.label) .. " in ⭐ FREQUENT")
+				render_tree()
 			end
 		end, tmap)
 		vim.keymap.set("n", "m", function()

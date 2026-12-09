@@ -14,10 +14,15 @@ local files = require("orca.files")
 local items_mod = require("orca.items")
 local hub = require("orca.hub")
 local tree_mod = require("orca.tree")
+local mru_mod = require("orca.mru")
 local notify_mod = require("orca.notify")
 local comments = require("orca.comments")
 local health = require("orca.health")
 local orca = require("orca")
+
+-- Keep test MRU writes isolated from user state
+mru_mod._set_store_path(vim.fn.tempname() .. "_orca_test_mru.json")
+mru_mod.reset()
 
 local passed = 0
 local failed = 0
@@ -1869,6 +1874,56 @@ test("chat resolves file:// URIs, path:line refs, and MR URLs at cursor and open
 	eq(cli.normalize_path(vim.api.nvim_buf_get_name(0)), cli.normalize_path(f2))
 	eq(vim.api.nvim_win_get_cursor(0)[1], 4)
 	vim.cmd.tabclose()
+end)
+
+test("mru tracks workspace frecency/pins, persists to state, and powers FREQUENT sidebar and OrcaTabs slots", function()
+	local mru = require("orca.mru")
+	local dir = make_tmp_dir("mru_store")
+	mru._set_store_path(dir .. "/mru.json")
+	mru.reset()
+
+	local w1 = { worktreeId = "wt-one", workspaceKind = "git", repo = "acme", displayName = "one", path = dir .. "/one" }
+	local w2 = { worktreeId = "wt-two", workspaceKind = "git", repo = "acme", displayName = "two", path = dir .. "/two" }
+	local w3 = { worktreeId = "wt-three", workspaceKind = "git", repo = "acme", displayName = "three", path = dir .. "/three" }
+	local all = { w1, w2, w3 }
+
+	-- Record 3 visits to w2, 1 visit to w1 -> w2 ranks #1, w1 ranks #2
+	mru.record_visit(w1)
+	mru.record_visit(w2)
+	mru.record_visit(w2)
+	mru.record_visit(w2)
+	local top = mru.top_workspaces(all, 5)
+	eq(#top, 2)
+	eq(top[1].worktreeId, "wt-two")
+	eq(top[2].worktreeId, "wt-one")
+
+	-- Pinning w3 puts w3 into slot [1] ahead of unpinned w2 & w1, and persists across reload
+	eq(mru.toggle_pin(w3), true)
+	eq(mru.is_pinned(w3), true)
+	mru._set_store_path(dir .. "/mru.json") -- force reload from disk
+	local reloaded = mru.top_workspaces(all, 5)
+	eq(reloaded[1].worktreeId, "wt-three")
+	eq(reloaded[2].worktreeId, "wt-two")
+	eq(reloaded[3].worktreeId, "wt-one")
+
+	-- Tree renders ⭐ FREQUENT section with [1]..[3] slots
+	local rows = tree_mod.build_rows(all, {
+		frequent_wts = reloaded,
+		local_pins = { ["wt-three"] = true },
+	})
+	local fav_labels = {}
+	for _, r in ipairs(rows) do
+		if vim.startswith(r.id, "fav:") then
+			table.insert(fav_labels, r.label)
+		end
+	end
+	eq(#fav_labels, 3)
+	contains(fav_labels[1], "[1]")
+	contains(fav_labels[1], "three")
+	contains(fav_labels[2], "[2]")
+	contains(fav_labels[2], "two")
+
+	mru.reset()
 end)
 
 -- Cleanup temp directories

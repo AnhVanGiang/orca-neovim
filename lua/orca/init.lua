@@ -8,6 +8,7 @@ local files = require("orca.files")
 local comments = require("orca.comments")
 local notify = require("orca.notify")
 local tree = require("orca.tree")
+local mru = require("orca.mru")
 local sidebar = require("orca.sidebar")
 local hub = require("orca.hub")
 
@@ -86,6 +87,7 @@ local DEFAULT_CONFIG = {
 		comment_add = "n",
 		comment_list = "N",
 		comment_send = "s",
+		frequent_slots = 5, -- binds <prefix>1 .. <prefix>5 for Harpoon-style frequent/pinned workspace jumps (set 0 to disable)
 	},
 }
 
@@ -358,6 +360,9 @@ function M.open_worktree_tab(wt, display_name, opts)
 		cli.notify("No filesystem path for " .. tostring(display_name), vim.log.levels.WARN)
 		return
 	end
+	if type(wt) == "table" and cli.wt_id(wt) ~= "" then
+		mru.record_visit(wt)
+	end
 	local target = cli.normalize_path(path)
 	local hub_tab = hub.get_tabpage and hub.get_tabpage() or nil
 	local want_dock = opts.open_chat ~= false
@@ -473,6 +478,29 @@ end
 
 function M.toggle_chat_dock(opts)
 	return chat.toggle_dock(opts)
+end
+
+--- Jump directly to Frequent/Pinned workspace slot 1..5 (`<leader>o1`..`<leader>o5`).
+function M.jump_frequent(slot)
+	local idx = tonumber(slot)
+	if not idx or idx < 1 then
+		return
+	end
+	cli.list_workspaces(function(raw)
+		local top = mru.top_workspaces(raw or {}, math.max(5, idx))
+		local wt = top[idx]
+		if not wt then
+			cli.notify(string.format("No workspace in ⭐ FREQUENT slot [%d] yet (press P in sidebar to pin)", idx), vim.log.levels.INFO)
+			return
+		end
+		local label = wt.displayName or wt.bot or cli.short_branch(wt.branch) or cli.repo_label(wt)
+		if cli.is_folder_workspace(wt) and type(wt.bot) == "string" and wt.bot ~= "" then
+			mru.record_visit(wt)
+			M.open_hub("chat", { bot_name = wt.bot })
+		else
+			M.open_worktree(wt, label)
+		end
+	end, { silent = true })
 end
 
 function M.launch_agent(opts)
@@ -849,16 +877,23 @@ function M.build_tab_switch_items(raw_wts)
 		end
 	end
 
-	-- 3. Remaining Orca workspaces (not currently open in a worktree tab), ordered by live urgency
+	-- 3. Remaining Orca workspaces (not currently open in a worktree tab), frequent/pinned first then urgency
+	local slot_map = mru.slot_map(visible_wts, 5)
 	local unopened = {}
 	for _, wt in ipairs(visible_wts) do
 		local id = cli.wt_id(wt)
 		if not open_wt_ids[id] and type(wt.path) == "string" and wt.path ~= "" then
 			local st = tree.evaluate_worktree_status(wt, live.agents, wt.bot and bot_needs[wt.bot] or 0, live.workspace_statuses)
-			table.insert(unopened, { wt = wt, status = st })
+			table.insert(unopened, { wt = wt, status = st, slot = slot_map[id] })
 		end
 	end
 	table.sort(unopened, function(a, b)
+		if (a.slot ~= nil) ~= (b.slot ~= nil) then
+			return a.slot ~= nil
+		end
+		if a.slot and b.slot and a.slot ~= b.slot then
+			return a.slot < b.slot
+		end
 		if (a.status.rank or 0) ~= (b.status.rank or 0) then
 			return (a.status.rank or 0) > (b.status.rank or 0)
 		end
@@ -873,18 +908,28 @@ function M.build_tab_switch_items(raw_wts)
 		local name = wt.displayName or cli.short_branch(wt.branch) or vim.fs.basename(wt.path)
 		local branch = cli.short_branch(wt.branch)
 		local is_active = (st.rank or 0) >= (tree.STATUS_RANK.active or 2)
+		local tag = entry.slot and string.format("⭐[%d]", entry.slot) or (is_active and "[active]" or "[sleep]")
 		table.insert(items_list, {
 			kind = "worktree",
 			wt = wt,
+			slot = entry.slot,
 			is_current = false,
-			tag = is_active and "[active]" or "[sleep]",
+			tag = tag,
 			glyph = style.glyph,
 			glyph_hl = style.hl,
 			repo = repo,
 			name = name,
 			branch = branch,
 			detail = "",
-			text = table.concat({ is_active and "active" or "sleeping", repo, name, branch, wt.bot or "", wt.path or "" }, " "),
+			text = table.concat({
+				entry.slot and ("frequent " .. tostring(entry.slot)) or "",
+				is_active and "active" or "sleeping",
+				repo,
+				name,
+				branch,
+				wt.bot or "",
+				wt.path or "",
+			}, " "),
 			preview = { text = build_worktree_preview(wt) },
 		})
 	end
@@ -900,7 +945,7 @@ function M.pick_tabs(opts)
 	local function show_picker(raw_wts)
 		tree.ensure_highlights()
 		local list = M.build_tab_switch_items(raw_wts)
-		local title = "Orca Quick Switch · <CR> jump · <C-x> close tab · <C-g> Orca GUI · <C-r> refresh"
+		local title = "Orca Quick Switch · <CR> jump · <C-p> pin · <C-x> close tab · <C-g> Orca GUI · <C-r> refresh"
 
 		local function jump_to(item)
 			if not item then
@@ -925,7 +970,7 @@ function M.pick_tabs(opts)
 					local ret = {}
 					table.insert(ret, { item.is_current and "* " or "  ", item.is_current and "DiagnosticOk" or "Comment" })
 					table.insert(ret, { item.glyph .. " ", item.glyph_hl or "Normal" })
-					local tag_hl = item.kind == "hub" and "Special"
+					local tag_hl = (item.kind == "hub" or item.slot ~= nil) and "Special"
 						or (item.kind == "open_tab" and (item.is_diff and "DiagnosticWarn" or "DiagnosticInfo") or "Comment")
 					table.insert(ret, { string.format("%-9s ", item.tag or ""), tag_hl })
 					table.insert(ret, { item.repo, item.kind == "hub" and "Special" or "Directory" })
@@ -944,6 +989,15 @@ function M.pick_tabs(opts)
 					jump_to(item)
 				end,
 				actions = {
+					pin_workspace = function(picker, item)
+						if not item or not item.wt then
+							return
+						end
+						local pinned = mru.toggle_pin(item.wt)
+						cli.notify((pinned and "Pinned " or "Unpinned ") .. (item.name or "workspace") .. " in ⭐ FREQUENT")
+						picker:close()
+						M.pick_tabs({ force = false })
+					end,
 					close_tab = function(picker, item)
 						if not item or not item.tabpage or not vim.api.nvim_tabpage_is_valid(item.tabpage) then
 							return
@@ -971,6 +1025,7 @@ function M.pick_tabs(opts)
 				win = {
 					input = {
 						keys = {
+							["<C-p>"] = { "pin_workspace", mode = { "i", "n" } },
 							["<C-x>"] = { "close_tab", mode = { "i", "n" } },
 							["<C-g>"] = { "open_gui", mode = { "i", "n" } },
 							["<C-r>"] = { "refresh_tabs", mode = { "i", "n" } },
@@ -1574,6 +1629,12 @@ local function register_keymaps(km)
 	bind("n", km.comment_send, function()
 		M.send_comments()
 	end, "Orca: Send batched review comments")
+	local slots = tonumber(km.frequent_slots) or 0
+	for slot = 1, math.min(9, slots) do
+		bind("n", tostring(slot), function()
+			M.jump_frequent(slot)
+		end, string.format("Orca: Jump to ⭐ FREQUENT workspace [%d]", slot))
+	end
 end
 
 function M.setup(opts)

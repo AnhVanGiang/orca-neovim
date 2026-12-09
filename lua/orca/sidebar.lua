@@ -1,5 +1,6 @@
 local cli = require("orca.cli")
 local tree_mod = require("orca.tree")
+local mru_mod = require("orca.mru")
 local items_mod = require("orca.items")
 
 local M = {}
@@ -145,11 +146,21 @@ function M.open(opts)
 			hovered_id = state.row_map[cur_line].id
 		end
 
+		local freq_wts = mru_mod.top_workspaces(state.all_wts, 5)
+		local local_pins = {}
+		for _, fwt in ipairs(freq_wts) do
+			local fid = cli.wt_id(fwt)
+			if mru_mod.is_pinned(fid) then
+				local_pins[fid] = true
+			end
+		end
 		local rows, global_status = tree_mod.build_rows(state.all_wts, {
 			collapsed = tree_mod.shared_collapsed,
 			bot_needs = items_mod.bot_needs_counts,
 			live_agents = live.agents,
 			live_ws_statuses = live.workspace_statuses,
+			frequent_wts = freq_wts,
+			local_pins = local_pins,
 			current_wt_id = cur_id,
 			active_gui_ws_id = live.active_gui_ws_id,
 		})
@@ -298,6 +309,19 @@ function M.open(opts)
 		tree_mod.shared_collapsed["sec:workspaces"] = not cur
 		render()
 	end, m)
+	vim.keymap.set("n", "P", function()
+		local row = current_row()
+		if row and row.wt then
+			local pinned = mru_mod.toggle_pin(row.wt)
+			cli.notify((pinned and "Pinned " or "Unpinned ") .. (row.wt.displayName or row.label) .. " in ⭐ FREQUENT")
+			render()
+		end
+	end, m)
+	for slot = 1, 5 do
+		vim.keymap.set("n", tostring(slot), function()
+			require("orca").jump_frequent(slot)
+		end, m)
+	end
 	vim.keymap.set("n", "za", function()
 		toggle_fold(current_row(), nil)
 	end, m)
