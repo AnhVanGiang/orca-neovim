@@ -1086,12 +1086,18 @@ function M.open_dock(opts)
 		return is_alive() and vim.api.nvim_win_get_tabpage(win) == vim.api.nvim_get_current_tabpage()
 	end
 
+	local input_box = nil
+
 	local function close()
 		state.closed = true
 		stop_poll()
 		cancel_wait()
 		if dock_by_tab[tabpage] and dock_by_tab[tabpage].buf == buf then
 			dock_by_tab[tabpage] = nil
+		end
+		if input_box then
+			pcall(input_box.close)
+			input_box = nil
 		end
 		if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == buf then
 			pcall(vim.api.nvim_win_close, win, true)
@@ -1117,7 +1123,10 @@ function M.open_dock(opts)
 			.. esc_wb(lbl)
 			.. st_hl
 			.. esc_wb(st_txt)
-			.. "%<%#WinBar#%=%#Comment# m:reply · /:switch · q:close "
+			.. "%<%#WinBar#%=%#Comment# i:reply · /:switch · q:close "
+		if input_box and input_box.is_alive() then
+			input_box.set_label(lbl)
+		end
 	end
 
 	local function write_lines(lines, force_bottom)
@@ -1306,9 +1315,70 @@ function M.open_dock(opts)
 		end)
 	end
 
-	local function reply_prompt()
+	local function submit_reply_text(input)
+		if not is_alive() then
+			return
+		end
 		local tgt = state.target
 		if not tgt then
+			cli.notify("No active agent session selected — press / to pick one", vim.log.levels.WARN)
+			return
+		end
+		if tgt.kind == "terminal" and tgt.terminal_handle then
+			M.send_to_terminal(tgt.terminal_handle, tgt.label or "Agent", input, true)
+			state.grace_polls = 6
+			start_poll()
+			vim.defer_fn(function()
+				if is_alive() then
+					fetch_and_render(false, true)
+				end
+			end, 400)
+			return
+		end
+		if not tgt.session_id then
+			cli.notify("Cannot send to this session directly — press O to open in Orca GUI", vim.log.levels.WARN)
+			return
+		end
+		M.send_to_session(tgt.session_id, tgt.label or "Agent", input, function(ok, req_id)
+			if not is_alive() or not ok then
+				return
+			end
+			state.grace_polls = 8
+			start_poll()
+			fetch_and_render(false, true)
+			cancel_wait()
+			state.active_wait = M.wait_request(req_id, function()
+				state.active_wait = nil
+				if not is_alive() then
+					return
+				end
+				state.grace_polls = 0
+				fetch_and_render(false, true)
+			end)
+		end)
+	end
+
+	local function ensure_input_box(focus_insert)
+		if input_box and input_box.is_alive() then
+			if focus_insert then
+				input_box.focus(true)
+			end
+			return input_box
+		end
+		local input_uri = "orca://chat-input/" .. (wt_id ~= "" and wt_id:gsub("[^%w%-%._:]", "_") or tostring(tabpage))
+		input_box = cli.open_inline_input(win, {
+			name = input_uri,
+			height = 4,
+			label = (state.target and state.target.label) or opts.label or "Agent",
+			focus = focus_insert == true,
+			on_submit = submit_reply_text,
+			on_close = close,
+		})
+		return input_box
+	end
+
+	local function focus_reply()
+		if not state.target then
 			pick_workspace_session(state.wt, function(picked)
 				if not is_alive() then
 					return
@@ -1317,56 +1387,27 @@ function M.open_dock(opts)
 				state.target = picked
 				state.last_sig = ""
 				fetch_and_render(false, true)
+				ensure_input_box(true)
 			end)
 			return
 		end
-		cli.open_composer({
-			title = "Reply to " .. (tgt.label or "Agent"),
-			footer = "<C-s>: send · <Esc>/q: cancel",
-			on_submit = function(input)
-				if not is_alive() then
-					return
-				end
-				if tgt.kind == "terminal" and tgt.terminal_handle then
-					M.send_to_terminal(tgt.terminal_handle, tgt.label or "Agent", input, true)
-					state.grace_polls = 6
-					start_poll()
-					vim.defer_fn(function()
-						if is_alive() then
-							fetch_and_render(false, true)
-						end
-					end, 400)
-					return
-				end
-				if not tgt.session_id then
-					cli.notify("Cannot send to this session directly — press O to open in Orca GUI", vim.log.levels.WARN)
-					return
-				end
-				M.send_to_session(tgt.session_id, tgt.label or "Agent", input, function(ok, req_id)
-					if not is_alive() or not ok then
-						return
-					end
-					state.grace_polls = 8
-					start_poll()
-					fetch_and_render(false, true)
-					cancel_wait()
-					state.active_wait = M.wait_request(req_id, function()
-						state.active_wait = nil
-						if not is_alive() then
-							return
-						end
-						state.grace_polls = 0
-						fetch_and_render(false, true)
-					end)
-				end)
-			end,
-		})
+		ensure_input_box(true)
+	end
+
+	-- Dock the persistent inline reply box directly below the transcript (no floating pane)
+	ensure_input_box(false)
+	if not opts.focus and anchor_win and vim.api.nvim_win_is_valid(anchor_win) then
+		vim.api.nvim_set_current_win(anchor_win)
+	elseif opts.focus and input_box and input_box.is_alive() then
+		input_box.focus(false)
 	end
 
 	local m = { buffer = buf, nowait = true, silent = true }
 	vim.keymap.set("n", "q", close, m)
-	vim.keymap.set("n", "m", reply_prompt, m)
-	vim.keymap.set("n", "i", reply_prompt, m)
+	vim.keymap.set("n", "m", focus_reply, m)
+	vim.keymap.set("n", "i", focus_reply, m)
+	vim.keymap.set("n", "a", focus_reply, m)
+	vim.keymap.set("n", "<C-j>", focus_reply, m)
 	vim.keymap.set("n", "R", function()
 		fetch_and_render(false, false)
 	end, m)
@@ -1431,6 +1472,10 @@ function M.open_dock(opts)
 			state.closed = true
 			stop_poll()
 			cancel_wait()
+			if input_box then
+				pcall(input_box.close)
+				input_box = nil
+			end
 			if dock_by_tab[tabpage] and dock_by_tab[tabpage].buf == buf then
 				dock_by_tab[tabpage] = nil
 			end
@@ -1441,6 +1486,9 @@ function M.open_dock(opts)
 	local handle = {
 		buf = buf,
 		win = win,
+		get_input_box = function()
+			return input_box
+		end,
 		tabpage = tabpage,
 		wt_id = wt_id,
 		is_alive = is_alive,

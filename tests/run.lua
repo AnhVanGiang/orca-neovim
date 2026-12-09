@@ -1345,6 +1345,7 @@ test("open_worktree_tab opens :tcd tab with right-side docked workspace chat and
 			},
 		}, nil)
 	end
+	local sent_messages = {}
 	cli.run = function(args, cb)
 		if args[1] == "agent" and args[2] == "read" and args[3] == "orca_session_id:sess-chat-1" then
 			cb({
@@ -1354,6 +1355,10 @@ test("open_worktree_tab opens :tcd tab with right-side docked workspace chat and
 					{ kind = "message", role = "assistant", text = "All tests pass!" },
 				},
 			}, nil)
+			return
+		elseif args[1] == "agent" and args[2] == "send" then
+			table.insert(sent_messages, table.concat(args, " "))
+			cb({ requestId = "req-1" }, nil)
 			return
 		end
 		cb({}, nil)
@@ -1369,24 +1374,38 @@ test("open_worktree_tab opens :tcd tab with right-side docked workspace chat and
 	}
 	orca.open_worktree_tab(wt, "demo-wt")
 
-	-- Tab is :tcd'd to worktree and has 2 windows: left code editor (focused) + right markdown chat dock
+	-- Tab is :tcd'd to worktree and has 3 windows: left code editor + right transcript + right bottom inline input box
 	eq(cli.normalize_path(vim.fn.getcwd()), cli.normalize_path(dir))
 	local wins = vim.api.nvim_tabpage_list_wins(0)
-	eq(#wins, 2)
-	local dock_buf = nil
+	eq(#wins, 3)
+	local dock_buf, input_buf, input_win = nil, nil, nil
 	for _, w in ipairs(wins) do
 		local b = vim.api.nvim_win_get_buf(w)
-		if vim.startswith(vim.api.nvim_buf_get_name(b), "orca://chat/") then
+		local name = vim.api.nvim_buf_get_name(b)
+		if vim.startswith(name, "orca://chat/") then
 			dock_buf = b
+		elseif vim.startswith(name, "orca://chat-input/") then
+			input_buf = b
+			input_win = w
 		end
 	end
 	ok(dock_buf ~= nil, "expected docked right-side orca://chat buffer")
+	ok(input_buf ~= nil, "expected docked inline orca://chat-input buffer below transcript")
 	eq(vim.bo[dock_buf].filetype, "markdown")
+	eq(vim.bo[input_buf].filetype, "orca-input")
+	eq(vim.b[input_buf].completion, false)
 	local chat_text = table.concat(vim.api.nvim_buf_get_lines(dock_buf, 0, -1, false), "\n")
 	contains(chat_text, "Hello agent")
 	contains(chat_text, "All tests pass!")
 
-	-- Toggling chat dock closes it cleanly, leaving only the code window
+	-- Submitting directly in the inline reply box sends message and clears input (no floating window)
+	vim.api.nvim_set_current_win(input_win)
+	vim.api.nvim_buf_set_lines(input_buf, 0, -1, false, { "Please add a unit test" })
+	vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "x", false)
+	contains(sent_messages[1], "Please add a unit test")
+	eq(vim.api.nvim_buf_get_lines(input_buf, 0, -1, false), { "" })
+
+	-- Toggling chat dock closes BOTH transcript and inline input box cleanly
 	eq(orca.toggle_chat_dock(), false)
 	eq(#vim.api.nvim_tabpage_list_wins(0), 1)
 

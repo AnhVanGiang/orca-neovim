@@ -488,14 +488,198 @@ function M.open_float(opts)
 	return buf, win, close
 end
 
---- Open a centered multi-line markdown composer float (<C-s> submits, q/<Esc> cancels).
-function M.open_composer(opts)
-	opts = opts or {}
-	local buf = vim.api.nvim_create_buf(false, true)
+--- Configure a scratch prompt/reply buffer so completion engines (`blink.cmp`, `nvim-cmp`, LSP,
+--- `obsidian.nvim`, etc.) do not pop up noisy autocomplete suggestions while typing messages.
+function M.configure_input_buffer(buf, ft)
 	vim.bo[buf].buftype = "nofile"
 	vim.bo[buf].bufhidden = "wipe"
 	vim.bo[buf].swapfile = false
-	vim.bo[buf].filetype = opts.ft or "markdown"
+	vim.bo[buf].buflisted = false
+	vim.bo[buf].filetype = ft or "orca-input"
+	vim.bo[buf].omnifunc = ""
+	vim.bo[buf].completefunc = ""
+	vim.b[buf].completion = false
+	vim.b[buf].barbecue_entries = nil
+	pcall(function()
+		local ok, cmp = pcall(require, "cmp")
+		if ok and cmp and cmp.setup and cmp.setup.buffer then
+			cmp.setup.buffer({ enabled = false })
+		end
+	end)
+end
+
+--- Open a docked inline reply box directly below `parent_win` (no floating pane, zero autocomplete popups).
+--- `<CR>` (Insert & Normal) and `<C-s>` submit; `<C-j>` / `<S-CR>` insert a newline; `<C-k>` focuses transcript.
+function M.open_inline_input(parent_win, opts)
+	opts = opts or {}
+	if not parent_win or not vim.api.nvim_win_is_valid(parent_win) then
+		return nil
+	end
+
+	local buf = vim.api.nvim_create_buf(false, true)
+	M.configure_input_buffer(buf, "orca-input")
+	if type(opts.name) == "string" and opts.name ~= "" then
+		pcall(vim.api.nvim_buf_set_name, buf, opts.name)
+	end
+
+	local height = math.max(3, math.min(8, tonumber(opts.height) or 4))
+	local ok_win, win = pcall(vim.api.nvim_open_win, buf, opts.focus == true, {
+		split = "below",
+		win = parent_win,
+		height = height,
+	})
+	if not ok_win or not win then
+		pcall(vim.api.nvim_buf_delete, buf, { force = true })
+		return nil
+	end
+
+	vim.wo[win].wrap = true
+	vim.wo[win].linebreak = true
+	vim.wo[win].number = false
+	vim.wo[win].relativenumber = false
+	vim.wo[win].signcolumn = "no"
+	vim.wo[win].foldcolumn = "0"
+	vim.wo[win].cursorline = false
+	vim.wo[win].winfixheight = true
+	pcall(function()
+		vim.wo[win].winfixbuf = true
+	end)
+	pcall(function()
+		vim.wo[win].statuscolumn = "%{v:lnum==1?' ▸ ':'   '}"
+	end)
+
+	local function esc_wb(s)
+		return (tostring(s or ""):gsub("%%", "%%%%"))
+	end
+
+	local current_label = opts.label or "Agent"
+
+	local function is_alive()
+		return vim.api.nvim_buf_is_valid(buf)
+			and vim.api.nvim_win_is_valid(win)
+			and vim.api.nvim_win_get_buf(win) == buf
+	end
+
+	local function set_label(lbl)
+		current_label = lbl or "Agent"
+		if not is_alive() then
+			return
+		end
+		vim.wo[win].winbar = "%#OrcaBrand# ▸ Reply %#WinBar# "
+			.. esc_wb(current_label)
+			.. "%<%#WinBar#%=%#Comment# <CR>:send · <C-j>:nl · <C-k>:chat "
+	end
+
+	local function close()
+		if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == buf then
+			if vim.api.nvim_get_current_win() == win then
+				vim.cmd("stopinsert")
+			end
+			pcall(vim.api.nvim_win_close, win, true)
+		end
+		if vim.api.nvim_buf_is_valid(buf) then
+			pcall(vim.api.nvim_buf_delete, buf, { force = true })
+		end
+	end
+
+	local function focus(enter_insert)
+		if not is_alive() then
+			return
+		end
+		vim.api.nvim_set_current_win(win)
+		if enter_insert ~= false and #vim.api.nvim_list_uis() > 0 then
+			vim.cmd("startinsert!")
+		end
+	end
+
+	local function clear()
+		if not vim.api.nvim_buf_is_valid(buf) then
+			return
+		end
+		vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "" })
+		if is_alive() then
+			pcall(vim.api.nvim_win_set_cursor, win, { 1, 0 })
+		end
+	end
+
+	local function submit()
+		if not vim.api.nvim_buf_is_valid(buf) then
+			return
+		end
+		local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+		local text = vim.trim(table.concat(lines, "\n"))
+		if text == "" then
+			return
+		end
+		clear()
+		vim.cmd("stopinsert")
+		if opts.on_submit then
+			opts.on_submit(text)
+		end
+	end
+
+	local function insert_newline()
+		if not is_alive() then
+			return
+		end
+		local pos = vim.api.nvim_win_get_cursor(win)
+		local row, col = pos[1], pos[2]
+		local line = vim.api.nvim_buf_get_lines(buf, row - 1, row, false)[1] or ""
+		local before = line:sub(1, col)
+		local after = line:sub(col + 1)
+		vim.api.nvim_buf_set_lines(buf, row - 1, row, false, { before, after })
+		pcall(vim.api.nvim_win_set_cursor, win, { row + 1, 0 })
+	end
+
+	local function focus_parent()
+		vim.cmd("stopinsert")
+		if parent_win and vim.api.nvim_win_is_valid(parent_win) then
+			vim.api.nvim_set_current_win(parent_win)
+		end
+	end
+
+	local m = { buffer = buf, nowait = true, silent = true }
+	vim.keymap.set({ "n", "i" }, "<CR>", submit, m)
+	vim.keymap.set({ "n", "i" }, "<C-s>", submit, m)
+	vim.keymap.set("i", "<C-j>", insert_newline, m)
+	vim.keymap.set("i", "<S-CR>", insert_newline, m)
+	vim.keymap.set({ "n", "i" }, "<C-k>", focus_parent, m)
+	vim.keymap.set("n", "<C-h>", function()
+		if opts.on_focus_left then
+			opts.on_focus_left()
+		else
+			vim.cmd("wincmd h")
+		end
+	end, m)
+	vim.keymap.set("n", "q", function()
+		if opts.on_close then
+			opts.on_close()
+		else
+			close()
+		end
+	end, m)
+
+	set_label(current_label)
+	if opts.focus and #vim.api.nvim_list_uis() > 0 then
+		vim.cmd("startinsert!")
+	end
+
+	return {
+		buf = buf,
+		win = win,
+		is_alive = is_alive,
+		set_label = set_label,
+		focus = focus,
+		clear = clear,
+		close = close,
+	}
+end
+
+--- Open a centered multi-line composer float (<C-s> submits, q/<Esc> cancels).
+function M.open_composer(opts)
+	opts = opts or {}
+	local buf = vim.api.nvim_create_buf(false, true)
+	M.configure_input_buffer(buf, opts.ft or "orca-input")
 	if type(opts.initial_lines) == "table" and #opts.initial_lines > 0 then
 		vim.api.nvim_buf_set_lines(buf, 0, -1, false, M.sanitize_lines(opts.initial_lines))
 	end

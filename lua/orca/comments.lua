@@ -428,10 +428,7 @@ end
 
 local function open_comment_input(opts, on_submit)
 	local buf = vim.api.nvim_create_buf(false, true)
-	vim.bo[buf].buftype = "nofile"
-	vim.bo[buf].bufhidden = "wipe"
-	vim.bo[buf].swapfile = false
-	vim.bo[buf].filetype = "markdown"
+	cli.configure_input_buffer(buf, "orca-input")
 
 	local initial = opts.initial_text and vim.split(opts.initial_text, "\n", { plain = true }) or { "" }
 	vim.api.nvim_buf_set_lines(buf, 0, -1, false, initial)

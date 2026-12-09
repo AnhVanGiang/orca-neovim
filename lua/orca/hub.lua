@@ -506,6 +506,7 @@ function M.open(opts)
 
 	local tree_buf = nil
 	local tree_win = nil
+	local chat_input_box = nil
 	if layout == "tab" then
 		tree_buf = vim.api.nvim_create_buf(false, true)
 		vim.bo[tree_buf].buftype = "nofile"
@@ -599,6 +600,10 @@ function M.open(opts)
 		stop_all_timers()
 		if active_hub and active_hub.buf == buf then
 			active_hub = nil
+		end
+		if chat_input_box then
+			pcall(chat_input_box.close)
+			chat_input_box = nil
 		end
 		if tree_win and vim.api.nvim_win_is_valid(tree_win) and vim.api.nvim_win_get_buf(tree_win) == tree_buf then
 			pcall(vim.api.nvim_win_close, tree_win, true)
@@ -910,6 +915,10 @@ function M.open(opts)
 				footer = " " .. short_hints(active_id) .. " · q: close ",
 				footer_pos = "center",
 			})
+		end
+		if chat_input_box and chat_input_box.is_alive() then
+			local target_label = state.chat_label or state.session_label or state.bot_name or ctx
+			chat_input_box.set_label(target_label)
 		end
 		update_tree_winbar()
 	end
@@ -1812,6 +1821,69 @@ function M.open(opts)
 		end
 	end
 
+	local function send_chat_reply_text(input)
+		local target_sid = state.chat_session_id or state.session_id
+		local target_label = state.chat_label or state.session_label or state.bot_name or active_context_label()
+		if not target_sid then
+			cli.notify("No active agent chat selected — pick a bot/workspace on the left or press /", vim.log.levels.WARN)
+			return
+		end
+		chat.send_to_session(target_sid, target_label, input, function(ok, req_id)
+			if ok then
+				state.chat_grace_polls = 8
+				start_chat_poll()
+				if is_alive() and TABS[state.tab].id == "chat" then
+					load_chat(false)
+				end
+				chat.wait_request(req_id, function()
+					state.chat_grace_polls = 0
+					if is_alive() and TABS[state.tab].id == "chat" then
+						load_chat(false)
+					end
+				end)
+			end
+		end)
+	end
+
+	local function close_chat_input()
+		if chat_input_box then
+			pcall(chat_input_box.close)
+			chat_input_box = nil
+		end
+	end
+
+	local function sync_chat_input(focus_insert)
+		if layout ~= "tab" or not is_alive() then
+			close_chat_input()
+			return
+		end
+		if TABS[state.tab].id ~= "chat" then
+			close_chat_input()
+			return
+		end
+		local target_label = state.chat_label or state.session_label or state.bot_name or active_context_label()
+		if chat_input_box and chat_input_box.is_alive() then
+			chat_input_box.set_label(target_label)
+			if focus_insert then
+				chat_input_box.focus(true)
+			end
+			return
+		end
+		chat_input_box = cli.open_inline_input(win, {
+			name = "orca://hub-input",
+			height = 4,
+			label = target_label,
+			focus = focus_insert == true,
+			on_submit = send_chat_reply_text,
+			on_close = close,
+			on_focus_left = function()
+				if is_tree_open() then
+					vim.api.nvim_set_current_win(tree_win)
+				end
+			end,
+		})
+	end
+
 	local function switch_tab(idx)
 		local next_tab = ((idx - 1) % #TABS) + 1
 		if TABS[next_tab].id ~= "chat" then
@@ -1821,6 +1893,7 @@ function M.open(opts)
 		end
 		state.tab = next_tab
 		render()
+		sync_chat_input(false)
 		ensure_tab_loaded(state.tab)
 	end
 
@@ -1980,33 +2053,25 @@ function M.open(opts)
 			cli.notify("No active agent chat for " .. tostring(target_label or "selection"), vim.log.levels.WARN)
 			return
 		end
+		if layout == "tab" and is_alive() then
+			if switch_to_chat or TABS[state.tab].id ~= "chat" then
+				state.chat_session_id = target_sid
+				state.chat_label = target_label
+				state.chat_data = nil
+				state.chat_sig = ""
+				state.chat_just_entered = true
+				switch_tab(TAB_INDEX.chat)
+			end
+			sync_chat_input(true)
+			return
+		end
 		cli.open_composer({
 			title = "Reply to " .. (target_label or "Agent"),
 			footer = "<C-s>: send · <Esc>/q: cancel",
 			on_submit = function(input)
-				chat.send_to_session(target_sid, target_label or "Agent", input, function(ok, req_id)
-					if ok then
-						if switch_to_chat and is_alive() then
-							state.chat_session_id = target_sid
-							state.chat_label = target_label
-							state.chat_data = nil
-							state.chat_sig = ""
-							state.chat_just_entered = true
-							switch_tab(TAB_INDEX.chat)
-						end
-						state.chat_grace_polls = 8
-						start_chat_poll()
-						if is_alive() and TABS[state.tab].id == "chat" then
-							load_chat(false)
-						end
-						chat.wait_request(req_id, function()
-							state.chat_grace_polls = 0
-							if is_alive() and TABS[state.tab].id == "chat" then
-								load_chat(false)
-							end
-						end)
-					end
-				end)
+				state.chat_session_id = target_sid
+				state.chat_label = target_label
+				send_chat_reply_text(input)
 			end,
 		})
 	end
@@ -2698,8 +2763,18 @@ function M.open(opts)
 		local target_label = state.chat_label or state.session_label or state.bot_name or active_context_label()
 		if id == "chat" and target_sid then
 			compose_reply(target_sid, target_label, false)
+		elseif id == "chat" then
+			sync_chat_input(true)
 		end
 	end, map_opts)
+
+	for _, reply_k in ipairs({ "i", "a", "<C-j>" }) do
+		vim.keymap.set("n", reply_k, function()
+			if TABS[state.tab].id == "chat" then
+				sync_chat_input(true)
+			end
+		end, map_opts)
+	end
 
 	-- Sidebar tree keymaps & debounced CursorMoved auto-preview
 	if tree_buf then
@@ -3005,6 +3080,7 @@ function M.open(opts)
 		once = true,
 		callback = function()
 			stop_all_timers()
+			close_chat_input()
 			if tree_win and vim.api.nvim_win_is_valid(tree_win) and vim.api.nvim_win_get_buf(tree_win) == tree_buf then
 				pcall(vim.api.nvim_win_close, tree_win, true)
 				tree_win = nil
@@ -3022,6 +3098,7 @@ function M.open(opts)
 	-- Bootstrap workspace tree + bot context, then load active tab & start live background sync
 	render_tree()
 	render()
+	sync_chat_input(false)
 	cli.list_workspaces(function(raw, err)
 		if not is_alive() then
 			return
