@@ -7,9 +7,68 @@ local M = {
 	bot_needs_counts = {},
 }
 
+local replied_items = {} -- [item_number] = { version = number|nil, replied_at = ms }
+
 function M.reset_counts()
 	M.bot_needs_counts = {}
 	M.last_needs_you_count = 0
+	replied_items = {}
+end
+
+local function is_needs_you(status)
+	return status == "needs-you" or status == "needs_you"
+end
+
+--- Mark a needs-you item as optimistically replied until Orca updates its version/status.
+local function mark_replied(item)
+	if type(item) ~= "table" or not item.number then
+		return
+	end
+	if not is_needs_you(item.status) then
+		return
+	end
+	replied_items[item.number] = {
+		version = tonumber(item.version),
+		replied_at = vim.uv.now(),
+	}
+end
+
+local function clear_replied(item_number)
+	if item_number ~= nil then
+		replied_items[item_number] = nil
+	end
+end
+
+--- Return effective display status (maps locally-replied needs-you items to `replied` until Orca catches up).
+local function effective_status(item)
+	if type(item) ~= "table" then
+		return ""
+	end
+	local raw = item.status or ""
+	local rec = item.number and replied_items[item.number] or nil
+	if not rec then
+		return raw
+	end
+	local expired = rec.replied_at and (vim.uv.now() - rec.replied_at) > 600000
+	local ver = tonumber(item.version)
+	local version_changed = rec.version ~= nil and ver ~= nil and ver > rec.version
+	if expired or version_changed or not is_needs_you(raw) then
+		replied_items[item.number] = nil
+		return raw
+	end
+	return "replied"
+end
+
+local function format_reply_payload(item, body_text)
+	local text = tostring(body_text or "")
+	if type(item) == "table" and is_needs_you(item.status) and item.number then
+		text = text
+			.. string.format(
+				"\n\n_Replied from Neovim — please update item #%d status from needs-you to in-progress._",
+				item.number
+			)
+	end
+	return text
 end
 
 local function recompute_total_needs()
@@ -24,6 +83,7 @@ end
 local STATUS_RANK = {
 	["needs-you"] = 1,
 	needs_you = 1,
+	replied = 2,
 	in_progress = 2,
 	["in-progress"] = 2,
 	waiting = 3,
@@ -35,6 +95,7 @@ local STATUS_RANK = {
 local STATUS_BADGE = {
 	["needs-you"] = { text = "! NEEDS YOU", hl = "DiagnosticError" },
 	needs_you = { text = "! NEEDS YOU", hl = "DiagnosticError" },
+	replied = { text = "◷ replied  ", hl = "DiagnosticInfo" },
 	in_progress = { text = "● working  ", hl = "DiagnosticInfo" },
 	["in-progress"] = { text = "● working  ", hl = "DiagnosticInfo" },
 	waiting = { text = "◷ waiting  ", hl = "DiagnosticWarn" },
@@ -42,10 +103,6 @@ local STATUS_BADGE = {
 	done = { text = "✓ done     ", hl = "DiagnosticOk" },
 	canceled = { text = "× canceled ", hl = "Comment" },
 }
-
-local function is_needs_you(status)
-	return status == "needs-you" or status == "needs_you"
-end
 
 local function latest_ask_from_events(events)
 	if type(events) ~= "table" then
@@ -707,15 +764,18 @@ local function answer_item(item, ask, opts)
 	end
 
 	local function deliver(body_text)
-		chat.send_to_session(chat_id, bot_name, body_text, function(ok, req_id)
+		local payload = format_reply_payload(item, body_text)
+		chat.send_to_session(chat_id, bot_name, payload, function(ok, req_id)
 			if ok then
+				mark_replied(item)
 				cache.invalidate("items:")
 				if opts.on_sent then
 					opts.on_sent(item)
 				end
-				-- Re-sync items once the bot finishes processing the reply so `needs-you` clears automatically
+				-- Re-sync items once the bot finishes processing the reply so real Orca status replaces optimistic state
 				if req_id then
 					chat.wait_request(req_id, function()
+						clear_replied(item.number)
 						cache.invalidate("items:")
 						if opts.on_sent then
 							opts.on_sent(item)
@@ -909,7 +969,7 @@ local function fetch_items_for_bots(bot_names, cb, opts)
 				local bot_ny = 0
 				for _, it in ipairs(list) do
 					table.insert(all_items, it)
-					if is_needs_you(it.status) then
+					if is_needs_you(effective_status(it)) then
 						bot_ny = bot_ny + 1
 					end
 				end
@@ -922,8 +982,8 @@ local function fetch_items_for_bots(bot_names, cb, opts)
 			remaining = remaining - 1
 			if remaining == 0 then
 				table.sort(all_items, function(a, b)
-					local ra = STATUS_RANK[a.status] or 99
-					local rb = STATUS_RANK[b.status] or 99
+					local ra = STATUS_RANK[effective_status(a)] or 99
+					local rb = STATUS_RANK[effective_status(b)] or 99
 					if ra ~= rb then
 						return ra < rb
 					end
@@ -948,10 +1008,11 @@ local function show_items_picker(all_items, opts)
 	local filtered = {}
 	local needs_count = 0
 	for _, it in ipairs(all_items) do
-		if is_needs_you(it.status) then
+		local eff = effective_status(it)
+		if is_needs_you(eff) then
 			needs_count = needs_count + 1
 		end
-		if not only_needs_you or is_needs_you(it.status) then
+		if not only_needs_you or is_needs_you(eff) then
 			table.insert(filtered, it)
 		end
 	end
@@ -1127,6 +1188,10 @@ function M.pick_items(opts)
 	end, { force = force })
 end
 
+M.mark_replied = mark_replied
+M.clear_replied = clear_replied
+M.effective_status = effective_status
+M.format_reply_payload = format_reply_payload
 M.parse_mr_url = parse_mr_url
 M.extract_attachments = extract_attachments
 M.open_attachment = open_attachment

@@ -960,6 +960,7 @@ function M.new_live_state()
 	return {
 		agents = {}, -- [workspace_id] = { [paneKey] = { state, title, sessionId, updatedAt, monotonicAt } }
 		workspace_statuses = {}, -- [workspace_id] = { state, unread, terminalCount, lastActivityAt }
+		usage = {}, -- { { agent, totalTokens, messageCount, sessionCount, runningCount }, ... }
 		active_gui_ws_id = nil,
 		push_connected = false,
 		last_event_at = nil,
@@ -1072,6 +1073,21 @@ function M.apply_event(live, evt)
 		local changed = live.active_gui_ws_id ~= next_id
 		live.active_gui_ws_id = next_id
 		return { changed = changed, needs_full_refresh = false }
+	elseif evt.type == "agent.usage.snapshot" and type(evt.usage) == "table" then
+		local out = {}
+		for _, entry in ipairs(evt.usage) do
+			if type(entry) == "table" and type(entry.agent) == "string" and entry.agent ~= "" then
+				table.insert(out, {
+					agent = entry.agent,
+					totalTokens = tonumber(entry.totalTokens) or 0,
+					messageCount = tonumber(entry.messageCount) or 0,
+					sessionCount = tonumber(entry.sessionCount) or 0,
+					runningCount = tonumber(entry.runningCount) or 0,
+				})
+			end
+		end
+		live.usage = out
+		return { changed = true, needs_full_refresh = false }
 	elseif evt.type == "workspace.status.snapshot" and type(evt.statuses) == "table" then
 		local next_map = {}
 		for _, entry in ipairs(evt.statuses) do

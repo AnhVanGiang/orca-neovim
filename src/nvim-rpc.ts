@@ -21,9 +21,18 @@ export type WorkspaceStatusEntry = {
   lastActivityAt: number | null
 }
 
+export type AgentUsageEntry = {
+  agent: string
+  totalTokens: number
+  messageCount: number
+  sessionCount: number
+  runningCount: number
+}
+
 export type OrcaPushEvent = {
   type:
     | 'agent.status.changed'
+    | 'agent.usage.snapshot'
     | 'workspace.changed'
     | 'workspace.created'
     | 'workspace.removed'
@@ -41,6 +50,7 @@ export type OrcaPushEvent = {
   branch?: string
   displayName?: string
   statuses?: WorkspaceStatusEntry[]
+  usage?: AgentUsageEntry[]
 }
 
 // ============================================================================

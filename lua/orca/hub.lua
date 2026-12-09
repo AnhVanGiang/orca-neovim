@@ -38,11 +38,24 @@ end
 local STATUS_BADGE = {
 	["needs-you"] = { text = " ! NEEDS YOU ", hl = "OrcaNeedsYou" },
 	needs_you = { text = " ! NEEDS YOU ", hl = "OrcaNeedsYou" },
+	replied = { text = " ◷ replied   ", hl = "OrcaWorking" },
 	in_progress = { text = " ● working   ", hl = "OrcaWorking" },
 	["in-progress"] = { text = " ● working   ", hl = "OrcaWorking" },
 	waiting = { text = " ◷ waiting   ", hl = "OrcaWaiting" },
 	planned = { text = " ○ planned   ", hl = "OrcaPlanned" },
 }
+
+local function format_tokens(n)
+	local num = tonumber(n) or 0
+	if num >= 1e9 then
+		return string.format("%.1fB", num / 1e9)
+	elseif num >= 1e6 then
+		return string.format("%.1fM", num / 1e6)
+	elseif num >= 1e3 then
+		return string.format("%.1fK", num / 1e3)
+	end
+	return tostring(math.floor(num))
+end
 
 local AGENT_DISPLAY = {
 	working = { text = "working", hl = "DiagnosticInfo" },
@@ -461,6 +474,7 @@ function M.open(opts)
 		family_root = nil,
 		all_wts = {},
 		family_wts = {},
+		accounts_data = nil,
 		collapsed = saved_collapsed,
 		bot_needs = {},
 		tree_rows = {},
@@ -1289,11 +1303,12 @@ function M.open(opts)
 				local list = state.items_data or {}
 				local shown = 0
 				for _, it in ipairs(list) do
-					local is_ny = it.status == "needs-you" or it.status == "needs_you"
+					local eff_status = items_mod.effective_status(it)
+					local is_ny = eff_status == "needs-you" or eff_status == "needs_you"
 					if not state.items_only_needs or is_ny then
 						shown = shown + 1
-						local badge = STATUS_BADGE[it.status]
-							or { text = pad_display(" " .. (it.status or "") .. " ", 13), hl = "Comment" }
+						local badge = STATUS_BADGE[eff_status]
+							or { text = pad_display(" " .. (eff_status or "") .. " ", 13), hl = "Comment" }
 						local badge_txt = pad_display(badge.text, 13)
 						local bname = it._botName or (it.owner and it.owner.name) or ""
 						local id_col = pad_display("  #" .. tostring(it.number or 0), 10)
@@ -1457,6 +1472,67 @@ function M.open(opts)
 						{ #st, #st + #kind, "Function" },
 						{ #st + #kind, #st + #kind + #ws, "Directory" },
 					}, { kind = "agent", ag = ag, title = title })
+				end
+			end
+
+			-- Agent usage (live tokens/sessions from Orca host) & managed accounts
+			local usage_rows = type(live_state.usage) == "table" and live_state.usage or {}
+			local acct_rows = {}
+			if type(state.accounts_data) == "table" then
+				local providers = vim.tbl_keys(state.accounts_data)
+				table.sort(providers)
+				for _, prov in ipairs(providers) do
+					local info = state.accounts_data[prov]
+					if type(info) == "table" then
+						local accts = type(info.accounts) == "table" and info.accounts or {}
+						local active_id = info.activeAccountId
+						local active_lbl = nil
+						for _, a in ipairs(accts) do
+							if a.id == active_id then
+								active_lbl = a.email or a.organizationName or a.id
+								break
+							end
+						end
+						if not active_lbl and type(info.systemDefaultEmail) == "string" and info.systemDefaultEmail ~= "" then
+							active_lbl = info.systemDefaultEmail .. " (system)"
+						end
+						if #accts > 0 or active_lbl then
+							table.insert(acct_rows, {
+								provider = prov,
+								active = active_lbl or "configured",
+								count = #accts,
+							})
+						end
+					end
+				end
+			end
+
+			if #usage_rows > 0 or #acct_rows > 0 then
+				add_line("")
+				add_line("  📊 AGENT USAGE & ACCOUNTS  (recent sessions · Orca CLI does not expose provider quota % yet)", { { 0, -1, "OrcaHeader" } })
+				add_line("  " .. string.rep("─", win_w), { { 0, -1, "OrcaDivider" } })
+				for _, u in ipairs(usage_rows) do
+					local icon = chat.agent_icon(u.agent)
+					local ag_col = pad_display(icon .. " " .. u.agent, 16)
+					local tok_col = pad_display(format_tokens(u.totalTokens) .. " tokens", 16)
+					local sess_col = string.format("%d sessions · %d msgs", u.sessionCount, u.messageCount)
+					local run_tag = u.runningCount > 0 and string.format(" · %d running", u.runningCount) or ""
+					local line = "  " .. ag_col .. tok_col .. sess_col .. run_tag
+					add_line(line, {
+						{ 2, 2 + #ag_col, "Function" },
+						{ 2 + #ag_col, 2 + #ag_col + #tok_col, "DiagnosticInfo" },
+						{ 2 + #ag_col + #tok_col, #line, "Comment" },
+					})
+				end
+				for _, a in ipairs(acct_rows) do
+					local icon = chat.agent_icon(a.provider)
+					local prov_col = pad_display(icon .. " " .. a.provider, 16)
+					local count_tag = a.count > 1 and string.format(" (%d accounts)", a.count) or ""
+					local line = "  " .. prov_col .. "account: " .. a.active .. count_tag
+					add_line(line, {
+						{ 2, 2 + #prov_col, "Special" },
+						{ 2 + #prov_col, #line, "Comment" },
+					})
 				end
 			end
 		elseif active_id == "bot" then
@@ -1688,7 +1764,8 @@ function M.open(opts)
 			counts[state.bot_name] = 0
 		end
 		for _, it in ipairs(list) do
-			if it.status == "needs-you" or it.status == "needs_you" then
+			local eff = items_mod.effective_status(it)
+			if eff == "needs-you" or eff == "needs_you" then
 				local bname = it._botName or (it.owner and it.owner.name) or state.bot_name
 				if type(bname) == "string" and bname ~= "" then
 					counts[bname] = (counts[bname] or 0) + 1
@@ -1896,11 +1973,27 @@ function M.open(opts)
 		end
 	end
 
+	local function load_accounts(force)
+		cache.fetch("accounts", 120, function(done)
+			cli.run({ "account", "list", "--json" }, function(res, err)
+				done(err and nil or res, err)
+			end, { silent = true })
+		end, function(data)
+			if is_alive() and type(data) == "table" then
+				state.accounts_data = data
+				if TABS[state.tab].id == "agents" then
+					render()
+				end
+			end
+		end, { force = force == true })
+	end
+
 	local function load_agents(force)
 		local seq = state.ctx_seq
 		state.agents_loading = state.agents_data == nil or force == true
 		state.agents_err = nil
 		render()
+		load_accounts(force)
 		cli.list_agents(function(all, err)
 			if not is_alive() or state.ctx_seq ~= seq then
 				return

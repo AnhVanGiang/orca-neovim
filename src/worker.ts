@@ -9,6 +9,7 @@ import {
   rpcOpenPath as rpcOpenPathDirect,
   rpcPing as rpcPingDirect,
   rpcPushEvent as rpcPushEventDirect,
+  type AgentUsageEntry,
   type OrcaPushEvent,
   type RpcOpenResult,
   type WorkspaceStatusEntry
@@ -550,6 +551,56 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
       }
     }
 
+    let lastUsageSnapshotSig = ''
+    let usageSnapshotInFlight = false
+
+    async function pushAgentUsageSnapshot(config: PluginConfig, force = false): Promise<void> {
+      if (usageSnapshotInFlight) return
+      if (!orca.grantedCapabilities.includes('history:read')) return
+      const targets = await collectNeovimSockets(config)
+      if (targets.length === 0) return
+      usageSnapshotInFlight = true
+      try {
+        const res = await orca.host.call('agent.listSessions', { limit: 200 })
+        const byAgent = new Map<string, AgentUsageEntry>()
+        for (const s of res?.sessions ?? []) {
+          const id = typeof s?.agent === 'string' && s.agent.length > 0 ? s.agent : null
+          if (!id) continue
+          const cur = byAgent.get(id) ?? {
+            agent: id,
+            totalTokens: 0,
+            messageCount: 0,
+            sessionCount: 0,
+            runningCount: 0
+          }
+          cur.totalTokens += typeof s.totalTokens === 'number' && Number.isFinite(s.totalTokens) ? s.totalTokens : 0
+          cur.messageCount += typeof s.messageCount === 'number' && Number.isFinite(s.messageCount) ? s.messageCount : 0
+          cur.sessionCount += 1
+          if (s.running) cur.runningCount += 1
+          byAgent.set(id, cur)
+        }
+        const usage = [...byAgent.values()].sort((a, b) => b.totalTokens - a.totalTokens || a.agent.localeCompare(b.agent))
+        if (usage.length === 0) return
+        const sig = usage
+          .map((u) => `${u.agent}:${u.totalTokens}:${u.messageCount}:${u.sessionCount}:${u.runningCount}`)
+          .join('|')
+        if (!force && sig === lastUsageSnapshotSig) return
+        lastUsageSnapshotSig = sig
+        await pushEventToNeovim(
+          {
+            type: 'agent.usage.snapshot',
+            usage,
+            receivedAt: Date.now()
+          },
+          config
+        )
+      } catch {
+        // Host API < 1.9 or agent.listSessions unavailable
+      } finally {
+        usageSnapshotInFlight = false
+      }
+    }
+
     async function resolveWorkspacePath(workspaceId: string): Promise<string | null> {
       try {
         const listRes = await orca.host.call('workspace.list', { includeStatus: false })
@@ -813,6 +864,7 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
         config
       )
       await pushWorkspaceStatusSnapshot(config, false)
+      await pushAgentUsageSnapshot(config, false)
     })
 
     orca.events.on('workspace.created', async (evt) => {
@@ -843,6 +895,7 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
         config
       )
       await pushWorkspaceStatusSnapshot(config, false)
+      void pushAgentUsageSnapshot(config, false)
       if (!context?.workspaceId) {
         await syncStatusBar(null, false, config.tabTitle)
         await broadcastSessions(config)
@@ -926,10 +979,15 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
 
     // Lightweight in-process status diff heartbeat (~1-2ms host IPC, zero CLI spawns).
     // Only pushes over Unix socket when a workspace's status/unread/terminalCount actually changes.
+    let heartbeatTick = 0
     const statusHeartbeat = setInterval(async () => {
       try {
         const config = await readConfig()
         await pushWorkspaceStatusSnapshot(config, false)
+        heartbeatTick = (heartbeatTick + 1) % 6
+        if (heartbeatTick === 0) {
+          await pushAgentUsageSnapshot(config, false)
+        }
       } catch {
         // Ignore transient host errors
       }

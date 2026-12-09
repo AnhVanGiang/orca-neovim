@@ -1948,6 +1948,34 @@ test("mru tracks workspace frecency/pins, persists to state, and powers FREQUENT
 	mru.reset()
 end)
 
+test("items marks replied needs-you items optimistically, nudges bot, and tree stores agent.usage.snapshot", function()
+	items_mod.reset_counts()
+	local it = { number = 183, title = "Deploy", status = "needs-you", version = 4 }
+	local payload = items_mod.format_reply_payload(it, "Re: item #183\n\nGo ahead")
+	contains(payload, "Go ahead")
+	contains(payload, "please update item #183 status from needs-you to in-progress")
+
+	-- Optimistic replied state flips needs-you -> replied until version or status advances
+	items_mod.mark_replied(it)
+	eq(items_mod.effective_status(it), "replied")
+	-- Newer version or changed status clears optimistic override automatically
+	eq(items_mod.effective_status({ number = 183, status = "needs-you", version = 5 }), "needs-you")
+	eq(items_mod.effective_status(it), "needs-you")
+
+	-- Live agent.usage.snapshot populates live.usage cleanly
+	local live = tree_mod.new_live_state()
+	local res = tree_mod.apply_event(live, {
+		type = "agent.usage.snapshot",
+		usage = {
+			{ agent = "claude", totalTokens = 80000, messageCount = 20, sessionCount = 2, runningCount = 1 },
+		},
+	})
+	eq(res.changed, true)
+	eq(#live.usage, 1)
+	eq(live.usage[1].agent, "claude")
+	eq(live.usage[1].totalTokens, 80000)
+end)
+
 -- Cleanup temp directories
 for _, d in ipairs(tmp_dirs) do
 	vim.fn.delete(d, "rf")

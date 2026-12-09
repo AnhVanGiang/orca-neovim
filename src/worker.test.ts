@@ -18,6 +18,7 @@ const CAPABILITIES = [
   'workspace:read',
   'workspace:write',
   'agent:read',
+  'history:read',
   'terminal:send',
   'storage:own',
   'settings:own'
@@ -683,6 +684,92 @@ test('worker pushes diffed workspace.status.snapshot over RPC using in-process w
   assert.equal(snapshots[0]?.event.statuses?.[0]?.unread, true)
   assert.equal(snapshots[0]?.event.statuses?.[1]?.id, 'wt-2')
   assert.equal(snapshots[0]?.event.statuses?.[1]?.state, 'permission')
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('worker aggregates agent.listSessions token usage and pushes diffed agent.usage.snapshot', async () => {
+  const pushed: {
+    sock: string
+    event: {
+      type: string
+      usage?: { agent: string; totalTokens: number; messageCount: number; sessionCount: number; runningCount: number }[]
+    }
+  }[] = []
+  const host = mockHost({
+    capabilities: CAPABILITIES,
+    settings: { ...SETTINGS, externalSocket: '/tmp/orca-ext.sock' },
+    results: {
+      'statusBar.update': { ok: true },
+      'agent.listSessions': {
+        sessions: [
+          {
+            sessionId: 's1',
+            agent: 'claude',
+            title: 'Task 1',
+            workspaceId: 'wt-1',
+            hostId: 'local',
+            branch: 'main',
+            createdAt: 100,
+            updatedAt: 200,
+            messageCount: 12,
+            totalTokens: 50000,
+            running: true
+          },
+          {
+            sessionId: 's2',
+            agent: 'claude',
+            title: 'Task 2',
+            workspaceId: 'wt-2',
+            hostId: 'local',
+            branch: 'feat',
+            createdAt: 100,
+            updatedAt: 300,
+            messageCount: 8,
+            totalTokens: 30000,
+            running: false
+          },
+          {
+            sessionId: 's3',
+            agent: 'codex',
+            title: 'Task 3',
+            workspaceId: 'wt-3',
+            hostId: 'local',
+            branch: 'fix',
+            createdAt: 100,
+            updatedAt: 400,
+            messageCount: 5,
+            totalTokens: 15000,
+            running: false
+          }
+        ],
+        truncated: false
+      }
+    }
+  })
+
+  const deps = makeDeps({
+    socketExists: (s) => s === '/tmp/orca-ext.sock',
+    rpcPushEvent: async (sock, event) => {
+      pushed.push({ sock, event: event as (typeof pushed)[number]['event'] })
+      return { ok: true, status: 'ok' }
+    }
+  })
+
+  const worker = await mountWorker({ default: createWorker(deps) }, { host })
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'wt-1',
+    paneKey: 'p1',
+    state: 'working',
+    receivedAt: 1000
+  })
+
+  const usageSnaps = pushed.filter((p) => p.event.type === 'agent.usage.snapshot')
+  assert.equal(usageSnaps.length, 1)
+  assert.deepEqual(usageSnaps[0]?.event.usage, [
+    { agent: 'claude', totalTokens: 80000, messageCount: 20, sessionCount: 2, runningCount: 1 },
+    { agent: 'codex', totalTokens: 15000, messageCount: 5, sessionCount: 1, runningCount: 0 }
+  ])
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })
