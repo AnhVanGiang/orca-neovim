@@ -166,6 +166,14 @@ local function clear_queued_message(session_id, req_id)
 	queued_by_session[session_id] = #kept > 0 and kept or nil
 end
 
+local function has_queued_messages(session_id)
+	if type(session_id) ~= "string" or session_id == "" then
+		return false
+	end
+	local list = queued_by_session[session_id]
+	return type(list) == "table" and #list > 0
+end
+
 local function reconcile_queued_messages(session_id, entries)
 	if type(session_id) ~= "string" or session_id == "" then
 		return {}
@@ -1794,6 +1802,16 @@ function M.open_dock(opts)
 		end
 	end
 
+	local function is_effectively_working()
+		if state.pending_question ~= nil then
+			return false
+		end
+		if state.last_state == "working" or state.grace_polls > 0 then
+			return true
+		end
+		return state.target ~= nil and has_queued_messages(state.target.session_id)
+	end
+
 	local function update_winbar()
 		if not is_alive() then
 			return
@@ -1804,7 +1822,7 @@ function M.open_dock(opts)
 			or "Chat"
 		local st = state.last_state or ""
 		local has_pending = state.pending_question ~= nil
-		local is_working = st == "working" and not has_pending
+		local is_working = is_effectively_working()
 		local st_hl = has_pending and "%#DiagnosticWarn#"
 			or (is_working and "%#DiagnosticInfo#"
 				or ((st == "blocked" or st == "waiting") and "%#DiagnosticError#" or "%#Comment#"))
@@ -1837,8 +1855,7 @@ function M.open_dock(opts)
 			stop_anim()
 			return
 		end
-		local is_working = state.last_state == "working" and state.pending_question == nil
-		if not is_working then
+		if not is_effectively_working() then
 			stop_anim()
 			return
 		end
@@ -1865,7 +1882,7 @@ function M.open_dock(opts)
 		state.anim_timer = vim.uv.new_timer()
 		state.anim_timer:start(120, 120, function()
 			vim.schedule(function()
-				if state.closed or not is_visible() or state.last_state ~= "working" or state.pending_question ~= nil then
+				if state.closed or not is_visible() or not is_effectively_working() then
 					stop_anim()
 					return
 				end
@@ -1887,7 +1904,7 @@ function M.open_dock(opts)
 		vim.bo[buf].modifiable = true
 		vim.api.nvim_buf_set_lines(buf, 0, -1, false, safe)
 		vim.bo[buf].modifiable = false
-		if state.last_state == "working" and state.pending_question == nil then
+		if is_effectively_working() then
 			refresh_anim_frame()
 		else
 			stop_anim()
@@ -2031,33 +2048,36 @@ function M.open_dock(opts)
 			state.meta_badge = format_session_meta(res, tgt.ag, tgt.session_id)
 			local st = pending_q and "waiting" or (res and res.state or (tgt.kind == "terminal" and "terminal" or "idle"))
 			local lines = format_chat_entries(res, { session_id = tgt.session_id })
-			if st == "working" and not pending_q then
+			state.last_state = st
+			local still_working = is_effectively_working()
+			if still_working then
 				if not state.working_since then
 					state.working_since = vim.uv.now()
 				end
 			else
 				state.working_since = nil
 			end
-			state.last_state = st
 			local sig = tgt.session_id .. ":" .. st .. ":" .. tostring(pending_q or "") .. ":" .. table.concat(lines, "\n")
 			if not is_poll or sig ~= state.last_sig then
 				state.last_sig = sig
 				write_lines(lines, force_bottom)
 			else
-				if st == "working" and not pending_q then
+				if still_working then
 					refresh_anim_frame()
 				else
 					stop_anim()
 					update_winbar()
 				end
 			end
-			if is_visible() and st == "working" and not pending_q then
+			if is_visible() and still_working then
 				start_anim()
 			else
 				stop_anim()
 			end
-			if is_visible() and (st == "working" or pending_q ~= nil) then
-				state.grace_polls = 0
+			if is_visible() and (st == "working" or pending_q ~= nil or has_queued_messages(tgt.session_id)) then
+				if st == "working" then
+					state.grace_polls = 0
+				end
 				start_poll()
 			elseif is_visible() and state.grace_polls > 0 then
 				state.grace_polls = state.grace_polls - 1
@@ -2761,6 +2781,7 @@ M.resolve_link_in_line = resolve_link_in_line
 M.open_link = open_link
 M.enqueue_local_message = enqueue_local_message
 M.clear_queued_message = clear_queued_message
+M.has_queued_messages = has_queued_messages
 M.agent_icon = agent_icon
 M.format_quote_lines = format_quote_lines
 M.extract_visual_quote = extract_visual_quote

@@ -601,14 +601,24 @@ function M.open(opts)
 		chat.render_working_extmark(buf, CHAT_ANIM_NS, { working = false })
 	end
 
+	local function is_chat_effectively_working()
+		local pending_q = chat.has_pending_question(state.chat_data)
+		if pending_q then
+			return false
+		end
+		if (state.chat_data and state.chat_data.state == "working") or (state.chat_grace_polls or 0) > 0 then
+			return true
+		end
+		local target_sid = state.chat_session_id or state.session_id
+		return target_sid ~= nil and chat.has_queued_messages(target_sid)
+	end
+
 	local function refresh_chat_anim()
 		if not is_alive() or TABS[state.tab].id ~= "chat" then
 			stop_chat_anim()
 			return
 		end
-		local pending_q = chat.has_pending_question(state.chat_data)
-		local is_working = state.chat_data and state.chat_data.state == "working" and not pending_q
-		if not is_working then
+		if not is_chat_effectively_working() then
 			stop_chat_anim()
 			return
 		end
@@ -639,8 +649,7 @@ function M.open(opts)
 					stop_chat_anim()
 					return
 				end
-				local pending_q = chat.has_pending_question(state.chat_data)
-				if not (state.chat_data and state.chat_data.state == "working" and not pending_q) then
+				if not is_chat_effectively_working() then
 					stop_chat_anim()
 					return
 				end
@@ -1836,7 +1845,8 @@ function M.open(opts)
 			local lines = chat.format_chat_entries(res, { session_id = target_sid })
 			local sig = target_sid .. ":" .. st .. ":" .. tostring(pending_q or "") .. ":" .. table.concat(lines, "\n")
 			state.chat_data = res
-			if st == "working" and not pending_q then
+			local still_working = is_chat_effectively_working()
+			if still_working then
 				if not state.chat_working_since then
 					state.chat_working_since = vim.uv.now()
 				end
@@ -1847,13 +1857,15 @@ function M.open(opts)
 				state.chat_sig = sig
 				render()
 			end
-			if is_visible() and TABS[state.tab].id == "chat" and st == "working" and not pending_q then
+			if is_visible() and TABS[state.tab].id == "chat" and still_working then
 				start_chat_anim()
 			else
 				stop_chat_anim()
 			end
-			if is_visible() and TABS[state.tab].id == "chat" and (st == "working" or pending_q ~= nil) then
-				state.chat_grace_polls = 0
+			if is_visible() and TABS[state.tab].id == "chat" and (st == "working" or pending_q ~= nil or chat.has_queued_messages(target_sid)) then
+				if st == "working" then
+					state.chat_grace_polls = 0
+				end
 				start_chat_poll()
 			elseif is_visible() and TABS[state.tab].id == "chat" and state.chat_grace_polls > 0 then
 				state.chat_grace_polls = state.chat_grace_polls - 1
