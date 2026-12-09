@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+### Added
+- **2-pane `:Orca` hub & persistent 3-pane worktree tabs:** Added Orca-GUI-modeled left Bots & Workspaces sidebar (`lua/orca/tree.lua`, `lua/orca/sidebar.lua`) with hierarchical status rollup, active vs. collapsed `SLEEPING` workspaces, `S`/`<C-b>`/`<leader>oS`/`:OrcaSidebar` toggle, and `W` workspaces-section fold memory.
+- **In-place Chat & 50:50 worktree code tabs:** Pressing `<CR>` on a worktree/bot in `:Orca`'s left tree opens Tab `3 Chat` with a persistent 4-line inline bottom reply box (no floating composer, `blink.cmp`/`nvim-cmp` popups disabled). Pressing `e` opens a full 3-pane worktree tab (`[Orca Sidebar | 50% Dir Tree | 50% Live Chat + Inline Reply]`), reusing existing tabs without disturbing hidden panes or custom widths.
+- **Unified Quick Switcher (`<leader>ot` / `:OrcaTabs`):** Single fuzzy picker pinning `◆ Main Orca Hub` at `#1`, currently open worktree/diff tabs next, and remaining Orca workspaces below sorted by urgency (with `<C-x>` tab close).
+- **Interactive Agent Chat Launcher (`<leader>oL` / `:OrcaLaunch` / `N` in Chat):** Pick installed agent, model, reasoning effort (`efforts` + `chatEfforts`), and optional initial prompt, launch directly in the current worktree, attach the chat pane, and display the agent/model/effort badge in the chat winbar.
+- **Live chat working animation & prompt visibility:** Added 120ms zero-flicker Braille spinner extmark (`virt_lines`) + animated winbar showing active tool and elapsed time while working; rendered Orca `kind = "question"` interactive prompts with `O` jump-to-Orca hints and queued-reply warnings.
+- **Sub-5ms live status snapshot push:** Upgraded `src/worker.ts` to push diffed `workspace.status.snapshot` updates from in-process `workspace.list({ includeStatus: true })` over Unix msgpack-RPC sockets (`< 5ms`, zero CLI spawn overhead), plus live `agent.status.changed` and `workspace.*` events.
+- **Docs & Files tab, toasts & quick jump:** Added Tab `6 Files` (`lua/orca/files.lua`) with bot-folder doc scanner and Orca artifacts, in-editor `vim.notify` toasts (`lua/orca/notify.lua`), `:OrcaJump` (`<leader>oj`), and copy-pasteable agent install instructions in `README.md`.
+
+### Improved & Fixed
+- **Faster non-blocking refreshes:** Reduced active chat polling to `450ms` and `:Orca` background status sync to `3000ms` (fully async `vim.system` with `in_flight` guards and signature diffing), and wired `chat.wait_request` on bot item replies so `! NEEDS YOU` clears automatically once the bot finishes processing.
+- **Bot item details & multi-line safety:** Fixed `E5555` crash on multi-line item descriptions/questions (`cli.sanitize_lines`) and added support for Orca's `item.question.decisions[].replies` schema.
+- **Explorer hijack & CI reliability:** Named hub/tree/sidebar/chat buffers with `orca://` URIs to prevent directory explorer hijacks, and streamlined GitHub Actions CI (`lua-tests` on `ubuntu-latest`).
+
 ## 0.4.0 — 2026-12-09
 ### Security & Reliability Fixes
 - **Safe RPC path quoting:** Replaced Lua string quoting with Vimscript single-quote escaping (`vimSingleQuote`) in `src/worker.ts`, preventing path-quoting failures and Vimscript evaluation on directories containing `'`. Verified RPC return output (`=== 'ok'`) and logged failures instead of ignoring them.

@@ -621,3 +621,68 @@ test('worker pushes agent.status.changed and workspace.created events to Neovim 
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })
+
+test('worker pushes diffed workspace.status.snapshot over RPC using in-process workspace.list', async () => {
+  const pushed: {
+    sock: string
+    event: { type: string; statuses?: { id: string; state: string; unread: boolean; terminalCount: number }[] }
+  }[] = []
+  const host = mockHost({
+    capabilities: CAPABILITIES,
+    settings: { ...SETTINGS, externalSocket: '/tmp/orca-ext.sock' },
+    results: {
+      'statusBar.update': { ok: true },
+      'workspace.list': {
+        workspaces: [
+          {
+            id: 'wt-1',
+            kind: 'worktree',
+            name: 'feat-a',
+            path: '/repos/acme/feat-a',
+            branch: 'feat/a',
+            hostId: 'local',
+            status: { state: 'working', unread: true, terminalCount: 2, lastActivityAt: 999 }
+          },
+          {
+            id: 'wt-2',
+            kind: 'worktree',
+            name: 'feat-b',
+            path: '/repos/acme/feat-b',
+            branch: 'feat/b',
+            hostId: 'local',
+            status: { state: 'permission', unread: false, terminalCount: 1, lastActivityAt: 888 }
+          }
+        ],
+        truncated: false
+      }
+    }
+  })
+
+  const deps = makeDeps({
+    socketExists: (s) => s === '/tmp/orca-ext.sock',
+    rpcPushEvent: async (sock, event) => {
+      pushed.push({ sock, event: event as (typeof pushed)[number]['event'] })
+      return { ok: true, status: 'ok' }
+    }
+  })
+
+  const worker = await mountWorker({ default: createWorker(deps) }, { host })
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'wt-1',
+    paneKey: 'p1',
+    state: 'working',
+    receivedAt: 1000
+  })
+
+  const snapshots = pushed.filter((p) => p.event.type === 'workspace.status.snapshot')
+  // Deduped: initial workspace.changed pushed once, unchanged agent.status.changed did not push a duplicate
+  assert.equal(snapshots.length, 1)
+  assert.equal(snapshots[0]?.event.statuses?.length, 2)
+  assert.equal(snapshots[0]?.event.statuses?.[0]?.id, 'wt-1')
+  assert.equal(snapshots[0]?.event.statuses?.[0]?.state, 'working')
+  assert.equal(snapshots[0]?.event.statuses?.[0]?.unread, true)
+  assert.equal(snapshots[0]?.event.statuses?.[1]?.id, 'wt-2')
+  assert.equal(snapshots[0]?.event.statuses?.[1]?.state, 'permission')
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})

@@ -149,6 +149,7 @@ function M.open(opts)
 			collapsed = tree_mod.shared_collapsed,
 			bot_needs = items_mod.bot_needs_counts,
 			live_agents = live.agents,
+			live_ws_statuses = live.workspace_statuses,
 			current_wt_id = cur_id,
 			active_gui_ws_id = live.active_gui_ws_id,
 		})

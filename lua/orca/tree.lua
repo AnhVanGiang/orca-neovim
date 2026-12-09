@@ -182,7 +182,25 @@ end
 
 --- Compute the direct status of a single workspace/worktree, overlaying live push state
 --- (only when live entry is at least as recent as the polled agent timestamp).
-function M.evaluate_worktree_status(wt, live_agents, bot_needs_count)
+local function live_ws_status_for_wt(wt, live_ws_statuses)
+	if type(live_ws_statuses) ~= "table" then
+		return nil
+	end
+	local keys = {
+		cli.wt_id(wt),
+		wt.worktreeId,
+		wt.id,
+		wt.worktreeInstanceId,
+	}
+	for _, k in ipairs(keys) do
+		if type(k) == "string" and k ~= "" and type(live_ws_statuses[k]) == "table" then
+			return live_ws_statuses[k]
+		end
+	end
+	return nil
+end
+
+function M.evaluate_worktree_status(wt, live_agents, bot_needs_count, live_ws_statuses)
 	local agent_map = {} -- [pane_key] = { state, updated_ms, from_live }
 	local active_tool = nil
 
@@ -230,21 +248,39 @@ function M.evaluate_worktree_status(wt, live_agents, bot_needs_count)
 		end
 	end
 
-	if working == 0 and needs_agents == 0 and not has_live_override then
+	local ws_snap = live_ws_status_for_wt(wt, live_ws_statuses)
+	if ws_snap then
+		if not has_live_override then
+			if ws_snap.state == "permission" and needs_agents == 0 then
+				needs_agents = 1
+			elseif ws_snap.state == "working" and working == 0 and needs_agents == 0 then
+				working = 1
+			end
+		end
+	elseif working == 0 and needs_agents == 0 and not has_live_override then
 		if wt.sidebarStatus == "working" or wt.status == "working" then
 			working = 1
 		end
 	end
 
 	local needs = needs_agents + (tonumber(bot_needs_count) or 0)
-	local unread = wt.unread == true
-	local is_awake = wt.sidebarStatus == "active"
-		or wt.status == "active"
-		or wt.sidebarStatus == "working"
-		or wt.status == "working"
-		or (tonumber(wt.liveTerminalCount) or 0) > 0
-		or wt.hasAttachedPty == true
-		or wt.isActive == true
+	local unread = ws_snap and (ws_snap.unread == true) or (wt.unread == true)
+	local is_awake
+	if ws_snap then
+		is_awake = ws_snap.state == "active"
+			or ws_snap.state == "working"
+			or ws_snap.state == "permission"
+			or ws_snap.state == "done"
+			or (tonumber(ws_snap.terminalCount) or 0) > 0
+	else
+		is_awake = wt.sidebarStatus == "active"
+			or wt.status == "active"
+			or wt.sidebarStatus == "working"
+			or wt.status == "working"
+			or (tonumber(wt.liveTerminalCount) or 0) > 0
+			or wt.hasAttachedPty == true
+			or wt.isActive == true
+	end
 	return make_status(needs, working, unread, is_awake, recently_done, active_tool)
 end
 
@@ -359,6 +395,7 @@ function M.build_rows(all_wts, opts)
 	local collapsed = opts.collapsed or {}
 	local bot_needs = opts.bot_needs or {}
 	local live_agents = opts.live_agents or {}
+	local live_ws_statuses = opts.live_ws_statuses or {}
 	local current_wt_id = opts.current_wt_id
 	local active_gui_ws_id = opts.active_gui_ws_id
 
@@ -372,7 +409,7 @@ function M.build_rows(all_wts, opts)
 		local id = cli.wt_id(wt)
 		if not direct_status[id] then
 			local bneeds = (is_bot_root(wt) and type(wt.bot) == "string") and (bot_needs[wt.bot] or 0) or 0
-			direct_status[id] = M.evaluate_worktree_status(wt, live_agents, bneeds)
+			direct_status[id] = M.evaluate_worktree_status(wt, live_agents, bneeds, live_ws_statuses)
 		end
 		return direct_status[id]
 	end
@@ -876,6 +913,7 @@ end
 function M.new_live_state()
 	return {
 		agents = {}, -- [workspace_id] = { [paneKey] = { state, title, sessionId, updatedAt, monotonicAt } }
+		workspace_statuses = {}, -- [workspace_id] = { state, unread, terminalCount, lastActivityAt }
 		active_gui_ws_id = nil,
 		push_connected = false,
 		last_event_at = nil,
@@ -988,6 +1026,20 @@ function M.apply_event(live, evt)
 		local changed = live.active_gui_ws_id ~= next_id
 		live.active_gui_ws_id = next_id
 		return { changed = changed, needs_full_refresh = false }
+	elseif evt.type == "workspace.status.snapshot" and type(evt.statuses) == "table" then
+		local next_map = {}
+		for _, entry in ipairs(evt.statuses) do
+			if type(entry) == "table" and type(entry.id) == "string" and entry.id ~= "" then
+				next_map[entry.id] = {
+					state = type(entry.state) == "string" and entry.state or "inactive",
+					unread = entry.unread == true,
+					terminalCount = tonumber(entry.terminalCount) or 0,
+					lastActivityAt = tonumber(entry.lastActivityAt) or 0,
+				}
+			end
+		end
+		live.workspace_statuses = next_map
+		return { changed = true, needs_full_refresh = false }
 	elseif evt.type == "workspace.created" or evt.type == "workspace.removed" then
 		if evt.type == "workspace.removed" then
 			if type(evt.workspaceId) == "string" then
@@ -1009,16 +1061,30 @@ function M.live_summary(live)
 		return { needs = 0, working = 0 }
 	end
 	local seen_panes = {}
+	local counted_ws = {}
 	local needs = 0
 	local working = 0
-	for _, panes in pairs(live.agents) do
+	for ws_id, panes in pairs(live.agents) do
 		for pane_key, info in pairs(panes) do
 			if not seen_panes[pane_key] then
 				seen_panes[pane_key] = true
 				local st = normalize_agent_state(type(info) == "table" and info.state or info)
 				if st == "needs_you" then
 					needs = needs + 1
+					counted_ws[ws_id] = true
 				elseif st == "working" then
+					working = working + 1
+					counted_ws[ws_id] = true
+				end
+			end
+		end
+	end
+	if type(live.workspace_statuses) == "table" then
+		for ws_id, snap in pairs(live.workspace_statuses) do
+			if not counted_ws[ws_id] and type(snap) == "table" then
+				if snap.state == "permission" then
+					needs = needs + 1
+				elseif snap.state == "working" then
 					working = working + 1
 				end
 			end

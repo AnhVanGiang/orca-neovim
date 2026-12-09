@@ -13,8 +13,21 @@ export type RpcOpenResult = {
   error?: string
 }
 
+export type WorkspaceStatusEntry = {
+  id: string
+  state: 'working' | 'permission' | 'done' | 'active' | 'inactive'
+  unread: boolean
+  terminalCount: number
+  lastActivityAt: number | null
+}
+
 export type OrcaPushEvent = {
-  type: 'agent.status.changed' | 'workspace.changed' | 'workspace.created' | 'workspace.removed'
+  type:
+    | 'agent.status.changed'
+    | 'workspace.changed'
+    | 'workspace.created'
+    | 'workspace.removed'
+    | 'workspace.status.snapshot'
   workspaceId?: string | null
   workspaceListId?: string | null
   paneKey?: string
@@ -27,6 +40,7 @@ export type OrcaPushEvent = {
   path?: string
   branch?: string
   displayName?: string
+  statuses?: WorkspaceStatusEntry[]
 }
 
 // ============================================================================

@@ -997,6 +997,7 @@ function M.open(opts)
 			collapsed = state.collapsed,
 			bot_needs = state.bot_needs,
 			live_agents = live_state.agents,
+			live_ws_statuses = live_state.workspace_statuses,
 			current_wt_id = cur_id,
 			active_gui_ws_id = live_state.active_gui_ws_id,
 		})

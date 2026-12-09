@@ -817,7 +817,9 @@ function M.build_tab_switch_items(raw_wts)
 			if wt and not is_diff then
 				open_wt_ids[cli.wt_id(wt)] = true
 			end
-			local st = wt and tree.evaluate_worktree_status(wt, live.agents, wt.bot and bot_needs[wt.bot] or 0) or nil
+			local st = wt
+					and tree.evaluate_worktree_status(wt, live.agents, wt.bot and bot_needs[wt.bot] or 0, live.workspace_statuses)
+				or nil
 			local style = st and tree.status_style(st) or { glyph = "○", hl = "DiagnosticOk" }
 			local repo = wt and cli.repo_label(wt) or (is_diff and "Diffview" or "Tab")
 			local name = wt and (wt.displayName or cli.short_branch(wt.branch) or vim.fs.basename(tab_cwd))
@@ -852,7 +854,7 @@ function M.build_tab_switch_items(raw_wts)
 	for _, wt in ipairs(visible_wts) do
 		local id = cli.wt_id(wt)
 		if not open_wt_ids[id] and type(wt.path) == "string" and wt.path ~= "" then
-			local st = tree.evaluate_worktree_status(wt, live.agents, wt.bot and bot_needs[wt.bot] or 0)
+			local st = tree.evaluate_worktree_status(wt, live.agents, wt.bot and bot_needs[wt.bot] or 0, live.workspace_statuses)
 			table.insert(unopened, { wt = wt, status = st })
 		end
 	end

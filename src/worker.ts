@@ -10,7 +10,8 @@ import {
   rpcPing as rpcPingDirect,
   rpcPushEvent as rpcPushEventDirect,
   type OrcaPushEvent,
-  type RpcOpenResult
+  type RpcOpenResult,
+  type WorkspaceStatusEntry
 } from './nvim-rpc'
 import type { NvimSessionItem, NvimSessionsSnapshot } from './protocol'
 
@@ -474,7 +475,7 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
       }
     }
 
-    async function pushEventToNeovim(event: OrcaPushEvent, config: PluginConfig): Promise<void> {
+    async function collectNeovimSockets(config: PluginConfig): Promise<string[]> {
       const targets = new Set<string>()
       if (config.externalSocket && deps.socketExists(config.externalSocket)) {
         targets.add(config.externalSocket)
@@ -486,9 +487,14 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
           targets.add(sock)
         }
       }
-      if (targets.size === 0) return
+      return [...targets]
+    }
+
+    async function pushEventToNeovim(event: OrcaPushEvent, config: PluginConfig): Promise<void> {
+      const targets = await collectNeovimSockets(config)
+      if (targets.length === 0) return
       await Promise.all(
-        [...targets].map(async (sock) => {
+        targets.map(async (sock) => {
           try {
             const res = await deps.rpcPushEvent(sock, event)
             if (!res.ok && res.status !== 'refused') {
@@ -499,6 +505,49 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
           }
         })
       )
+    }
+
+    let lastStatusSnapshotSig = ''
+    let statusSnapshotInFlight = false
+
+    async function pushWorkspaceStatusSnapshot(config: PluginConfig, force = false): Promise<void> {
+      if (statusSnapshotInFlight) return
+      const targets = await collectNeovimSockets(config)
+      if (targets.length === 0) return
+      statusSnapshotInFlight = true
+      try {
+        const listRes = await orca.host.call('workspace.list', { includeStatus: true })
+        const statuses: WorkspaceStatusEntry[] = []
+        for (const ws of listRes?.workspaces ?? []) {
+          if (!ws?.id || !ws.status) continue
+          statuses.push({
+            id: ws.id,
+            state: ws.status.state,
+            unread: ws.status.unread === true,
+            terminalCount: typeof ws.status.terminalCount === 'number' ? ws.status.terminalCount : 0,
+            lastActivityAt: typeof ws.status.lastActivityAt === 'number' ? ws.status.lastActivityAt : null
+          })
+        }
+        if (statuses.length === 0) return
+        statuses.sort((a, b) => a.id.localeCompare(b.id))
+        const sig = statuses
+          .map((s) => `${s.id}:${s.state}:${s.unread ? 1 : 0}:${s.terminalCount}:${s.lastActivityAt ?? 0}`)
+          .join('|')
+        if (!force && sig === lastStatusSnapshotSig) return
+        lastStatusSnapshotSig = sig
+        await pushEventToNeovim(
+          {
+            type: 'workspace.status.snapshot',
+            statuses,
+            receivedAt: Date.now()
+          },
+          config
+        )
+      } catch {
+        // Host may not support includeStatus on older Orca versions
+      } finally {
+        statusSnapshotInFlight = false
+      }
     }
 
     async function resolveWorkspacePath(workspaceId: string): Promise<string | null> {
@@ -763,6 +812,7 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
         },
         config
       )
+      await pushWorkspaceStatusSnapshot(config, false)
     })
 
     orca.events.on('workspace.created', async (evt) => {
@@ -778,6 +828,7 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
         },
         config
       )
+      await pushWorkspaceStatusSnapshot(config, true)
       await broadcastSessions(config)
     })
 
@@ -791,6 +842,7 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
         },
         config
       )
+      await pushWorkspaceStatusSnapshot(config, false)
       if (!context?.workspaceId) {
         await syncStatusBar(null, false, config.tabTitle)
         await broadcastSessions(config)
@@ -868,8 +920,21 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
         },
         config
       )
+      await pushWorkspaceStatusSnapshot(config, true)
       await broadcastSessions(config)
     })
+
+    // Lightweight in-process status diff heartbeat (~1-2ms host IPC, zero CLI spawns).
+    // Only pushes over Unix socket when a workspace's status/unread/terminalCount actually changes.
+    const statusHeartbeat = setInterval(async () => {
+      try {
+        const config = await readConfig()
+        await pushWorkspaceStatusSnapshot(config, false)
+      } catch {
+        // Ignore transient host errors
+      }
+    }, 1500)
+    statusHeartbeat.unref?.()
   }
 }
 

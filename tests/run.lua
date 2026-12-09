@@ -1663,6 +1663,44 @@ test("chat launcher builds safe launch args, merges model efforts, and remembers
 	eq(chat.format_session_meta({ agent = "claude", orcaSessionId = "sid-123" }), "claude · Opus Demo · high")
 end)
 
+test("tree applies live workspace.status.snapshot push events without CLI polling", function()
+	local live = tree_mod.new_live_state()
+	local res = tree_mod.apply_event(live, {
+		type = "workspace.status.snapshot",
+		statuses = {
+			{ id = "wt-a", state = "permission", unread = false, terminalCount = 1, lastActivityAt = 1000 },
+			{ id = "wt-b", state = "working", unread = true, terminalCount = 2, lastActivityAt = 900 },
+			{ id = "wt-c", state = "inactive", unread = false, terminalCount = 0, lastActivityAt = 100 },
+		},
+	})
+	eq(res.changed, true)
+	eq(res.needs_full_refresh, false)
+	eq(tree_mod.live_summary(live), { needs = 1, working = 1 })
+
+	local wts = {
+		{ worktreeId = "wt-a", workspaceKind = "git", repo = "acme", displayName = "alpha", sidebarStatus = "inactive" },
+		{ worktreeId = "wt-b", workspaceKind = "git", repo = "acme", displayName = "beta", sidebarStatus = "inactive" },
+		{ worktreeId = "wt-c", workspaceKind = "git", repo = "acme", displayName = "gamma", sidebarStatus = "active", liveTerminalCount = 1 },
+	}
+	local rows, global_st = tree_mod.build_rows(wts, {
+		live_agents = live.agents,
+		live_ws_statuses = live.workspace_statuses,
+	})
+	eq(global_st.needs, 1)
+	eq(global_st.working, 1)
+	local by_name = {}
+	for _, r in ipairs(rows) do
+		if r.kind == "worktree" then
+			by_name[r.label] = r.status
+		end
+	end
+	eq(by_name.alpha.state, "needs_you")
+	eq(by_name.beta.state, "working")
+	eq(by_name.beta.unread, true)
+	-- wt-c transitioned to inactive/0 terminals in the snapshot so it tucked into collapsed SLEEPING
+	eq(by_name.gamma, nil)
+end)
+
 -- Cleanup temp directories
 for _, d in ipairs(tmp_dirs) do
 	vim.fn.delete(d, "rf")
