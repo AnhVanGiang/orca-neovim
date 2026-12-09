@@ -13,6 +13,7 @@ local M = {}
 
 local NS = vim.api.nvim_create_namespace("orca_hub")
 local TREE_NS = vim.api.nvim_create_namespace("orca_hub_tree")
+local CHAT_ANIM_NS = vim.api.nvim_create_namespace("orca_hub_chat_anim")
 
 -- Module-level live status store updated by real-time push events from Orca worker
 -- even before :Orca is opened (also powers require("orca").statusline()).
@@ -433,6 +434,9 @@ function M.open(opts)
 		chat_just_entered = true,
 		chat_grace_polls = 0,
 		chat_timer = nil,
+		chat_anim_timer = nil,
+		chat_anim_frame = 1,
+		chat_working_since = nil,
 		bg_timer = nil,
 		bg_tick = 0,
 		bg_in_flight = false,
@@ -579,9 +583,65 @@ function M.open(opts)
 		return is_alive() and vim.api.nvim_win_get_tabpage(win) == vim.api.nvim_get_current_tabpage()
 	end
 
+	local function stop_chat_anim()
+		stop_timer(state.chat_anim_timer)
+		state.chat_anim_timer = nil
+		chat.render_working_extmark(buf, CHAT_ANIM_NS, { working = false })
+	end
+
+	local function refresh_chat_anim()
+		if not is_alive() or TABS[state.tab].id ~= "chat" then
+			stop_chat_anim()
+			return
+		end
+		local pending_q = chat.has_pending_question(state.chat_data)
+		local is_working = state.chat_data and state.chat_data.state == "working" and not pending_q
+		if not is_working then
+			stop_chat_anim()
+			return
+		end
+		chat.render_working_extmark(buf, CHAT_ANIM_NS, {
+			working = true,
+			frame = state.chat_anim_frame,
+			tool = chat.active_running_tool(state.chat_data),
+			since_ms = state.chat_working_since,
+			indent = "  ",
+		})
+	end
+
+	local function start_chat_anim()
+		if not is_visible() or TABS[state.tab].id ~= "chat" then
+			return
+		end
+		if not state.chat_working_since then
+			state.chat_working_since = vim.uv.now()
+		end
+		refresh_chat_anim()
+		if state.chat_anim_timer then
+			return
+		end
+		state.chat_anim_timer = vim.uv.new_timer()
+		state.chat_anim_timer:start(120, 120, function()
+			vim.schedule(function()
+				if not is_visible() or TABS[state.tab].id ~= "chat" then
+					stop_chat_anim()
+					return
+				end
+				local pending_q = chat.has_pending_question(state.chat_data)
+				if not (state.chat_data and state.chat_data.state == "working" and not pending_q) then
+					stop_chat_anim()
+					return
+				end
+				state.chat_anim_frame = (state.chat_anim_frame % #chat.SPINNER_FRAMES) + 1
+				refresh_chat_anim()
+			end)
+		end)
+	end
+
 	local function stop_chat_poll()
 		stop_timer(state.chat_timer)
 		state.chat_timer = nil
+		stop_chat_anim()
 	end
 
 	local function stop_bg_poll()
@@ -1264,11 +1324,13 @@ function M.open(opts)
 			local target_label = state.chat_label or state.session_label or state.bot_name or context_name
 			local pending_q = chat.has_pending_question(state.chat_data)
 			local st = state.chat_data and state.chat_data.state or ""
+			local meta = chat.format_session_meta(state.chat_data)
+			local meta_str = meta ~= "" and (" (" .. meta .. ")") or ""
 			local st_str = pending_q and "? prompt pending in Orca (press O)"
 				or (st == "working" and "working ⟳ (live)" or (st ~= "" and st or "idle"))
 			local hdr_hl = pending_q and "DiagnosticWarn"
 				or (st == "working" and "DiagnosticInfo" or "OrcaHeader")
-			add_line(string.format("  CHAT · %s [%s]", target_label, st_str), { { 0, -1, hdr_hl } })
+			add_line(string.format("  CHAT · %s%s [%s]", target_label, meta_str, st_str), { { 0, -1, hdr_hl } })
 			add_line("  " .. string.rep("─", win_w), { { 0, -1, "OrcaDivider" } })
 			if state.chat_err then
 				add_line("  Error reading chat: " .. state.chat_err, { { 0, -1, "DiagnosticError" } })
@@ -1516,8 +1578,12 @@ function M.open(opts)
 			if state.chat_data then
 				state.chat_just_entered = false
 			end
-		elseif cur_line < first_data_row or cur_line > #lines then
-			vim.api.nvim_win_set_cursor(win, { math.min(first_data_row, #lines), 0 })
+			refresh_chat_anim()
+		else
+			stop_chat_anim()
+			if cur_line < first_data_row or cur_line > #lines then
+				vim.api.nvim_win_set_cursor(win, { math.min(first_data_row, #lines), 0 })
+			end
 		end
 	end
 
@@ -1687,9 +1753,21 @@ function M.open(opts)
 			local lines = chat.format_chat_entries(res)
 			local sig = target_sid .. ":" .. st .. ":" .. tostring(pending_q or "") .. ":" .. table.concat(lines, "\n")
 			state.chat_data = res
+			if st == "working" and not pending_q then
+				if not state.chat_working_since then
+					state.chat_working_since = vim.uv.now()
+				end
+			else
+				state.chat_working_since = nil
+			end
 			if not is_poll or sig ~= state.chat_sig then
 				state.chat_sig = sig
 				render()
+			end
+			if is_visible() and TABS[state.tab].id == "chat" and st == "working" and not pending_q then
+				start_chat_anim()
+			else
+				stop_chat_anim()
 			end
 			if is_visible() and TABS[state.tab].id == "chat" and (st == "working" or pending_q ~= nil) then
 				state.chat_grace_polls = 0
@@ -1843,6 +1921,12 @@ function M.open(opts)
 		end
 		chat.send_to_session(target_sid, target_label, input, function(ok, req_id)
 			if ok then
+				if not chat.has_pending_question(state.chat_data) then
+					state.chat_data = state.chat_data or { entries = {} }
+					state.chat_data.state = "working"
+					state.chat_working_since = vim.uv.now()
+					start_chat_anim()
+				end
 				state.chat_grace_polls = 8
 				start_chat_poll()
 				if is_alive() and TABS[state.tab].id == "chat" then

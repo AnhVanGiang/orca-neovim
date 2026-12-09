@@ -278,6 +278,101 @@ function M.message(opts)
 	end)
 end
 
+local SPINNER_FRAMES = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }
+local DOCK_ANIM_NS = vim.api.nvim_create_namespace("orca_chat_dock_anim")
+
+local function active_running_tool(res)
+	local entries = res and res.entries or {}
+	for i = #entries, 1, -1 do
+		local e = entries[i]
+		if type(e) == "table" and e.kind == "tool" then
+			local st = type(e.state) == "string" and e.state:lower() or ""
+			if st == "running" or st == "in_progress" or st == "in-progress" or st == "pending" then
+				return type(e.name) == "string" and e.name ~= "" and e.name or "tool"
+			end
+		end
+	end
+	return nil
+end
+
+local function format_session_meta(res, ag)
+	local parts = {}
+	local agent = (type(res) == "table" and type(res.agent) == "string" and res.agent ~= "" and res.agent)
+		or (type(ag) == "table" and type(ag.agent) == "string" and ag.agent ~= "" and ag.agent)
+		or nil
+	local model = (type(res) == "table" and type(res.model) == "string" and res.model ~= "" and res.model)
+		or (type(ag) == "table" and type(ag.model) == "string" and ag.model ~= "" and ag.model)
+		or nil
+	local effort = (type(res) == "table" and type(res.effort) == "string" and res.effort ~= "" and res.effort)
+		or (type(ag) == "table" and type(ag.effort) == "string" and ag.effort ~= "" and ag.effort)
+		or nil
+	local ctx = (type(res) == "table" and (res.contextRemainingPercent or res.contextPercent or res.context))
+		or (type(ag) == "table" and (ag.contextRemainingPercent or ag.contextPercent or ag.context))
+		or nil
+
+	if agent then
+		table.insert(parts, agent)
+	end
+	if model and model ~= agent then
+		table.insert(parts, model)
+	end
+	if effort then
+		table.insert(parts, effort)
+	end
+	if type(ctx) == "number" then
+		table.insert(parts, string.format("%d%% ctx", math.floor(ctx + 0.5)))
+	elseif type(ctx) == "string" and ctx ~= "" then
+		table.insert(parts, ctx)
+	end
+	return table.concat(parts, " · ")
+end
+
+local function format_elapsed(since_ms)
+	if type(since_ms) ~= "number" or since_ms <= 0 then
+		return ""
+	end
+	local sec = math.max(0, math.floor((vim.uv.now() - since_ms) / 1000))
+	if sec >= 60 then
+		return string.format("%dm%02ds", math.floor(sec / 60), sec % 60)
+	end
+	return string.format("%ds", sec)
+end
+
+local function render_working_extmark(buf, ns, opts)
+	if not buf or not vim.api.nvim_buf_is_valid(buf) then
+		return
+	end
+	vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+	if not opts or opts.working ~= true then
+		return
+	end
+	local frame_idx = ((tonumber(opts.frame) or 1) - 1) % #SPINNER_FRAMES + 1
+	local spin = SPINNER_FRAMES[frame_idx]
+	local pad = opts.indent or ""
+	local chunks = {
+		{ pad .. spin .. " Working…", "DiagnosticInfo" },
+	}
+	local details = {}
+	if type(opts.tool) == "string" and opts.tool ~= "" then
+		table.insert(details, "running " .. opts.tool)
+	end
+	local elapsed = format_elapsed(opts.since_ms)
+	if elapsed ~= "" then
+		table.insert(details, elapsed)
+	end
+	if #details > 0 then
+		table.insert(chunks, { "  (" .. table.concat(details, " · ") .. ")", "Comment" })
+	end
+	local last_row = math.max(0, vim.api.nvim_buf_line_count(buf) - 1)
+	pcall(vim.api.nvim_buf_set_extmark, buf, ns, last_row, 0, {
+		virt_lines = {
+			{ { "", "Normal" } },
+			chunks,
+		},
+		virt_lines_above = false,
+	})
+end
+
 local function has_pending_question(res)
 	local entries = res and res.entries or {}
 	for i = #entries, 1, -1 do
@@ -1138,6 +1233,11 @@ function M.open_dock(opts)
 		last_sig = "",
 		last_state = "",
 		pending_question = nil,
+		running_tool = nil,
+		meta_badge = "",
+		working_since = nil,
+		anim_frame = 1,
+		anim_timer = nil,
 		grace_polls = 0,
 		timer = nil,
 		active_wait = nil,
@@ -1150,6 +1250,15 @@ function M.open_dock(opts)
 			pcall(state.timer.close, state.timer)
 			state.timer = nil
 		end
+	end
+
+	local function stop_anim()
+		if state.anim_timer then
+			pcall(state.anim_timer.stop, state.anim_timer)
+			pcall(state.anim_timer.close, state.anim_timer)
+			state.anim_timer = nil
+		end
+		render_working_extmark(buf, DOCK_ANIM_NS, { working = false })
 	end
 
 	local function cancel_wait()
@@ -1175,6 +1284,7 @@ function M.open_dock(opts)
 	local function close()
 		state.closed = true
 		stop_poll()
+		stop_anim()
 		cancel_wait()
 		if dock_by_tab[tabpage] and dock_by_tab[tabpage].buf == buf then
 			dock_by_tab[tabpage] = nil
@@ -1201,19 +1311,75 @@ function M.open_dock(opts)
 			or "Chat"
 		local st = state.last_state or ""
 		local has_pending = state.pending_question ~= nil
+		local is_working = st == "working" and not has_pending
 		local st_hl = has_pending and "%#DiagnosticWarn#"
-			or (st == "working" and "%#DiagnosticInfo#"
+			or (is_working and "%#DiagnosticInfo#"
 				or ((st == "blocked" or st == "waiting") and "%#DiagnosticError#" or "%#Comment#"))
-		local st_txt = has_pending and " [? prompt in Orca]"
-			or (st == "working" and " [working ⟳]" or (st ~= "" and (" [" .. st .. "]") or ""))
+		local st_txt
+		if has_pending then
+			st_txt = " [? prompt in Orca]"
+		elseif is_working then
+			local spin = SPINNER_FRAMES[((state.anim_frame - 1) % #SPINNER_FRAMES) + 1]
+			local el = format_elapsed(state.working_since)
+			st_txt = el ~= "" and (" [" .. spin .. " working " .. el .. "]") or (" [" .. spin .. " working]")
+		else
+			st_txt = st ~= "" and (" [" .. st .. "]") or ""
+		end
+		local meta_txt = (type(state.meta_badge) == "string" and state.meta_badge ~= "")
+				and (" %#Comment#(" .. esc_wb(state.meta_badge) .. ")%#WinBar#")
+			or ""
 		vim.wo[win].winbar = "%#OrcaBrand# ◆ Chat %#WinBar# "
 			.. esc_wb(lbl)
+			.. meta_txt
 			.. st_hl
 			.. esc_wb(st_txt)
 			.. "%<%#WinBar#%=%#Comment# i:reply · O:Orca · /:switch · q:close "
 		if input_box and input_box.is_alive() then
 			input_box.set_label(lbl, has_pending and "Prompt pending in Orca" or false)
 		end
+	end
+
+	local function refresh_anim_frame()
+		if not is_alive() then
+			stop_anim()
+			return
+		end
+		local is_working = state.last_state == "working" and state.pending_question == nil
+		if not is_working then
+			stop_anim()
+			return
+		end
+		render_working_extmark(buf, DOCK_ANIM_NS, {
+			working = true,
+			frame = state.anim_frame,
+			tool = state.running_tool,
+			since_ms = state.working_since,
+		})
+		update_winbar()
+	end
+
+	local function start_anim()
+		if state.closed or not is_visible() then
+			return
+		end
+		if not state.working_since then
+			state.working_since = vim.uv.now()
+		end
+		refresh_anim_frame()
+		if state.anim_timer then
+			return
+		end
+		state.anim_timer = vim.uv.new_timer()
+		state.anim_timer:start(120, 120, function()
+			vim.schedule(function()
+				if state.closed or not is_visible() or state.last_state ~= "working" or state.pending_question ~= nil then
+					stop_anim()
+					return
+				end
+				state.anim_frame = (state.anim_frame % #SPINNER_FRAMES) + 1
+				refresh_anim_frame()
+			end)
+		end)
 	end
 
 	local function write_lines(lines, force_bottom)
@@ -1228,7 +1394,12 @@ function M.open_dock(opts)
 		vim.bo[buf].modifiable = true
 		vim.api.nvim_buf_set_lines(buf, 0, -1, false, safe)
 		vim.bo[buf].modifiable = false
-		update_winbar()
+		if state.last_state == "working" and state.pending_question == nil then
+			refresh_anim_frame()
+		else
+			stop_anim()
+			update_winbar()
+		end
 		if at_bottom then
 			pcall(vim.api.nvim_win_set_cursor, win, { math.max(1, #safe), 0 })
 		end
@@ -1361,15 +1532,34 @@ function M.open_dock(opts)
 			state.in_flight = false
 			local pending_q = has_pending_question(res)
 			state.pending_question = pending_q
+			state.running_tool = active_running_tool(res)
+			state.meta_badge = format_session_meta(res, tgt.ag)
 			local st = pending_q and "waiting" or (res and res.state or (tgt.kind == "terminal" and "terminal" or "idle"))
 			local lines = format_chat_entries(res)
+			if st == "working" and not pending_q then
+				if not state.working_since then
+					state.working_since = vim.uv.now()
+				end
+			else
+				state.working_since = nil
+			end
 			state.last_state = st
 			local sig = tgt.session_id .. ":" .. st .. ":" .. tostring(pending_q or "") .. ":" .. table.concat(lines, "\n")
 			if not is_poll or sig ~= state.last_sig then
 				state.last_sig = sig
 				write_lines(lines, force_bottom)
 			else
-				update_winbar()
+				if st == "working" and not pending_q then
+					refresh_anim_frame()
+				else
+					stop_anim()
+					update_winbar()
+				end
+			end
+			if is_visible() and st == "working" and not pending_q then
+				start_anim()
+			else
+				stop_anim()
 			end
 			if is_visible() and (st == "working" or pending_q ~= nil) then
 				state.grace_polls = 0
@@ -1392,8 +1582,12 @@ function M.open_dock(opts)
 		state.last_sig = ""
 		state.last_state = ""
 		state.pending_question = nil
+		state.running_tool = nil
+		state.meta_badge = ""
+		state.working_since = nil
 		state.limit = 16
 		stop_poll()
+		stop_anim()
 		cancel_wait()
 		write_lines({ "_Resolving workspace agent chat..._" }, true)
 		resolve_workspace_chat_target(next_wt, explicit_sid, explicit_label, function(tgt)
@@ -1438,6 +1632,11 @@ function M.open_dock(opts)
 		M.send_to_session(tgt.session_id, tgt.label or "Agent", input, function(ok, req_id)
 			if not is_alive() or not ok then
 				return
+			end
+			if not state.pending_question then
+				state.last_state = "working"
+				state.working_since = vim.uv.now()
+				start_anim()
 			end
 			state.grace_polls = 8
 			start_poll()
@@ -1545,6 +1744,7 @@ function M.open_dock(opts)
 		callback = function()
 			if not is_visible() then
 				stop_poll()
+				stop_anim()
 			end
 		end,
 	})
@@ -1553,11 +1753,15 @@ function M.open_dock(opts)
 		callback = function()
 			if not is_alive() then
 				stop_poll()
+				stop_anim()
 				pcall(vim.api.nvim_del_augroup_by_id, au)
 				return
 			end
 			if is_visible() then
 				vim.schedule(update_winbar)
+				if state.last_state == "working" and not state.pending_question then
+					start_anim()
+				end
 				if state.last_state == "working" or state.grace_polls > 0 then
 					fetch_and_render(true, false)
 				end
@@ -1570,6 +1774,7 @@ function M.open_dock(opts)
 		callback = function()
 			state.closed = true
 			stop_poll()
+			stop_anim()
 			cancel_wait()
 			if input_box then
 				pcall(input_box.close)
@@ -1652,6 +1857,10 @@ function M.notify_event(evt)
 	end
 end
 
+M.SPINNER_FRAMES = SPINNER_FRAMES
+M.active_running_tool = active_running_tool
+M.format_session_meta = format_session_meta
+M.render_working_extmark = render_working_extmark
 M.format_chat_entries = format_chat_entries
 M.has_pending_question = has_pending_question
 M.list_agent_terminals = list_agent_terminals

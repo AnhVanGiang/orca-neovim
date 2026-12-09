@@ -1563,6 +1563,45 @@ test("orca.build_tab_switch_items orders Main Orca Hub, open tabs, and remaining
 	vim.cmd.tabclose()
 end)
 
+test("chat working animation helpers extract running tool, session metadata, and render/clear extmarks", function()
+	local res = {
+		agent = "claude",
+		model = "sonnet",
+		effort = "high",
+		contextRemainingPercent = 72,
+		state = "working",
+		entries = {
+			{ kind = "tool", name = "read_file", state = "completed" },
+			{ kind = "tool", name = "execute", state = "running" },
+		},
+	}
+	eq(chat.active_running_tool(res), "execute")
+	eq(chat.format_session_meta(res), "claude · sonnet · high · 72% ctx")
+	eq(chat.active_running_tool({ entries = { { kind = "tool", name = "read_file", state = "completed" } } }), nil)
+
+	local buf = vim.api.nvim_create_buf(false, true)
+	vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "## Bot / Agent", "Checking..." })
+	local ns = vim.api.nvim_create_namespace("test_chat_anim")
+	chat.render_working_extmark(buf, ns, {
+		working = true,
+		frame = 2,
+		tool = "execute",
+		since_ms = vim.uv.now() - 4000,
+	})
+	local marks = vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, { details = true })
+	eq(#marks, 1)
+	local vl = marks[1][4].virt_lines
+	ok(type(vl) == "table" and #vl == 2, "expected blank spacer + animated status virtual line")
+	contains(vl[2][1][1], chat.SPINNER_FRAMES[2])
+	contains(vl[2][1][1], "Working")
+	contains(vl[2][2][1], "running execute")
+
+	-- Clearing removes the extmark completely
+	chat.render_working_extmark(buf, ns, { working = false })
+	eq(#vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, {}), 0)
+	vim.api.nvim_buf_delete(buf, { force = true })
+end)
+
 -- Cleanup temp directories
 for _, d in ipairs(tmp_dirs) do
 	vim.fn.delete(d, "rf")
