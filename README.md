@@ -8,7 +8,7 @@ Use it either as **one standalone Neovim ("Orca TUI")** in your own terminal emu
 
 | Mode | How it works | What to install |
 |---|---|---|
-| **1. Standalone External Neovim ("Orca TUI")** *(recommended for Ghostty / Kitty / WezTerm / tmux)* | Run **one** standalone `nvim` outside Orca. `:Orca` gives you full access to **all** Orca bots, items, worktrees (`:tabnew` + `:tcd`), PRs/MRs, live chats, agents, and batched code reviews via `orca` CLI. Press `B` in `:Orca` (or `s` on a tree) to switch active bot/tree context anytime. | **Neovim plugin only** (`lazy.nvim`). *Optional:* start `nvim --listen /tmp/orca-nvim.sock` and set `externalSocket` (+ `externalApp`) in the Orca desktop plugin so `Cmd+Opt+V` in Orca jumps straight into your external Neovim. |
+| **1. Standalone External Neovim ("Orca TUI")** *(recommended for Ghostty / Kitty / WezTerm / tmux)* | Run **one** standalone `nvim` outside Orca. `:Orca` gives you an Orca-GUI-modeled 2-pane hub (left bots/workspaces tree + right 6-view detail pane) across **all** Orca bots, items, PRs/MRs, live chats, agents, and agent docs. Press `<CR>` on any worktree to open a `:tcd`'d tab with its live agent chat docked on the right. | **Neovim plugin** (`lazy.nvim`). *Recommended:* also install the Orca desktop plugin + start `nvim --listen /tmp/orca-nvim.sock` (`externalSocket`) for real-time `agent.status.changed` push toasts and `Cmd+Opt+V` GUI → Neovim jumps. |
 | **2. Embedded Single-Neovim-per-Tree** | Orca runs **one** socket-backed `nvim` tab at each program tree root (`singlePerTree = true`). Pressing `Cmd+Opt+V` in any child worktree focuses that root `nvim` and switches its Neovim tab via `<2ms` direct msgpack-RPC; `Cmd+Opt+Shift+V` opens the cross-tree switcher sidebar. | **Neovim plugin + Orca desktop plugin** |
 | **3. Embedded Per-Workspace Neovim** | One embedded `nvim` tab per individual worktree (`singlePerTree = false`). | **Neovim plugin + Orca desktop plugin** |
 
@@ -32,20 +32,48 @@ Run `:checkhealth orca` inside Neovim to verify your setup.
 
 ## Install
 
-### 1. Neovim plugin (`lazy.nvim`) — all you need for Standalone Orca TUI
+### Quick Install with Your Coding Agent
+Copy-paste this into **Claude Code, Codex, Orca Chat, or any coding agent** to install and wire everything up for your Neovim config automatically:
+
+```text
+Install and configure https://github.com/AnhVanGiang/orca-neovim in my Neovim setup:
+1. Inspect my Neovim config (usually ~/.config/nvim) to see my plugin manager (lazy.nvim, LazyVim, packer, etc.) and where plugin specs live.
+2. Add the plugin spec for "AnhVanGiang/orca-neovim" (with name = "orca.nvim", main = "orca", branch = "main", event = "VeryLazy", and default opts) in the right plugins folder, and wire require("orca").statusline() into my statusline if I use lualine.
+3. Sync/install the plugin and verify it loads cleanly with `nvim --headless "+checkhealth orca" +qa` (no errors).
+4. Check if `orca` CLI is installed (`which orca`). If yes, ask me whether I want:
+   - Standalone External Neovim ("Orca TUI") with live status push + Cmd+Opt+V (install Orca desktop plugin via `orca plugin install https://github.com/AnhVanGiang/orca-neovim --json`, then guide me to launch `nvim --listen /tmp/orca-nvim.sock` and set `externalSocket`), OR
+   - Embedded Neovim inside Orca (`orca plugin install https://github.com/AnhVanGiang/orca-neovim --json`).
+   Never approve plugin capability fingerprints without showing them to me first.
+5. Summarize the keymaps (<leader>oO for :Orca hub, <leader>oj for :OrcaJump, <leader>oC for right-side workspace chat dock) and any remaining manual step.
+```
+
+### 1. Manual Install — Neovim plugin (`lazy.nvim`)
 Use `event = "VeryLazy"` so default keymaps register automatically and eager background preloading warms caches on startup (commands are also lazily bootstrapped via `plugin/orca.lua`):
 ```lua
 return {
   "AnhVanGiang/orca-neovim",
   -- or local checkout: dir = "/path/to/orca-neovim",
   name = "orca.nvim",
+  main = "orca",
+  branch = "main",
   event = "VeryLazy",
   opts = {
     prefix = "<leader>o", -- remap all bindings in one line (collision-free with LazyVim), or set false
-    hub = { layout = "tab" }, -- "tab" | "float"
+    hub = {
+      layout = "tab", -- "tab" | "float"
+      sidebar = true, -- 2-pane Orca GUI sidebar tree (toggle with S or <C-b>)
+      sidebar_width = 32,
+      collapse_workspaces = false, -- set true to start with WORKSPACES section collapsed (toggle with W)
+    },
     worktrees = {
       open = "tab",     -- "tab" (single nvim tab per worktree) | "orca_nvim"
       picker = "files", -- "files" | "explorer" | "none"
+      chat_dock = true, -- dock workspace's live agent chat on the right when entering a worktree tab
+    },
+    notifications = {
+      enabled = true, -- in-editor toasts on live agent status transitions (requires Orca desktop plugin push)
+      on_needs_you = true,
+      on_done = true,
     },
     comments = {
       sign_text = "◆",
@@ -66,7 +94,7 @@ return {
 ```
 Existing user/LazyVim mappings are **never overwritten** unless you set `keymaps = { force = true }`.
 
-### 2. Orca desktop plugin *(optional — for `Cmd+Opt+V` GUI → Neovim jumps & sidebar switcher)*
+### 2. Orca desktop plugin *(for live status push, in-editor toasts, `Cmd+Opt+V` jumps & sidebar switcher)*
 Install directly from GitHub:
 ```sh
 orca plugin install https://github.com/AnhVanGiang/orca-neovim --json
@@ -81,7 +109,7 @@ orca plugin dev load /path/to/orca-neovim --json
   ```sh
   nvim --listen /tmp/orca-nvim.sock
   ```
-  Then set **External Neovim RPC socket** (`externalSocket`) to `/tmp/orca-nvim.sock` (and optionally **External terminal app** e.g. `Ghostty` on macOS) in **Orca Settings → Plugins → Neovim**. Now `Cmd+Opt+V` in any Orca workspace switches tabs straight in your external Neovim without opening embedded tabs inside Orca.
+  Then set **External Neovim RPC socket** (`externalSocket`) to `/tmp/orca-nvim.sock` (and optionally **External terminal app** e.g. `Ghostty` on macOS) in **Orca Settings → Plugins → Neovim**. Now Orca pushes real-time `agent.status.changed` / `workspace.*` events straight into Neovim (updating the sidebar tree, statusline, and in-editor toasts with zero polling), and `Cmd+Opt+V` in any Orca workspace switches tabs straight in your external Neovim.
 
 ### 3. Statusline (`lualine.nvim`, optional)
 `require("orca").statusline()` shows queued review comment counts (`◆ N`) and `needs-you` bot items (`! M`), returning `""` when idle:
@@ -107,14 +135,16 @@ Remap every binding in one line with `opts = { prefix = "<leader>g" }`, disable 
 
 | Key | Mode | Action |
 |---|---|---|
-| `<prefix>O` | `n` | Open sticky-winbar `:Orca` hub |
+| `<prefix>O` | `n` | Open 2-pane `:Orca` hub |
+| `<prefix>j` | `n` | Jump directly to the latest needs-you agent or bot item (`:OrcaJump`) |
+| `<prefix>C` | `n` | Toggle right-side docked live workspace agent chat (`:OrcaChat`) |
 | `<prefix>w` / `<prefix>W` | `n` | Worktrees picker (tree / all) |
 | `<prefix>a` | `n` | Active agents picker |
 | `<prefix>i` | `n` | Bot items picker (`needs-you` first) |
 | `<prefix>m` / `<prefix>M` | `n`, `v` | Message tree bot (or pick any chat) with file/selection |
 | `<prefix>r` | `n` | Read bot chat in live-polling float |
 | `<prefix>p` | `n` | Open PRs / MRs picker (`gh`/`glab` auto-detected from git remote) |
-| `<prefix>c` | `n` | Changed/touched files (`+N -M`, `new` badge) |
+| `<prefix>c` | `n` | Agent docs & changed files (`MD`/`HTML`/`PDF` + `+N -M` git stats) |
 | `<prefix>n` | `n`, `v` | Add extmark-anchored code-review comment (line or visual range, works in `DiffviewOpen`) |
 | `<prefix>N` | `n` | List / jump / edit / delete queued review comments |
 | `<prefix>s` | `n` | Send batched review comments (grouped by repo/branch with `file:L1-L2` + 3-line snippet) to Bot Home or terminal agent |
@@ -123,13 +153,15 @@ Remap every binding in one line with `opts = { prefix = "<leader>g" }`, disable 
 
 ## Neovim commands & hub (`:Orca`)
 See `:help orca` for full reference.
-- `:Orca [items|worktrees|mrs|chat|agents|bot|files|comments|message|open|diff]` — opens the sticky-winbar tabbed hub (`1`–`6` / `<Tab>` switch views, `B` switches active bot/tree or All Bots, `/` opens full `Snacks.picker`, `A` toggles tree/bot ↔ all, `R` refreshes, `g?` help, `q` closes):
-  - **1 Items:** bot items sorted with `! NEEDS YOU` first (`<CR>` detail + multiple-choice answer via chat, `O` Orca GUI, `n` / `<BS>` needs-you toggle)
-  - **2 Worktrees:** nested bot/worktree tree (`<CR>` open/reuse single-`nvim` tab, `s` scope `:Orca` hub to this bot/tree, `o` separate socket-backed Orca `nvim`, `l` `lazygit`, `d` `DiffviewOpen`, `O` Orca GUI, `c` `:tcd`)
-  - **3 MRs:** parallel `gh`/`glab` open PRs/MRs across the tree (`<CR>` `DiffviewOpen`, `l` `lazygit`, `b` browser, `m` ask bot)
-  - **4 Chat:** live-polling bot/agent chat (pauses off-tab, `m` reply + `agent wait` flush)
-  - **5 Agents:** active agents in the tree (`<CR>` opens in Tab 4 Chat, `r` focuses out to Orca GUI)
-  - **6 Bot:** `SOUL.md` / `MEMORY.md` / `memory/*.md` (`<CR>` edit), memory facts (`x` calls `orca bot memory forget`), automations (`<CR>` prompt & run history, `p` run, `t` toggle, `x` remove), MCP tools
+- `:Orca [items|mrs|chat|agents|bot|files|docs|tree|sidebar|jump]` — opens the 2-pane Orca-GUI-modeled hub (**left:** `PINNED`, `BOTS`, active `WORKSPACES`, collapsed `SLEEPING` tree with rolled-up status glyphs `!`/`●`/`•`/`○`; **right:** 6-view detail pane):
+  - **Left tree:** `j`/`k` auto-previews on the right, `<CR>` enters the workspace session (`:tcd` tab + right-side live agent Chat dock) or toggles folds, `]n`/`[n` jump needs-you rows, `m` replies directly, `S` / `<C-b>` hides/shows sidebar, `W` collapses `WORKSPACES`, `l`/`<C-l>` focuses right pane.
+  - **1 Items:** bot items sorted with `! NEEDS YOU` first (`<CR>` detail + interactive decision answers via multi-line composer, `O` Orca GUI, `n` needs-you filter)
+  - **2 MRs:** parallel `gh`/`glab` open PRs/MRs (`<CR>` `DiffviewOpen`, `L` `lazygit`, `b` browser, `m` ask bot)
+  - **3 Chat:** live-polling bot/agent chat (targets blocked/working agent first, `m` multi-line reply composer)
+  - **4 Agents:** active agents (`<CR>` open in Chat tab, `e` open worktree tab with that chat docked on the right, `O` Orca GUI)
+  - **5 Bot:** `SOUL.md` / `MEMORY.md` / `memory/*.md` (`<CR>` edit), memory facts (`x` forgets), automations (`<CR>` details/runs, `p` run, `t` toggle, `x` remove), MCP tools
+  - **6 Files:** agent-created docs (`.md`, `.html`, `.pdf`, `.csv`, images), git touched files, and Orca artifacts (`<CR>` smart open — Neovim for markdown/code, browser/viewer for HTML/PDF/images; `p` float preview; `e` edit; `b` browser; `O` Orca GUI; `f` Docs-only filter)
+- Workspace chat & attention jumps: `:OrcaChat` (toggle right-side live chat dock in any worktree tab), `:OrcaJump` (jump straight to latest alerted agent/item), `:OrcaNotifyTest [needs_you|done]`.
 - Batched code-review annotations: `:OrcaComment [text]` (supports ranges), `:OrcaComments`, `:OrcaCommentsSend [bot|paste|submit|clipboard]` (clears only the delivered batch on success), `:OrcaCommentsClear`.
 - Diagnostics & docs: `:checkhealth orca`, `:help orca`.
 
