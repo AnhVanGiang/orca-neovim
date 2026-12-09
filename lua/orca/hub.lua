@@ -281,6 +281,7 @@ function M.on_event(evt)
 			and active_hub.tabpage ~= nil
 			and vim.api.nvim_get_current_tabpage() == active_hub.tabpage
 		pcall(notify_mod.on_agent_event, evt, prev_state, { hub_visible = hub_visible })
+		pcall(chat.notify_event, evt)
 		if active_hub and active_hub.is_alive() and active_hub.handle_event then
 			pcall(active_hub.handle_event, evt, res)
 		end
@@ -317,8 +318,8 @@ local function open_help_float(tab_id)
 		"## Left Sidebar Tree",
 		"- `j` / `k` — Move cursor (auto-updates right pane after 120ms)",
 		"- `]n` / `[n` — Jump to next / previous needs-you row",
-		"- `<CR>` — Select & focus right pane (or toggle fold on section/repo/bot)",
-		"- `e` — Open worktree or bot folder in a Neovim code tab",
+		"- `<CR>` — Enter workspace session (`:tcd` tab + right-side live agent Chat dock), or toggle fold on section/repo/bot",
+		"- `e` — Enter bot or worktree session (`:tcd` tab + right-side live Chat dock)",
 		"- `m` — Reply to selected bot / worktree's active agent (multi-line composer)",
 		"- `l` / `h` / `za` — Expand / collapse node (or jump to parent / detail pane)",
 		"- `W` — Collapse or expand the `WORKSPACES` section",
@@ -2534,6 +2535,20 @@ function M.open(opts)
 		if entry and entry.kind == "file" then
 			leave_for_action()
 			files_mod.open_file(entry.file, { mode = "nvim" })
+		elseif entry and entry.kind == "agent" and entry.ag.worktreeId then
+			local target_wt = nil
+			for _, w in ipairs(state.all_wts) do
+				if cli.wt_id(w) == entry.ag.worktreeId then
+					target_wt = w
+					break
+				end
+			end
+			if target_wt then
+				leave_for_action()
+				require("orca").open_worktree(target_wt, entry.ag.workspace or target_wt.displayName, {
+					session_id = entry.ag.orcaSessionId,
+				})
+			end
 		end
 	end, map_opts)
 
@@ -2780,15 +2795,14 @@ function M.open(opts)
 			end
 			if row.kind == "section" or row.kind == "repo" then
 				toggle_fold(row)
-			elseif row.kind == "worktree" then
-				select_tree_node(row)
-				if vim.api.nvim_win_is_valid(win) then
-					vim.api.nvim_set_current_win(win)
-				end
+			elseif row.kind == "worktree" and row.wt then
+				require("orca").open_worktree(row.wt, row.label)
 			elseif row.kind == "bot" then
 				select_tree_node(row)
 				if row.has_children then
 					toggle_fold(row)
+				elseif row.wt then
+					require("orca").open_worktree(row.wt, row.label)
 				elseif vim.api.nvim_win_is_valid(win) then
 					vim.api.nvim_set_current_win(win)
 				end

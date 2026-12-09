@@ -20,6 +20,8 @@ local DEFAULT_CONFIG = {
 	worktrees = {
 		open = "tab", -- "tab" (single nvim tab per worktree) | "orca_nvim" (separate nvim in Orca)
 		picker = "files", -- "files" | "explorer" | "none"
+		chat_dock = true, -- dock workspace's live agent chat on the right when entering a worktree tab
+		chat_width = nil, -- optional fixed width in cols (default: ~40%, clamped 44..68)
 	},
 	nvim = {
 		command = "nvim", -- matches Orca plugin setting `command`
@@ -67,6 +69,7 @@ local DEFAULT_CONFIG = {
 		message = "m",
 		message_pick = "M",
 		read = "r",
+		chat_dock = "C",
 		mrs = "p",
 		files = "c",
 		ref = "y",
@@ -151,8 +154,10 @@ local function focus_or_create_nvim(wt, display_name)
 	end)
 end
 
---- Open or reuse a Neovim tab :tcd'd to wt.path inside this single nvim instance.
-function M.open_worktree_tab(wt, display_name)
+--- Open or reuse a Neovim tab :tcd'd to wt.path inside this single nvim instance,
+--- optionally docking that workspace's live agent chat on the right (Orca ADE layout).
+function M.open_worktree_tab(wt, display_name, opts)
+	opts = opts or {}
 	local path = wt and wt.path
 	if type(path) ~= "string" or path == "" then
 		cli.notify("No filesystem path for " .. tostring(display_name), vim.log.levels.WARN)
@@ -160,13 +165,26 @@ function M.open_worktree_tab(wt, display_name)
 	end
 	local target = cli.normalize_path(path)
 	local hub_tab = hub.get_tabpage and hub.get_tabpage() or nil
+	local want_dock = opts.open_chat ~= false
+		and (M.config.worktrees and M.config.worktrees.chat_dock ~= false)
+		and type(wt) == "table"
+		and cli.wt_id(wt) ~= ""
 
 	for idx, tp in ipairs(vim.api.nvim_list_tabpages()) do
 		if tp ~= hub_tab then
 			local tab_cwd = cli.normalize_path(vim.fn.getcwd(-1, idx))
 			if tab_cwd == target then
 				vim.api.nvim_set_current_tabpage(tp)
-				cli.notify("Switched to tab: " .. (display_name or vim.fs.basename(path)))
+				if want_dock then
+					chat.open_dock({
+						wt = wt,
+						label = display_name,
+						session_id = opts.session_id,
+						width = M.config.worktrees and M.config.worktrees.chat_width or nil,
+						focus = false,
+					})
+				end
+				cli.notify("Switched to workspace: " .. (display_name or vim.fs.basename(path)))
 				return
 			end
 		end
@@ -174,7 +192,16 @@ function M.open_worktree_tab(wt, display_name)
 
 	vim.cmd.tabnew()
 	vim.cmd.tcd(vim.fn.fnameescape(path))
-	local picker_mode = M.config.worktrees and M.config.worktrees.picker or "files"
+	if want_dock then
+		chat.open_dock({
+			wt = wt,
+			label = display_name,
+			session_id = opts.session_id,
+			width = M.config.worktrees and M.config.worktrees.chat_width or nil,
+			focus = false,
+		})
+	end
+	local picker_mode = opts.picker or (M.config.worktrees and M.config.worktrees.picker) or "files"
 	local has_snacks, snacks = pcall(require, "snacks")
 	if has_snacks then
 		if picker_mode == "files" and snacks.picker then
@@ -185,13 +212,17 @@ function M.open_worktree_tab(wt, display_name)
 	end
 end
 
-function M.open_worktree(wt, display_name)
+function M.open_worktree(wt, display_name, opts)
 	local mode = M.config.worktrees and M.config.worktrees.open or "tab"
 	if mode == "orca_nvim" then
 		focus_or_create_nvim(wt, display_name)
 	else
-		M.open_worktree_tab(wt, display_name)
+		M.open_worktree_tab(wt, display_name, opts)
 	end
+end
+
+function M.toggle_chat_dock(opts)
+	return chat.toggle_dock(opts)
 end
 
 local function activate_worktree_gui(wt_or_id, display_name)
@@ -978,6 +1009,9 @@ local function register_keymaps(km)
 	bind("n", km.read, function()
 		M.read_bot()
 	end, "Orca: Read bot chat in float")
+	bind("n", km.chat_dock, function()
+		M.toggle_chat_dock()
+	end, "Orca: Toggle right-side workspace chat dock")
 	bind("n", km.mrs, function()
 		M.pick_mrs({ scope = "tree" })
 	end, "Orca: Open MRs/PRs (this tree)")
@@ -1234,6 +1268,10 @@ function M.setup(opts)
 	vim.api.nvim_create_user_command("OrcaRead", function(cmd_opts)
 		M.read_bot({ pick = cmd_opts.bang })
 	end, { bang = true, desc = "Read current tree's bot chat (! picks any chat)" })
+
+	vim.api.nvim_create_user_command("OrcaChat", function()
+		M.toggle_chat_dock()
+	end, { desc = "Toggle right-side docked live workspace agent chat in current tab" })
 
 	vim.api.nvim_create_user_command("OrcaMRs", function(cmd_opts)
 		M.pick_mrs({ scope = cmd_opts.bang and "all" or "tree" })

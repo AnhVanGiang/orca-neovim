@@ -110,6 +110,13 @@ local commands = {
 		end,
 	},
 	{
+		name = "OrcaChat",
+		opts = { desc = "Toggle right-side docked workspace agent chat" },
+		run = function()
+			ensure_setup().toggle_chat_dock()
+		end,
+	},
+	{
 		name = "OrcaMRs",
 		opts = { bang = true, desc = "Pick open MRs/PRs" },
 		run = function(cmd_opts)

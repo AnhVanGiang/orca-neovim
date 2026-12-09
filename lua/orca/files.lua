@@ -652,7 +652,7 @@ function M.open_file(entry, opts)
 			if orca.config.worktrees then
 				orca.config.worktrees.picker = "none"
 			end
-			orca.open_worktree_tab(entry.wt, entry.wt.displayName or entry.repo)
+			orca.open_worktree_tab(entry.wt, entry.wt.displayName or entry.repo, { open_chat = false, picker = "none" })
 			if orca.config.worktrees then
 				orca.config.worktrees.picker = prev_picker
 			end

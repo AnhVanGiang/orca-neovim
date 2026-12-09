@@ -1325,6 +1325,78 @@ test("items.open_item_detail handles multi-line descriptions and question.decisi
 	cli.run = orig_run
 end)
 
+test("open_worktree_tab opens :tcd tab with right-side docked workspace chat and toggle_chat_dock toggles it", function()
+	cache.clear()
+	local dir = make_tmp_dir("ws_session")
+	local orig_run = cli.run
+	local orig_agents = cli.list_agents
+
+	cli.list_agents = function(cb)
+		cb({
+			{
+				orcaSessionId = "sess-chat-1",
+				kind = "chat",
+				agent = "claude",
+				state = "done",
+				worktreeId = "wt-session-1",
+				workspace = "demo-wt",
+				title = "Implement feature",
+				updatedAt = 2000,
+			},
+		}, nil)
+	end
+	cli.run = function(args, cb)
+		if args[1] == "agent" and args[2] == "read" and args[3] == "orca_session_id:sess-chat-1" then
+			cb({
+				state = "done",
+				entries = {
+					{ kind = "message", role = "user", text = "Hello agent" },
+					{ kind = "message", role = "assistant", text = "All tests pass!" },
+				},
+			}, nil)
+			return
+		end
+		cb({}, nil)
+	end
+
+	orca.setup({ prefix = false, worktrees = { picker = "none", chat_dock = true } })
+	local wt = {
+		worktreeId = "wt-session-1",
+		workspaceKind = "git",
+		repo = "acme-api",
+		displayName = "demo-wt",
+		path = dir,
+	}
+	orca.open_worktree_tab(wt, "demo-wt")
+
+	-- Tab is :tcd'd to worktree and has 2 windows: left code editor (focused) + right markdown chat dock
+	eq(cli.normalize_path(vim.fn.getcwd()), cli.normalize_path(dir))
+	local wins = vim.api.nvim_tabpage_list_wins(0)
+	eq(#wins, 2)
+	local dock_buf = nil
+	for _, w in ipairs(wins) do
+		local b = vim.api.nvim_win_get_buf(w)
+		if vim.startswith(vim.api.nvim_buf_get_name(b), "orca://chat/") then
+			dock_buf = b
+		end
+	end
+	ok(dock_buf ~= nil, "expected docked right-side orca://chat buffer")
+	eq(vim.bo[dock_buf].filetype, "markdown")
+	local chat_text = table.concat(vim.api.nvim_buf_get_lines(dock_buf, 0, -1, false), "\n")
+	contains(chat_text, "Hello agent")
+	contains(chat_text, "All tests pass!")
+
+	-- Toggling chat dock closes it cleanly, leaving only the code window
+	eq(orca.toggle_chat_dock(), false)
+	eq(#vim.api.nvim_tabpage_list_wins(0), 1)
+
+	-- Close workspace tab
+	vim.cmd.tabclose()
+	cli.run = orig_run
+	cli.list_agents = orig_agents
+	cache.clear()
+end)
+
 -- Cleanup temp directories
 for _, d in ipairs(tmp_dirs) do
 	vim.fn.delete(d, "rf")

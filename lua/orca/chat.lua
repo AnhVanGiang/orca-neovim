@@ -442,28 +442,32 @@ function M.open_reader(session_id, label)
 				end, { buffer = buf, nowait = true, silent = true })
 
 				vim.keymap.set("n", "m", function()
-					vim.ui.input({ prompt = "Reply to " .. label .. ": " }, function(input)
-						if closed or not input or vim.trim(input) == "" then
-							return
-						end
-						M.send_to_session(session_id, label, vim.trim(input), function(ok, req_id)
-							if closed or not ok then
+					cli.open_composer({
+						title = "Reply to " .. label,
+						footer = "<C-s>: send · <Esc>/q: cancel",
+						on_submit = function(input)
+							if closed then
 								return
 							end
-							grace_polls = 8
-							start_poll()
-							fetch_and_render(false)
-							cancel_wait()
-							active_wait = M.wait_request(req_id, function()
-								active_wait = nil
-								if closed then
+							M.send_to_session(session_id, label, input, function(ok, req_id)
+								if closed or not ok then
 									return
 								end
-								grace_polls = 0
+								grace_polls = 8
+								start_poll()
 								fetch_and_render(false)
+								cancel_wait()
+								active_wait = M.wait_request(req_id, function()
+									active_wait = nil
+									if closed then
+										return
+									end
+									grace_polls = 0
+									fetch_and_render(false)
+								end)
 							end)
-						end)
-					end)
+						end,
+					})
 				end, { buffer = buf, nowait = true, silent = true })
 			end
 
@@ -754,6 +758,751 @@ function M.send_terminal_message(opts)
 			end
 		)
 	end)
+end
+
+-- ============================================================================
+-- Per-tab right-side docked Workspace Chat (Orca ADE layout inside Neovim)
+-- ============================================================================
+
+local dock_by_tab = {} -- [tabpage] = dock handle
+
+local function esc_wb(s)
+	return (tostring(s or ""):gsub("%%", "%%%%"))
+end
+
+local function agent_priority_score(ag)
+	local st = type(ag.state) == "string" and ag.state:lower() or ""
+	local s_rank = (st == "blocked" or st == "waiting") and 400
+		or (st == "working" and 300)
+		or (ag.kind == "chat" and 200)
+		or 100
+	-- Prefer native chat sessions when states tie so `agent read` + `agent send` work richly
+	if ag.kind == "chat" and s_rank >= 300 then
+		s_rank = s_rank + 20
+	end
+	return s_rank
+end
+
+local function resolve_workspace_chat_target(wt, explicit_sid, explicit_label, cb)
+	local wt_id = type(wt) == "table" and cli.wt_id(wt) or nil
+	local wt_label = explicit_label
+		or (type(wt) == "table" and (wt.displayName or wt.bot or cli.short_branch(wt.branch) or cli.repo_label(wt)))
+		or "Workspace"
+
+	if type(explicit_sid) == "string" and explicit_sid ~= "" then
+		cb({
+			session_id = explicit_sid,
+			kind = "chat",
+			label = wt_label,
+			wt = wt,
+		})
+		return
+	end
+
+	local function try_terminal_fallback()
+		if type(wt) ~= "table" then
+			cb(nil)
+			return
+		end
+		local selector = cli.wt_selector(wt)
+		cli.run({ "terminal", "list", "--worktree", selector, "--json" }, function(res)
+			local terms = res and res.terminals or {}
+			local best = nil
+			for _, t in ipairs(terms) do
+				if type(t.agentIdentity) == "string" and t.agentIdentity ~= "" and t.handle then
+					best = t
+					break
+				end
+			end
+			if best then
+				cb({
+					kind = "terminal",
+					terminal_handle = best.handle,
+					label = wt_label .. " · " .. (best.title or best.agentIdentity),
+					wt = wt,
+				})
+				return
+			end
+			cb(nil)
+		end, { silent = true })
+	end
+
+	local function try_bot_home_fallback()
+		local bname = type(wt) == "table" and type(wt.bot) == "string" and wt.bot ~= "" and wt.bot or nil
+		if not bname then
+			try_terminal_fallback()
+			return
+		end
+		cli.run({ "bot", "chats", "--bot", bname, "--json" }, function(res)
+			local chats = res and res.chats or {}
+			for _, c in ipairs(chats) do
+				if c.home and c.id then
+					cb({ session_id = c.id, kind = "chat", label = bname .. " (Home)", wt = wt })
+					return
+				end
+			end
+			if chats[1] and chats[1].id then
+				cb({ session_id = chats[1].id, kind = "chat", label = chats[1].title or bname, wt = wt })
+				return
+			end
+			try_terminal_fallback()
+		end, { silent = true })
+	end
+
+	cli.list_agents(function(all)
+		local matching = {}
+		for _, ag in ipairs(all or {}) do
+			if wt_id and wt_id ~= "" and ag.worktreeId == wt_id and type(ag.orcaSessionId) == "string" and ag.orcaSessionId ~= "" then
+				table.insert(matching, ag)
+			end
+		end
+		if #matching > 0 then
+			table.sort(matching, function(a, b)
+				local sa = agent_priority_score(a)
+				local sb = agent_priority_score(b)
+				if sa ~= sb then
+					return sa > sb
+				end
+				return (a.updatedAt or 0) > (b.updatedAt or 0)
+			end)
+			local pick = matching[1]
+			local title = (type(pick.title) == "string" and pick.title ~= "") and pick.title or pick.agent
+			local lbl = (title and title ~= "" and title ~= wt_label) and (wt_label .. " · " .. title) or wt_label
+			if pick.kind == "terminal" then
+				-- Also resolve terminal handle so terminal agents can read scrollback & accept replies
+				local selector = type(wt) == "table" and cli.wt_selector(wt) or nil
+				if selector then
+					cli.run({ "terminal", "list", "--worktree", selector, "--json" }, function(tres)
+						local handle = nil
+						for _, t in ipairs(tres and tres.terminals or {}) do
+							if t.handle and (not pick.agent or t.agentIdentity == pick.agent) then
+								handle = t.handle
+								break
+							end
+						end
+						cb({
+							session_id = pick.orcaSessionId,
+							kind = "terminal",
+							terminal_handle = handle,
+							label = lbl,
+							ag = pick,
+							wt = wt,
+						})
+					end, { silent = true })
+					return
+				end
+			end
+			cb({
+				session_id = pick.orcaSessionId,
+				kind = pick.kind or "chat",
+				label = lbl,
+				ag = pick,
+				wt = wt,
+			})
+			return
+		end
+		try_bot_home_fallback()
+	end, { silent = true })
+end
+
+local function pick_workspace_session(wt, cb)
+	local wt_id = type(wt) == "table" and cli.wt_id(wt) or nil
+	cli.list_agents(function(all, err)
+		if err or not all or #all == 0 then
+			cli.notify("No open Orca agents/chats found", vim.log.levels.INFO)
+			return
+		end
+		local ordered = vim.list_extend({}, all)
+		table.sort(ordered, function(a, b)
+			local a_here = (wt_id ~= nil and a.worktreeId == wt_id) and 1 or 0
+			local b_here = (wt_id ~= nil and b.worktreeId == wt_id) and 1 or 0
+			if a_here ~= b_here then
+				return a_here > b_here
+			end
+			local sa = agent_priority_score(a)
+			local sb = agent_priority_score(b)
+			if sa ~= sb then
+				return sa > sb
+			end
+			return (a.updatedAt or 0) > (b.updatedAt or 0)
+		end)
+
+		local items = {}
+		for _, ag in ipairs(ordered) do
+			if type(ag.orcaSessionId) == "string" and ag.orcaSessionId ~= "" then
+				local here = wt_id ~= nil and ag.worktreeId == wt_id
+				local ws = ag.workspace or ag.repo or "Orca"
+				local title = (type(ag.title) == "string" and ag.title ~= "") and ag.title or (ag.agent or ag.kind or "")
+				table.insert(items, {
+					text = table.concat({ here and "here" or "", ag.state or "", ag.kind or "", ws, title }, " "),
+					ag = ag,
+					here = here,
+					ws = ws,
+					title = title,
+				})
+			end
+		end
+
+		local function apply(item)
+			if not item or not item.ag then
+				return
+			end
+			local ag = item.ag
+			local lbl = (item.title ~= "" and item.title ~= item.ws) and (item.ws .. " · " .. item.title) or item.ws
+			cb({
+				session_id = ag.orcaSessionId,
+				kind = ag.kind or "chat",
+				label = lbl,
+				ag = ag,
+				wt = wt,
+			})
+		end
+
+		local has_snacks, snacks = pcall(require, "snacks")
+		if has_snacks and snacks.picker then
+			snacks.picker.pick({
+				title = "Switch Workspace Chat Session",
+				items = items,
+				format = function(item)
+					return {
+						{ item.here and "★ " or "  ", item.here and "Special" or "Comment" },
+						{ string.format("%-8s ", item.ag.state or ""), item.ag.state == "working" and "DiagnosticInfo" or "Comment" },
+						{ string.format("%-8s ", item.ag.kind or ""), "Function" },
+						{ item.ws .. "  ", "Directory" },
+						{ item.title, "Normal" },
+					}
+				end,
+				confirm = function(picker, item)
+					picker:close()
+					apply(item)
+				end,
+			})
+			return
+		end
+
+		vim.ui.select(items, {
+			prompt = "Switch Workspace Chat Session:",
+			format_item = function(item)
+				return string.format("%s[%s/%s] %s — %s", item.here and "* " or "  ", item.ag.state or "", item.ag.kind or "", item.ws, item.title)
+			end,
+		}, apply)
+	end)
+end
+
+--- Open (or retarget/focus) a right-side docked live Orca Agent Chat in the current tabpage.
+--- Layout: Left/Center = your code editor (:tcd to worktree), Right = docked live agent chat.
+function M.open_dock(opts)
+	opts = opts or {}
+	local tabpage = vim.api.nvim_get_current_tabpage()
+	local anchor_win = vim.api.nvim_get_current_win()
+	local wt = opts.wt
+	local wt_id = type(wt) == "table" and cli.wt_id(wt) or ""
+	local width = tonumber(opts.width) or math.max(44, math.min(68, math.floor(vim.o.columns * 0.40)))
+
+	-- Reuse existing live dock in this tabpage
+	local existing = dock_by_tab[tabpage]
+	if existing and existing.is_alive() then
+		if opts.session_id or (wt_id ~= "" and wt_id ~= existing.wt_id) then
+			existing.retarget(wt, opts.session_id, opts.label)
+		end
+		if opts.focus and vim.api.nvim_win_is_valid(existing.win) then
+			vim.api.nvim_set_current_win(existing.win)
+		end
+		return existing
+	end
+
+	local buf = vim.api.nvim_create_buf(false, true)
+	vim.bo[buf].buftype = "nofile"
+	vim.bo[buf].bufhidden = "wipe"
+	vim.bo[buf].swapfile = false
+	vim.bo[buf].buflisted = false
+	vim.bo[buf].filetype = "markdown"
+	vim.bo[buf].modifiable = false
+	vim.b[buf].barbecue_entries = nil
+	local buf_uri = "orca://chat/" .. (wt_id ~= "" and wt_id:gsub("[^%w%-%._:]", "_") or tostring(tabpage))
+	pcall(vim.api.nvim_buf_set_name, buf, buf_uri)
+
+	local ok_win, win = pcall(vim.api.nvim_open_win, buf, opts.focus == true, {
+		split = "right",
+		win = anchor_win,
+		width = width,
+	})
+	if not ok_win or not win then
+		pcall(vim.api.nvim_buf_delete, buf, { force = true })
+		return nil
+	end
+
+	vim.wo[win].wrap = true
+	vim.wo[win].linebreak = true
+	vim.wo[win].breakindent = true
+	vim.wo[win].number = false
+	vim.wo[win].relativenumber = false
+	vim.wo[win].signcolumn = "no"
+	vim.wo[win].foldcolumn = "0"
+	vim.wo[win].cursorline = false
+	vim.wo[win].winfixwidth = true
+	pcall(function()
+		vim.wo[win].winfixbuf = true
+	end)
+
+	local state = {
+		wt = wt,
+		wt_id = wt_id,
+		target = nil, -- { session_id, kind, terminal_handle, label, ag, wt }
+		limit = 16,
+		in_flight = false,
+		seq = 0,
+		last_sig = "",
+		last_state = "",
+		grace_polls = 0,
+		timer = nil,
+		active_wait = nil,
+		closed = false,
+	}
+
+	local function stop_poll()
+		if state.timer then
+			pcall(state.timer.stop, state.timer)
+			pcall(state.timer.close, state.timer)
+			state.timer = nil
+		end
+	end
+
+	local function cancel_wait()
+		if state.active_wait then
+			pcall(state.active_wait.kill, state.active_wait, 15)
+			state.active_wait = nil
+		end
+	end
+
+	local function is_alive()
+		return not state.closed
+			and vim.api.nvim_buf_is_valid(buf)
+			and vim.api.nvim_win_is_valid(win)
+			and vim.api.nvim_win_get_buf(win) == buf
+	end
+
+	local function is_visible()
+		return is_alive() and vim.api.nvim_win_get_tabpage(win) == vim.api.nvim_get_current_tabpage()
+	end
+
+	local function close()
+		state.closed = true
+		stop_poll()
+		cancel_wait()
+		if dock_by_tab[tabpage] and dock_by_tab[tabpage].buf == buf then
+			dock_by_tab[tabpage] = nil
+		end
+		if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == buf then
+			pcall(vim.api.nvim_win_close, win, true)
+		end
+		if vim.api.nvim_buf_is_valid(buf) then
+			pcall(vim.api.nvim_buf_delete, buf, { force = true })
+		end
+	end
+
+	local function update_winbar()
+		if not is_alive() then
+			return
+		end
+		local lbl = (state.target and state.target.label)
+			or opts.label
+			or (type(state.wt) == "table" and (state.wt.displayName or state.wt.bot))
+			or "Chat"
+		local st = state.last_state or ""
+		local st_hl = st == "working" and "%#DiagnosticInfo#"
+			or ((st == "blocked" or st == "waiting") and "%#DiagnosticError#" or "%#Comment#")
+		local st_txt = st == "working" and " [working ⟳]" or (st ~= "" and (" [" .. st .. "]") or "")
+		vim.wo[win].winbar = "%#OrcaBrand# ◆ Chat %#WinBar# "
+			.. esc_wb(lbl)
+			.. st_hl
+			.. esc_wb(st_txt)
+			.. "%<%#WinBar#%=%#Comment# m:reply · /:switch · q:close "
+	end
+
+	local function write_lines(lines, force_bottom)
+		if not is_alive() then
+			return
+		end
+		local safe = cli.sanitize_lines(lines)
+		local prev_count = vim.api.nvim_buf_line_count(buf)
+		local cur_row = vim.api.nvim_win_get_cursor(win)[1]
+		local at_bottom = force_bottom or cur_row >= math.max(1, prev_count - 3) or prev_count <= 2
+
+		vim.bo[buf].modifiable = true
+		vim.api.nvim_buf_set_lines(buf, 0, -1, false, safe)
+		vim.bo[buf].modifiable = false
+		update_winbar()
+		if at_bottom then
+			pcall(vim.api.nvim_win_set_cursor, win, { math.max(1, #safe), 0 })
+		end
+	end
+
+	local fetch_and_render
+
+	local function start_poll()
+		if state.closed or state.timer or not is_visible() then
+			return
+		end
+		state.timer = vim.uv.new_timer()
+		state.timer:start(1200, 1200, function()
+			vim.schedule(function()
+				if state.closed or not is_visible() then
+					stop_poll()
+					return
+				end
+				fetch_and_render(true)
+			end)
+		end)
+	end
+
+	fetch_and_render = function(is_poll, force_bottom)
+		if not is_alive() then
+			stop_poll()
+			return
+		end
+		local tgt = state.target
+		if not tgt then
+			stop_poll()
+			local name = (type(state.wt) == "table" and (state.wt.displayName or state.wt.bot)) or "this workspace"
+			write_lines({
+				"# No active agent chat",
+				"",
+				"No chat or agent session is open in `" .. name .. "` yet.",
+				"",
+				"- Press `/` to pick any Orca chat session",
+				"- Press `O` to open this workspace in Orca GUI",
+				"- Press `q` to close this sidebar",
+			}, true)
+			return
+		end
+		if state.in_flight then
+			return
+		end
+		local seq = state.seq
+		state.in_flight = true
+		if not is_poll and state.last_sig == "" then
+			write_lines({ "_Loading chat for " .. (tgt.label or "agent") .. "..._" }, true)
+		end
+
+		local function read_terminal_fallback()
+			if not tgt.terminal_handle then
+				state.in_flight = false
+				write_lines({
+					"# " .. (tgt.label or "Terminal Agent"),
+					"",
+					"_Terminal agent has no structured chat transcript yet._",
+					"",
+					"- Press `m` to send input to this agent",
+					"- Press `/` to switch to another chat session",
+					"- Press `O` to focus the live terminal in Orca GUI",
+				}, true)
+				return
+			end
+			cli.run({ "terminal", "read", "--terminal", tgt.terminal_handle, "--lines", "80", "--json" }, function(tres, terr)
+				state.in_flight = false
+				if not is_alive() or state.seq ~= seq then
+					return
+				end
+				if terr or not tres then
+					write_lines({ "_Could not read terminal output: " .. tostring(terr or "unknown") .. "_" }, false)
+					return
+				end
+				local raw_out = tres.text or tres.output or tres.content or ""
+				local lines = { "## Terminal Output · " .. (tgt.label or "Agent"), "", "```text" }
+				for _, l in ipairs(cli.sanitize_lines({ raw_out })) do
+					table.insert(lines, l)
+				end
+				table.insert(lines, "```")
+				local sig = "term:" .. table.concat(lines, "\n")
+				state.last_state = "terminal"
+				if not is_poll or sig ~= state.last_sig then
+					state.last_sig = sig
+					write_lines(lines, force_bottom)
+				end
+			end, { silent = true })
+		end
+
+		if not tgt.session_id then
+			read_terminal_fallback()
+			return
+		end
+
+		cli.run({
+			"agent",
+			"read",
+			cli.session_address(tgt.session_id),
+			"--limit",
+			tostring(state.limit),
+			"--json",
+		}, function(res, err)
+			if not is_alive() then
+				state.in_flight = false
+				stop_poll()
+				return
+			end
+			if state.seq ~= seq then
+				state.in_flight = false
+				fetch_and_render(false, true)
+				return
+			end
+			if err then
+				if tgt.kind == "terminal" and tgt.terminal_handle then
+					read_terminal_fallback()
+					return
+				end
+				state.in_flight = false
+				if not is_poll then
+					write_lines({ "_Failed to read chat: " .. err .. "_" }, false)
+				end
+				stop_poll()
+				return
+			end
+			if tgt.kind == "terminal" and type(res.entries) == "table" and #res.entries == 0 and tgt.terminal_handle then
+				read_terminal_fallback()
+				return
+			end
+			state.in_flight = false
+			local st = res and res.state or (tgt.kind == "terminal" and "terminal" or "idle")
+			local lines = format_chat_entries(res)
+			state.last_state = st
+			local sig = tgt.session_id .. ":" .. st .. ":" .. table.concat(lines, "\n")
+			if not is_poll or sig ~= state.last_sig then
+				state.last_sig = sig
+				write_lines(lines, force_bottom)
+			else
+				update_winbar()
+			end
+			if is_visible() and st == "working" then
+				state.grace_polls = 0
+				start_poll()
+			elseif is_visible() and state.grace_polls > 0 then
+				state.grace_polls = state.grace_polls - 1
+				start_poll()
+			else
+				stop_poll()
+			end
+		end, { silent = true })
+	end
+
+	local function load_target(next_wt, explicit_sid, explicit_label)
+		state.seq = state.seq + 1
+		local seq = state.seq
+		state.wt = next_wt
+		state.wt_id = type(next_wt) == "table" and cli.wt_id(next_wt) or ""
+		state.target = nil
+		state.last_sig = ""
+		state.last_state = ""
+		state.limit = 16
+		stop_poll()
+		cancel_wait()
+		write_lines({ "_Resolving workspace agent chat..._" }, true)
+		resolve_workspace_chat_target(next_wt, explicit_sid, explicit_label, function(tgt)
+			if not is_alive() or state.seq ~= seq then
+				return
+			end
+			state.target = tgt
+			fetch_and_render(false, true)
+		end)
+	end
+
+	local function reply_prompt()
+		local tgt = state.target
+		if not tgt then
+			pick_workspace_session(state.wt, function(picked)
+				if not is_alive() then
+					return
+				end
+				state.seq = state.seq + 1
+				state.target = picked
+				state.last_sig = ""
+				fetch_and_render(false, true)
+			end)
+			return
+		end
+		cli.open_composer({
+			title = "Reply to " .. (tgt.label or "Agent"),
+			footer = "<C-s>: send · <Esc>/q: cancel",
+			on_submit = function(input)
+				if not is_alive() then
+					return
+				end
+				if tgt.kind == "terminal" and tgt.terminal_handle then
+					M.send_to_terminal(tgt.terminal_handle, tgt.label or "Agent", input, true)
+					state.grace_polls = 6
+					start_poll()
+					vim.defer_fn(function()
+						if is_alive() then
+							fetch_and_render(false, true)
+						end
+					end, 400)
+					return
+				end
+				if not tgt.session_id then
+					cli.notify("Cannot send to this session directly — press O to open in Orca GUI", vim.log.levels.WARN)
+					return
+				end
+				M.send_to_session(tgt.session_id, tgt.label or "Agent", input, function(ok, req_id)
+					if not is_alive() or not ok then
+						return
+					end
+					state.grace_polls = 8
+					start_poll()
+					fetch_and_render(false, true)
+					cancel_wait()
+					state.active_wait = M.wait_request(req_id, function()
+						state.active_wait = nil
+						if not is_alive() then
+							return
+						end
+						state.grace_polls = 0
+						fetch_and_render(false, true)
+					end)
+				end)
+			end,
+		})
+	end
+
+	local m = { buffer = buf, nowait = true, silent = true }
+	vim.keymap.set("n", "q", close, m)
+	vim.keymap.set("n", "m", reply_prompt, m)
+	vim.keymap.set("n", "i", reply_prompt, m)
+	vim.keymap.set("n", "R", function()
+		fetch_and_render(false, false)
+	end, m)
+	vim.keymap.set("n", "L", function()
+		state.limit = state.limit < 40 and 40 or 100
+		fetch_and_render(false, false)
+	end, m)
+	for _, k in ipairs({ "/", "s" }) do
+		vim.keymap.set("n", k, function()
+			pick_workspace_session(state.wt, function(picked)
+				if not is_alive() then
+					return
+				end
+				state.seq = state.seq + 1
+				state.target = picked
+				state.last_sig = ""
+				state.last_state = ""
+				fetch_and_render(false, true)
+			end)
+		end, m)
+	end
+	vim.keymap.set("n", "O", function()
+		if state.target and state.target.ag then
+			M.focus_agent_gui(state.target.ag)
+		elseif type(state.wt) == "table" then
+			require("orca").activate_worktree_gui(state.wt, state.wt.displayName or state.wt.bot)
+		end
+	end, m)
+	vim.keymap.set("n", "<C-h>", function()
+		vim.cmd("wincmd h")
+	end, m)
+
+	local au = vim.api.nvim_create_augroup("orca_chat_dock_" .. buf, { clear = true })
+	vim.api.nvim_create_autocmd("TabLeave", {
+		group = au,
+		callback = function()
+			if not is_visible() then
+				stop_poll()
+			end
+		end,
+	})
+	vim.api.nvim_create_autocmd({ "TabEnter", "WinEnter" }, {
+		group = au,
+		callback = function()
+			if not is_alive() then
+				stop_poll()
+				pcall(vim.api.nvim_del_augroup_by_id, au)
+				return
+			end
+			if is_visible() then
+				vim.schedule(update_winbar)
+				if state.last_state == "working" or state.grace_polls > 0 then
+					fetch_and_render(true, false)
+				end
+			end
+		end,
+	})
+	vim.api.nvim_create_autocmd("BufWipeout", {
+		buffer = buf,
+		once = true,
+		callback = function()
+			state.closed = true
+			stop_poll()
+			cancel_wait()
+			if dock_by_tab[tabpage] and dock_by_tab[tabpage].buf == buf then
+				dock_by_tab[tabpage] = nil
+			end
+			pcall(vim.api.nvim_del_augroup_by_id, au)
+		end,
+	})
+
+	local handle = {
+		buf = buf,
+		win = win,
+		tabpage = tabpage,
+		wt_id = wt_id,
+		is_alive = is_alive,
+		close = close,
+		retarget = function(next_wt, next_sid, next_lbl)
+			load_target(next_wt, next_sid, next_lbl)
+		end,
+		on_event = function(evt)
+			if not is_alive() or type(evt) ~= "table" or evt.type ~= "agent.status.changed" then
+				return
+			end
+			local matches_sid = state.target
+				and state.target.session_id
+				and evt.sessionId
+				and state.target.session_id == evt.sessionId
+			local matches_ws = state.wt_id ~= ""
+				and (evt.workspaceId == state.wt_id or evt.workspaceListId == state.wt_id)
+			if matches_sid or matches_ws then
+				if is_visible() then
+					fetch_and_render(true, false)
+				end
+			end
+		end,
+	}
+	dock_by_tab[tabpage] = handle
+	load_target(wt, opts.session_id, opts.label)
+	return handle
+end
+
+--- Toggle the right-side docked Workspace Chat in the current tabpage.
+function M.toggle_dock(opts)
+	opts = opts or {}
+	local tabpage = vim.api.nvim_get_current_tabpage()
+	local existing = dock_by_tab[tabpage]
+	if existing and existing.is_alive() then
+		existing.close()
+		return false
+	end
+	if opts.wt or opts.session_id then
+		M.open_dock(vim.tbl_extend("force", { focus = true }, opts))
+		return true
+	end
+	local cwd = vim.uv.cwd() or ""
+	cli.list_workspaces(function(raw)
+		local visible = vim.tbl_filter(function(w)
+			return not w.isArchived
+		end, raw or {})
+		local cur = cli.find_current_worktree(visible, cwd)
+		M.open_dock(vim.tbl_extend("force", { wt = cur, focus = true }, opts))
+	end, { silent = true })
+	return true
+end
+
+--- Forward live push events to any open docked workspace chats.
+function M.notify_event(evt)
+	for tp, dock in pairs(dock_by_tab) do
+		if dock and dock.is_alive() and dock.on_event then
+			pcall(dock.on_event, evt)
+		else
+			dock_by_tab[tp] = nil
+		end
+	end
 end
 
 M.format_chat_entries = format_chat_entries
