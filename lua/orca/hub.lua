@@ -2202,14 +2202,12 @@ function M.open(opts)
 		end)
 	end
 
+	local switch_tab
+
 	local function close_chat_input()
 		if chat_input_box then
 			pcall(chat_input_box.close)
 			chat_input_box = nil
-		end
-		if usage_bar then
-			pcall(usage_bar.close)
-			usage_bar = nil
 		end
 	end
 
@@ -2251,9 +2249,32 @@ function M.open(opts)
 				end
 			end,
 		})
+		if chat_input_box and chat_input_box.buf and vim.api.nvim_buf_is_valid(chat_input_box.buf) then
+			local imap = { buffer = chat_input_box.buf, nowait = true, silent = true }
+			local function jump_tab(idx)
+				if vim.api.nvim_win_is_valid(win) then
+					vim.api.nvim_set_current_win(win)
+				end
+				if switch_tab then
+					switch_tab(idx)
+				end
+			end
+			for i = 1, #TABS do
+				vim.keymap.set("n", tostring(i), function()
+					jump_tab(i)
+				end, imap)
+			end
+			vim.keymap.set("n", "<Tab>", function()
+				jump_tab(state.tab + 1)
+			end, imap)
+			vim.keymap.set("n", "<S-Tab>", function()
+				jump_tab(state.tab - 1)
+			end, imap)
+			vim.keymap.set("n", "<C-b>", toggle_sidebar, imap)
+		end
 	end
 
-	local function switch_tab(idx)
+	switch_tab = function(idx)
 		local next_tab = ((idx - 1) % #TABS) + 1
 		if TABS[next_tab].id ~= "chat" then
 			stop_chat_poll()
