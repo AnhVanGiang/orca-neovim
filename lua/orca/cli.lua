@@ -1,0 +1,334 @@
+local M = {}
+
+local DEFAULT_ORCA_BIN = "/Applications/Orca.app/Contents/Resources/bin/orca"
+
+function M.orca_bin()
+	local from_path = vim.fn.exepath("orca")
+	if from_path ~= "" then
+		return from_path
+	end
+	if vim.uv.fs_stat(DEFAULT_ORCA_BIN) then
+		return DEFAULT_ORCA_BIN
+	end
+	return nil
+end
+
+function M.notify(msg, level)
+	vim.notify(msg, level or vim.log.levels.INFO, { title = "Orca" })
+end
+
+function M.strip_nil(val)
+	if val == vim.NIL then
+		return nil
+	end
+	if type(val) == "table" then
+		for k, v in pairs(val) do
+			val[k] = M.strip_nil(v)
+		end
+	end
+	return val
+end
+
+function M.run(args, cb)
+	local bin = M.orca_bin()
+	if not bin then
+		M.notify("orca CLI not found on PATH or in /Applications/Orca.app", vim.log.levels.ERROR)
+		return
+	end
+	local cmd = vim.list_extend({ bin }, args)
+	vim.system(cmd, { text = true }, function(res)
+		vim.schedule(function()
+			if res.code ~= 0 then
+				local err = vim.trim((res.stderr or "") ~= "" and res.stderr or (res.stdout or ""))
+				cb(nil, err ~= "" and err or ("orca exited with code " .. res.code))
+				return
+			end
+			local ok, decoded = pcall(vim.json.decode, res.stdout or "")
+			if not ok or type(decoded) ~= "table" then
+				cb(nil, "Failed to parse orca JSON output")
+				return
+			end
+			decoded = M.strip_nil(decoded)
+			if decoded.ok == false then
+				local msg = decoded.error and decoded.error.message or "orca command failed"
+				cb(nil, msg)
+				return
+			end
+			cb(decoded.result or decoded, nil)
+		end)
+	end)
+end
+
+function M.short_branch(branch)
+	if type(branch) ~= "string" or branch == "" then
+		return ""
+	end
+	return (branch:gsub("^refs/heads/", ""))
+end
+
+function M.wt_id(wt)
+	return wt.worktreeId or wt.id or ""
+end
+
+function M.is_folder_workspace(wt)
+	return wt.workspaceKind == "folder-workspace" or vim.startswith(M.wt_id(wt), "folder:")
+end
+
+function M.wt_selector(wt)
+	if type(wt.address) == "table" and type(wt.address.worktree) == "string" and wt.address.worktree ~= "" then
+		return wt.address.worktree
+	end
+	local id = M.wt_id(wt)
+	if vim.startswith(id, "folder:") or vim.startswith(id, "id:") or vim.startswith(id, "identity:") then
+		return id
+	end
+	return "id:" .. id
+end
+
+function M.parent_id_of(wt)
+	if type(wt.parentWorktreeId) == "string" and wt.parentWorktreeId ~= "" then
+		return (wt.parentWorktreeId:gsub("^worktree:", ""))
+	end
+	if type(wt.workspaceLineage) == "table" and type(wt.workspaceLineage.parentWorkspaceKey) == "string" then
+		local key = wt.workspaceLineage.parentWorkspaceKey
+		if key ~= "" then
+			return (key:gsub("^worktree:", ""))
+		end
+	end
+	if type(wt.parent) == "table" and type(wt.parent.selector) == "string" and wt.parent.selector ~= "" then
+		return (wt.parent.selector:gsub("^id:", ""):gsub("^worktree:", ""))
+	end
+	return nil
+end
+
+function M.repo_label(wt)
+	if type(wt.repo) == "string" and wt.repo ~= "" then
+		return wt.repo
+	end
+	if type(wt.projectId) == "string" and wt.projectId ~= "" and not vim.startswith(wt.projectId, "repo:") then
+		return wt.projectId:match("([^/]+)$") or wt.projectId
+	end
+	if type(wt.path) == "string" and wt.path ~= "" then
+		local dir = vim.fs.dirname(wt.path)
+		local parent = vim.fs.basename(dir)
+		if parent == ".worktrees" or parent == ".worktree" then
+			return vim.fs.basename(vim.fs.dirname(dir))
+		end
+		if parent and parent ~= "" then
+			return parent
+		end
+		return vim.fs.basename(wt.path)
+	end
+	return ""
+end
+
+function M.normalize_path(path)
+	if type(path) ~= "string" or path == "" then
+		return ""
+	end
+	local resolved = vim.uv.fs_realpath(path) or path
+	return (resolved:gsub("/+$", ""))
+end
+
+function M.find_current_worktree(worktrees, cwd)
+	local norm_cwd = M.normalize_path(cwd)
+	if norm_cwd == "" then
+		return nil
+	end
+	local best, best_len = nil, -1
+	for _, wt in ipairs(worktrees) do
+		local norm_wt = M.normalize_path(wt.path)
+		if norm_wt ~= "" then
+			local exact = norm_cwd == norm_wt
+			local inside = vim.startswith(norm_cwd, norm_wt .. "/")
+			if (exact or inside) and #norm_wt > best_len then
+				best = wt
+				best_len = #norm_wt
+			end
+		end
+	end
+	return best
+end
+
+function M.build_tree_index(worktrees)
+	local by_id = {}
+	local children = {}
+	local function link(parent_id, child_wt)
+		local cid = M.wt_id(child_wt)
+		if not parent_id or parent_id == "" or cid == "" or cid == parent_id then
+			return
+		end
+		children[parent_id] = children[parent_id] or {}
+		for _, existing in ipairs(children[parent_id]) do
+			if M.wt_id(existing) == cid then
+				return
+			end
+		end
+		table.insert(children[parent_id], child_wt)
+	end
+
+	for _, wt in ipairs(worktrees) do
+		local id = M.wt_id(wt)
+		if id ~= "" then
+			by_id[id] = wt
+		end
+	end
+	for _, wt in ipairs(worktrees) do
+		local pid = M.parent_id_of(wt)
+		if pid then
+			link(pid, wt)
+		end
+		if type(wt.childWorktreeIds) == "table" then
+			local id = M.wt_id(wt)
+			for _, cid in ipairs(wt.childWorktreeIds) do
+				if by_id[cid] then
+					link(id, by_id[cid])
+				end
+			end
+		end
+	end
+	return by_id, children
+end
+
+function M.get_family_subtree(worktrees, current_wt)
+	if not current_wt then
+		return nil, nil
+	end
+	local by_id, children = M.build_tree_index(worktrees)
+	local root = current_wt
+	local visited_up = { [M.wt_id(root)] = true }
+	while true do
+		local pid = M.parent_id_of(root)
+		if not pid or not by_id[pid] or visited_up[pid] then
+			break
+		end
+		root = by_id[pid]
+		visited_up[pid] = true
+	end
+
+	local family = {}
+	local seen = {}
+	local function collect(wt)
+		local id = M.wt_id(wt)
+		if not wt or id == "" or seen[id] then
+			return
+		end
+		seen[id] = true
+		table.insert(family, wt)
+		for _, child in ipairs(children[id] or {}) do
+			collect(child)
+		end
+	end
+	collect(root)
+	return family, root
+end
+
+function M.list_workspaces(cb)
+	M.run({ "worktree", "ps", "--limit", "500", "--json" }, function(res, err)
+		if err then
+			cb(nil, err)
+			return
+		end
+		cb(res and res.worktrees or {}, nil)
+	end)
+end
+
+local function extract_home_session_id(bot_wt)
+	if type(bot_wt) ~= "table" or type(bot_wt.agents) ~= "table" then
+		return nil
+	end
+	for _, ag in ipairs(bot_wt.agents) do
+		if type(ag.orcaSessionId) == "string" and ag.orcaSessionId ~= "" then
+			return ag.orcaSessionId
+		end
+	end
+	return nil
+end
+
+--- Resolve the bot (name + home chat session id) owning the current cwd's workspace tree.
+function M.resolve_current_bot(cwd, cb)
+	M.list_workspaces(function(wts, err)
+		if err then
+			cb(nil, err)
+			return
+		end
+		local current = M.find_current_worktree(wts, cwd or vim.uv.cwd() or "")
+		local _, root = M.get_family_subtree(wts, current)
+		local bot_name = (root and root.bot) or (current and current.bot)
+		if type(bot_name) ~= "string" or bot_name == "" then
+			cb({ current = current, root = root, bot_name = nil, session_id = nil }, nil)
+			return
+		end
+
+		local session_id = extract_home_session_id(root)
+		if session_id then
+			cb({ current = current, root = root, bot_name = bot_name, session_id = session_id }, nil)
+			return
+		end
+
+		M.run({ "bot", "chats", "--bot", bot_name, "--json" }, function(chat_res)
+			local sid = nil
+			local chats = chat_res and chat_res.chats or {}
+			for _, c in ipairs(chats) do
+				if c.home and c.id then
+					sid = c.id
+					break
+				end
+			end
+			if not sid and chats[1] then
+				sid = chats[1].id
+			end
+			cb({ current = current, root = root, bot_name = bot_name, session_id = sid }, nil)
+		end)
+	end)
+end
+
+function M.session_address(session_id)
+	if vim.startswith(session_id, "orca_session_id:") then
+		return session_id
+	end
+	return "orca_session_id:" .. session_id
+end
+
+--- Open a centered scratch markdown floating window.
+function M.open_float(opts)
+	local lines = opts.lines or {}
+	local buf = vim.api.nvim_create_buf(false, true)
+	vim.bo[buf].buftype = "nofile"
+	vim.bo[buf].bufhidden = "wipe"
+	vim.bo[buf].swapfile = false
+	vim.bo[buf].filetype = opts.ft or "markdown"
+	vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+	vim.bo[buf].modifiable = false
+
+	local width = math.min(opts.width or 100, math.floor(vim.o.columns * 0.85))
+	local height = math.min(opts.height or math.max(12, #lines + 2), math.floor(vim.o.lines * 0.8))
+	local win = vim.api.nvim_open_win(buf, true, {
+		relative = "editor",
+		width = width,
+		height = height,
+		row = math.floor((vim.o.lines - height) / 2),
+		col = math.floor((vim.o.columns - width) / 2),
+		style = "minimal",
+		border = "rounded",
+		title = opts.title and (" " .. opts.title .. " ") or nil,
+		title_pos = "center",
+		footer = opts.footer and (" " .. opts.footer .. " ") or nil,
+		footer_pos = "center",
+	})
+	vim.wo[win].wrap = true
+	vim.wo[win].linebreak = true
+	vim.wo[win].cursorline = false
+
+	local function close()
+		if vim.api.nvim_win_is_valid(win) then
+			vim.api.nvim_win_close(win, true)
+		end
+	end
+	vim.keymap.set("n", "q", close, { buffer = buf, nowait = true, silent = true })
+	vim.keymap.set("n", "<Esc>", close, { buffer = buf, nowait = true, silent = true })
+
+	return buf, win, close
+end
+
+return M

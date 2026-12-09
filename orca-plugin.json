@@ -1,0 +1,117 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "id": "neovim",
+  "name": "Neovim",
+  "version": "0.2.0",
+  "description": "One-hotkey persistent Neovim per Orca program tree, with RPC socket worktree switching, status bar indicator, and fast switching back to agent terminals.",
+  "author": {
+    "name": "AnhVanGiang"
+  },
+  "repository": "https://github.com/AnhVanGiang/orca-neovim",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.259"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "commands": [
+      {
+        "id": "open",
+        "title": "Neovim: Open or focus in workspace",
+        "when": "workspace"
+      },
+      {
+        "id": "focusOther",
+        "title": "Neovim: Focus agent or other terminal",
+        "when": "workspace"
+      },
+      {
+        "id": "restart",
+        "title": "Neovim: Restart in workspace",
+        "when": "workspace"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "open",
+        "key": "Mod+Alt+V",
+        "when": "workspace"
+      },
+      {
+        "command": "focusOther",
+        "key": "Mod+Alt+T",
+        "when": "workspace"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "nvim",
+        "text": "nvim",
+        "icon": "code",
+        "tone": "neutral",
+        "tooltip": "Open or focus Neovim in this workspace (Cmd+Opt+V)",
+        "command": "open"
+      }
+    ],
+    "events": [
+      {
+        "on": "workspace.changed"
+      },
+      {
+        "on": "workspace.removed"
+      }
+    ],
+    "settings": [
+      {
+        "key": "command",
+        "title": "Neovim command",
+        "description": "Shell command used when creating a workspace's Neovim terminal tab.",
+        "type": "string",
+        "default": "nvim",
+        "placeholder": "nvim"
+      },
+      {
+        "key": "tabTitle",
+        "title": "Terminal tab title",
+        "description": "Title assigned to the Neovim terminal tab and matched when re-focusing.",
+        "type": "string",
+        "default": "nvim",
+        "placeholder": "nvim"
+      },
+      {
+        "key": "singlePerTree",
+        "title": "Single Neovim per program tree",
+        "description": "Reuse one socket-backed Neovim at the parent bot/worktree root and switch Neovim tabs to the active child worktree via RPC.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "autoOpen",
+        "title": "Auto-start Neovim on workspace switch",
+        "description": "When enabled, starts a background Neovim tab automatically when entering a workspace that does not have one.",
+        "type": "boolean",
+        "default": false
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "terminal:send"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    }
+  ]
+}

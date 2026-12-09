@@ -1,0 +1,763 @@
+local cli = require("orca.cli")
+local chat = require("orca.chat")
+local items = require("orca.items")
+local mrs = require("orca.mrs")
+local files = require("orca.files")
+local hub = require("orca.hub")
+
+local M = {
+	config = {
+		hub = {
+			layout = "tab", -- "tab" | "float"
+		},
+		worktrees = {
+			open = "tab", -- "tab" (single nvim tab per worktree) | "orca_nvim" (separate nvim in Orca)
+			picker = "files", -- "files" | "explorer" | "none"
+		},
+	},
+}
+
+local function is_nvim_terminal(term)
+	local title = type(term.title) == "string" and term.title:lower() or ""
+	if title == "nvim" or title:find("%f[%w]nvim%f[%W]") or title:find("neovim", 1, true) then
+		return true
+	end
+	return false
+end
+
+local function order_worktrees(worktrees)
+	local by_id, children = cli.build_tree_index(worktrees)
+	local roots = {}
+	for _, wt in ipairs(worktrees) do
+		local pid = cli.parent_id_of(wt)
+		if not pid or not by_id[pid] then
+			table.insert(roots, wt)
+		end
+	end
+
+	local function by_activity(a, b)
+		return (a.lastActivityAt or 0) > (b.lastActivityAt or 0)
+	end
+	table.sort(roots, by_activity)
+
+	local ordered = {}
+	local seen = {}
+	local function visit(wt, depth)
+		local id = cli.wt_id(wt)
+		if id == "" or seen[id] then
+			return
+		end
+		seen[id] = true
+		table.insert(ordered, { wt = wt, depth = depth })
+		local kids = children[id]
+		if kids then
+			table.sort(kids, by_activity)
+			for _, child in ipairs(kids) do
+				visit(child, depth + 1)
+			end
+		end
+	end
+
+	for _, root in ipairs(roots) do
+		visit(root, 0)
+	end
+	for _, wt in ipairs(worktrees) do
+		visit(wt, 0)
+	end
+	return ordered
+end
+
+local function switch_or_create_nvim_terminal(selector, display_name)
+	cli.run({ "terminal", "list", "--worktree", selector, "--json" }, function(res, list_err)
+		if list_err then
+			cli.notify("Could not list terminals for " .. display_name .. ": " .. list_err, vim.log.levels.WARN)
+			return
+		end
+		local terminals = res and res.terminals or {}
+		for _, term in ipairs(terminals) do
+			if is_nvim_terminal(term) and term.handle then
+				cli.run({ "terminal", "switch", "--terminal", term.handle, "--json" }, function(_, sw_err)
+					if sw_err then
+						cli.notify("Failed to switch to nvim terminal: " .. sw_err, vim.log.levels.ERROR)
+					end
+				end)
+				return
+			end
+		end
+		cli.run({
+			"terminal",
+			"create",
+			"--worktree",
+			selector,
+			"--title",
+			"nvim",
+			"--command",
+			"nvim",
+			"--focus",
+			"--json",
+		}, function(_, create_err)
+			if create_err then
+				cli.notify("Failed to launch nvim in " .. display_name .. ": " .. create_err, vim.log.levels.ERROR)
+			end
+		end)
+	end)
+end
+
+local function focus_or_create_nvim(wt, display_name)
+	local selector = cli.wt_selector(wt)
+	if cli.is_folder_workspace(wt) then
+		switch_or_create_nvim_terminal(selector, display_name)
+		return
+	end
+	cli.run({ "worktree", "activate", "--worktree", selector, "--json" }, function(_, act_err)
+		if act_err then
+			cli.notify("Failed to activate worktree: " .. act_err, vim.log.levels.ERROR)
+			return
+		end
+		switch_or_create_nvim_terminal(selector, display_name)
+	end)
+end
+
+--- Open or reuse a Neovim tab :tcd'd to wt.path inside this single nvim instance.
+function M.open_worktree_tab(wt, display_name)
+	local path = wt and wt.path
+	if type(path) ~= "string" or path == "" then
+		cli.notify("No filesystem path for " .. tostring(display_name), vim.log.levels.WARN)
+		return
+	end
+	local target = cli.normalize_path(path)
+	local hub_tab = hub.get_tabpage and hub.get_tabpage() or nil
+
+	for idx, tp in ipairs(vim.api.nvim_list_tabpages()) do
+		if tp ~= hub_tab then
+			local tab_cwd = cli.normalize_path(vim.fn.getcwd(-1, idx))
+			if tab_cwd == target then
+				vim.api.nvim_set_current_tabpage(tp)
+				cli.notify("Switched to tab: " .. (display_name or vim.fs.basename(path)))
+				return
+			end
+		end
+	end
+
+	vim.cmd.tabnew()
+	vim.cmd.tcd(vim.fn.fnameescape(path))
+	local picker_mode = M.config.worktrees and M.config.worktrees.picker or "files"
+	local has_snacks, snacks = pcall(require, "snacks")
+	if has_snacks then
+		if picker_mode == "files" and snacks.picker then
+			snacks.picker.files({ cwd = path })
+		elseif picker_mode == "explorer" and snacks.explorer then
+			snacks.explorer({ cwd = path })
+		end
+	end
+end
+
+function M.open_worktree(wt, display_name)
+	local mode = M.config.worktrees and M.config.worktrees.open or "tab"
+	if mode == "orca_nvim" then
+		focus_or_create_nvim(wt, display_name)
+	else
+		M.open_worktree_tab(wt, display_name)
+	end
+end
+
+local function activate_worktree_gui(wt_or_id, display_name)
+	local is_folder = false
+	local selector
+	if type(wt_or_id) == "table" then
+		is_folder = cli.is_folder_workspace(wt_or_id)
+		selector = cli.wt_selector(wt_or_id)
+	else
+		is_folder = vim.startswith(wt_or_id, "folder:")
+		selector = is_folder and wt_or_id or ("id:" .. wt_or_id)
+	end
+	if is_folder then
+		local bot_name = type(wt_or_id) == "table" and (wt_or_id.bot or wt_or_id.displayName) or display_name
+		local home_sid = nil
+		if type(wt_or_id) == "table" and type(wt_or_id.agents) == "table" then
+			for _, ag in ipairs(wt_or_id.agents) do
+				if type(ag.orcaSessionId) == "string" and ag.orcaSessionId ~= "" then
+					home_sid = ag.orcaSessionId
+					break
+				end
+			end
+		end
+		chat.focus_bot_chat_gui(bot_name, home_sid)
+		return
+	end
+	cli.run({ "worktree", "activate", "--worktree", selector, "--json" }, function(_, err)
+		if err then
+			cli.notify("Failed to activate " .. display_name .. ": " .. err, vim.log.levels.ERROR)
+		end
+	end)
+end
+
+local function build_worktree_preview(wt)
+	local lines = {
+		"Workspace: " .. (wt.displayName or ""),
+		"Kind:      " .. (wt.workspaceKind or "git"),
+		"Repo:      " .. cli.repo_label(wt),
+		"Branch:    " .. cli.short_branch(wt.branch),
+		"Path:      " .. (wt.path or ""),
+		"Status:    " .. (wt.workspaceStatus or wt.status or "none"),
+	}
+	if type(wt.bot) == "string" and wt.bot ~= "" then
+		table.insert(lines, "Bot:       " .. wt.bot)
+	end
+	local pid = cli.parent_id_of(wt)
+	if pid then
+		table.insert(lines, "Parent:    " .. pid)
+	end
+	if type(wt.liveTerminalCount) == "number" and wt.liveTerminalCount > 0 then
+		table.insert(lines, "Terminals: " .. wt.liveTerminalCount)
+	end
+	if type(wt.comment) == "string" and wt.comment ~= "" then
+		table.insert(lines, "")
+		table.insert(lines, "Comment:   " .. wt.comment)
+	end
+	if type(wt.linkedItems) == "table" and #wt.linkedItems > 0 then
+		table.insert(lines, "")
+		table.insert(lines, "Linked:")
+		for _, item in ipairs(wt.linkedItems) do
+			local label = item.title or item.identifier or item.url or vim.inspect(item)
+			table.insert(lines, "  - " .. tostring(label))
+		end
+	end
+	return table.concat(lines, "\n")
+end
+
+function M.pick_worktrees(opts)
+	opts = opts or {}
+	local include_archived = opts.include_archived == true
+	local requested_scope = opts.scope or "tree"
+	local cwd = vim.uv.cwd() or ""
+
+	cli.list_workspaces(function(raw, err)
+		if err then
+			cli.notify("Failed to list workspaces: " .. err, vim.log.levels.ERROR)
+			return
+		end
+		local all_visible = {}
+		for _, wt in ipairs(raw) do
+			if include_archived or not wt.isArchived then
+				table.insert(all_visible, wt)
+			end
+		end
+		if #all_visible == 0 then
+			cli.notify("No Orca workspaces found", vim.log.levels.WARN)
+			return
+		end
+
+		local current_wt = cli.find_current_worktree(all_visible, cwd)
+		local family, family_root = cli.get_family_subtree(all_visible, current_wt)
+		local has_family = family ~= nil and #family > 1
+		local active_scope = (requested_scope == "tree" and has_family) and "tree" or "all"
+		local scoped = active_scope == "tree" and family or all_visible
+
+		local ordered = order_worktrees(scoped)
+		local list = {}
+		for _, entry in ipairs(ordered) do
+			local wt = entry.wt
+			local repo = cli.repo_label(wt)
+			local branch = cli.short_branch(wt.branch)
+			local is_current = current_wt ~= nil and cli.wt_id(wt) == cli.wt_id(current_wt)
+			local indent = entry.depth > 0 and (string.rep("  ", entry.depth - 1) .. "↳ ") or ""
+			local marker = is_current and "* " or "  "
+			local name = wt.displayName or vim.fs.basename(wt.path or "")
+			local search_text = table.concat({ repo, name, branch, wt.bot or "", wt.path or "", wt.comment or "" }, " ")
+			table.insert(list, {
+				text = search_text,
+				wt = wt,
+				repo = repo,
+				branch = branch,
+				name = name,
+				marker = marker,
+				indent = indent,
+				is_current = is_current,
+				preview = { text = build_worktree_preview(wt), ft = "yaml" },
+			})
+		end
+
+		local title
+		local cr_lbl = (M.config.worktrees and M.config.worktrees.open == "orca_nvim") and "orca-nvim" or "tab"
+		if active_scope == "tree" and family_root then
+			title = string.format(
+				"Orca Tree: %s (%d) · <CR> %s · <C-o> orca-nvim · <C-d> diff · <C-l> lazygit · <C-a> all",
+				family_root.displayName or cli.repo_label(family_root),
+				#list,
+				cr_lbl
+			)
+		elseif has_family then
+			title = string.format(
+				"Orca Workspaces (all: %d) · <CR> %s · <C-o> orca-nvim · <C-d> diff · <C-l> lazygit · <C-a> tree",
+				#list,
+				cr_lbl
+			)
+		else
+			title = string.format(
+				"Orca Workspaces (%d) · <CR> %s · <C-o> orca-nvim · <C-d> diff · <C-l> lazygit",
+				#list,
+				cr_lbl
+			)
+		end
+
+		local has_snacks, snacks = pcall(require, "snacks")
+		if has_snacks and snacks.picker then
+			snacks.picker.pick({
+				title = title,
+				items = list,
+				preview = "preview",
+				format = function(item)
+					local ret = {}
+					table.insert(ret, { item.marker, item.is_current and "DiagnosticOk" or "Comment" })
+					if item.indent ~= "" then
+						table.insert(ret, { item.indent, "Comment" })
+					end
+					table.insert(ret, { item.repo, cli.is_folder_workspace(item.wt) and "Special" or "Directory" })
+					table.insert(ret, { " / ", "Comment" })
+					table.insert(ret, { item.name, item.is_current and "Title" or "Normal" })
+					if item.branch ~= "" and item.branch ~= item.name then
+						table.insert(ret, { "  (" .. item.branch .. ")", "DiagnosticInfo" })
+					end
+					if item.wt.unread or item.wt.isUnread then
+						table.insert(ret, { " ●", "DiagnosticWarn" })
+					end
+					return ret
+				end,
+				confirm = function(picker, item)
+					picker:close()
+					if item and item.wt then
+						M.open_worktree(item.wt, item.name)
+					end
+				end,
+				actions = {
+					open_orca_nvim = function(picker, item)
+						picker:close()
+						if item and item.wt then
+							focus_or_create_nvim(item.wt, item.name)
+						end
+					end,
+					open_gui = function(picker, item)
+						picker:close()
+						if item and item.wt then
+							activate_worktree_gui(item.wt, item.name)
+						end
+					end,
+					tcd_local = function(picker, item)
+						picker:close()
+						if item and item.wt and item.wt.path then
+							vim.cmd.tcd(vim.fn.fnameescape(item.wt.path))
+							cli.notify("tcd -> " .. item.wt.path)
+						end
+					end,
+					open_lazygit = function(picker, item)
+						picker:close()
+						if item and item.wt and item.wt.path then
+							mrs.open_lazygit(item.wt.path)
+						end
+					end,
+					open_diffview = function(picker, item)
+						picker:close()
+						if item and item.wt and item.wt.path then
+							mrs.open_diffview(item.wt.path, "main")
+						end
+					end,
+					toggle_scope = function(picker)
+						if not has_family then
+							return
+						end
+						picker:close()
+						M.pick_worktrees({
+							include_archived = include_archived,
+							scope = active_scope == "tree" and "all" or "tree",
+						})
+					end,
+				},
+				win = {
+					input = {
+						keys = {
+							["<C-o>"] = { "open_orca_nvim", mode = { "i", "n" } },
+							["<C-g>"] = { "open_gui", mode = { "i", "n" } },
+							["<C-c>"] = { "tcd_local", mode = { "i", "n" } },
+							["<C-l>"] = { "open_lazygit", mode = { "i", "n" } },
+							["<C-d>"] = { "open_diffview", mode = { "i", "n" } },
+							["<C-a>"] = { "toggle_scope", mode = { "i", "n" } },
+						},
+					},
+				},
+			})
+			return
+		end
+
+		vim.ui.select(list, {
+			prompt = title,
+			format_item = function(item)
+				return string.format("%s%s%s / %s (%s)", item.marker, item.indent, item.repo, item.name, item.branch)
+			end,
+		}, function(choice)
+			if choice and choice.wt then
+				M.open_worktree(choice.wt, choice.name)
+			end
+		end)
+	end)
+end
+
+local function show_agents_picker(agents, family_ids, family_root, requested_scope)
+	local has_family = family_ids ~= nil
+	local scoped = agents
+	local active_scope = "all"
+	if requested_scope == "tree" and has_family then
+		local in_tree = {}
+		for _, ag in ipairs(agents) do
+			if ag.worktreeId and family_ids[ag.worktreeId] then
+				table.insert(in_tree, ag)
+			end
+		end
+		if #in_tree > 0 then
+			scoped = in_tree
+			active_scope = "tree"
+		end
+	end
+
+	local state_hl = {
+		working = "DiagnosticInfo",
+		waiting = "DiagnosticWarn",
+		blocked = "DiagnosticError",
+		done = "DiagnosticOk",
+	}
+	local list = {}
+	for _, ag in ipairs(scoped) do
+		local title = (type(ag.title) == "string" and ag.title ~= "") and ag.title
+			or ((ag.kind or "agent") .. ":" .. (ag.agent or "agent"))
+		local preview_lines = {
+			"Agent:     " .. (ag.agent or "") .. " (" .. (ag.kind or "") .. ")",
+			"State:     " .. (ag.state or ""),
+			"Workspace: " .. (ag.repo or "Bots") .. " / " .. (ag.workspace or ""),
+			"Session:   " .. (ag.orcaSessionId or ""),
+		}
+		if type(ag.lastAssistantMessage) == "string" and ag.lastAssistantMessage ~= "" then
+			table.insert(preview_lines, "")
+			table.insert(preview_lines, ag.lastAssistantMessage)
+		end
+		table.insert(list, {
+			text = table.concat({ ag.state or "", ag.agent or "", ag.repo or "", ag.workspace or "", title }, " "),
+			ag = ag,
+			title = title,
+			state_hl = state_hl[ag.state] or "Comment",
+			preview = { text = table.concat(preview_lines, "\n"), ft = "markdown" },
+		})
+	end
+
+	local title
+	if active_scope == "tree" and family_root then
+		title = string.format(
+			"Orca Agents: %s (%d) · <CR> open · <C-r> read · <C-a> all",
+			family_root.displayName or cli.repo_label(family_root),
+			#list
+		)
+	elseif has_family then
+		title = string.format("Orca Agents (all: %d) · <CR> open · <C-r> read · <C-a> tree", #list)
+	else
+		title = string.format("Orca Agents (%d) · <CR> open · <C-r> read", #list)
+	end
+
+	local has_snacks, snacks = pcall(require, "snacks")
+	if has_snacks and snacks.picker then
+		snacks.picker.pick({
+			title = title,
+			items = list,
+			preview = "preview",
+			format = function(item)
+				local ag = item.ag
+				return {
+					{ string.format("%-8s", ag.state or ""), item.state_hl },
+					{ " " .. (ag.agent or "agent"), "Function" },
+					{ "  " .. (ag.repo or "Bots") .. "/" .. (ag.workspace or ""), "Directory" },
+					{ "  " .. item.title, "Normal" },
+				}
+			end,
+			confirm = function(picker, item)
+				picker:close()
+				if item and item.ag and item.ag.worktreeId then
+					activate_worktree_gui(item.ag.worktreeId, item.ag.workspace or item.title)
+				end
+			end,
+			actions = {
+				read_chat = function(picker, item)
+					picker:close()
+					if item and item.ag and item.ag.orcaSessionId then
+						chat.open_reader(item.ag.orcaSessionId, item.ag.workspace or item.title)
+					end
+				end,
+				toggle_scope = function(picker)
+					if not has_family then
+						return
+					end
+					picker:close()
+					show_agents_picker(agents, family_ids, family_root, active_scope == "tree" and "all" or "tree")
+				end,
+			},
+			win = {
+				input = {
+					keys = {
+						["<C-r>"] = { "read_chat", mode = { "i", "n" } },
+						["<C-a>"] = { "toggle_scope", mode = { "i", "n" } },
+					},
+				},
+			},
+		})
+		return
+	end
+
+	vim.ui.select(list, {
+		prompt = title,
+		format_item = function(item)
+			return string.format(
+				"[%s] %s %s/%s — %s",
+				item.ag.state,
+				item.ag.agent,
+				item.ag.repo or "Bots",
+				item.ag.workspace,
+				item.title
+			)
+		end,
+	}, function(choice)
+		if choice and choice.ag and choice.ag.worktreeId then
+			activate_worktree_gui(choice.ag.worktreeId, choice.ag.workspace or choice.title)
+		end
+	end)
+end
+
+function M.pick_agents(opts)
+	opts = opts or {}
+	local requested_scope = opts.scope or "tree"
+	local cwd = vim.uv.cwd() or ""
+
+	cli.run({ "agent", "list", "--json" }, function(res, err)
+		if err then
+			cli.notify("Failed to list Orca agents: " .. err, vim.log.levels.ERROR)
+			return
+		end
+		local agents = res and res.agents or {}
+		if #agents == 0 then
+			cli.notify("No active Orca agents", vim.log.levels.INFO)
+			return
+		end
+
+		cli.list_workspaces(function(all_wts)
+			local family_ids, family_root = nil, nil
+			local wts = all_wts or {}
+			local current_wt = cli.find_current_worktree(wts, cwd)
+			local family, root = cli.get_family_subtree(wts, current_wt)
+			if family and #family > 1 then
+				family_ids = {}
+				for _, wt in ipairs(family) do
+					family_ids[cli.wt_id(wt)] = true
+				end
+				family_root = root
+			end
+			show_agents_picker(agents, family_ids, family_root, requested_scope)
+		end)
+	end)
+end
+
+function M.pick_items(opts)
+	items.pick_items(opts)
+end
+
+function M.open_item(number)
+	items.open_item_detail(number)
+end
+
+function M.message_bot(opts)
+	chat.message(opts)
+end
+
+function M.read_bot(opts)
+	chat.read(opts)
+end
+
+function M.pick_mrs(opts)
+	mrs.pick_mrs(opts)
+end
+
+function M.pick_touched_files(opts)
+	files.pick_touched_files(opts)
+end
+
+function M.drop_reference(opts)
+	chat.drop_reference(opts)
+end
+
+function M.paste_to_terminal(opts)
+	chat.send_terminal_message(opts)
+end
+
+--- RPC entrypoint for orca-neovim plugin (`--remote-expr`): switch/open a worktree tab or file:line.
+function M.open_path(path, line, col)
+	if type(path) ~= "string" or path == "" then
+		return "empty"
+	end
+	local st = vim.uv.fs_stat(path)
+	if st and st.type == "directory" then
+		M.open_worktree_tab({ path = path }, vim.fs.basename(path))
+		return "ok"
+	end
+	if st and st.type == "file" then
+		local dir = vim.fs.dirname(path)
+		M.open_worktree_tab({ path = dir }, vim.fs.basename(dir))
+		vim.cmd.edit(vim.fn.fnameescape(path))
+		if type(line) == "number" and line > 0 then
+			pcall(vim.api.nvim_win_set_cursor, 0, { line, math.max(0, (tonumber(col) or 1) - 1) })
+		end
+		return "ok"
+	end
+	return "not_found"
+end
+
+M.focus_worktree_nvim = focus_or_create_nvim
+M.activate_worktree_gui = activate_worktree_gui
+
+function M.open_hub(tab, opts)
+	opts = opts or {}
+	hub.open({
+		tab = tab,
+		layout = opts.layout or (M.config.hub and M.config.hub.layout) or "tab",
+	})
+end
+
+function M.open_current_file()
+	local path = vim.api.nvim_buf_get_name(0)
+	if path == "" then
+		cli.notify("Current buffer has no file path", vim.log.levels.WARN)
+		return
+	end
+	local cursor = vim.api.nvim_win_get_cursor(0)
+	local line = tostring(cursor[1])
+	local col = tostring(cursor[2] + 1)
+	cli.run({ "file", "open", path, "--line", line, "--column", col, "--focus", "--json" }, function(_, err)
+		if err then
+			cli.notify("Failed to open file in Orca: " .. err, vim.log.levels.ERROR)
+		end
+	end)
+end
+
+function M.diff_current_file()
+	local path = vim.api.nvim_buf_get_name(0)
+	if path == "" then
+		cli.notify("Current buffer has no file path", vim.log.levels.WARN)
+		return
+	end
+	cli.run({ "file", "diff", path, "--focus", "--json" }, function(_, err)
+		if err then
+			cli.notify("Failed to open diff in Orca: " .. err, vim.log.levels.ERROR)
+		end
+	end)
+end
+
+function M.open_changed_files()
+	cli.run({ "file", "open-changed", "--mode", "diff", "--focus", "--json" }, function(_, err)
+		if err then
+			cli.notify("Failed to open changed files in Orca: " .. err, vim.log.levels.ERROR)
+		end
+	end)
+end
+
+function M.setup(opts)
+	M.config = vim.tbl_deep_extend("force", M.config, opts or {})
+	local hub_subcommands = { "items", "worktrees", "mrs", "chat", "agents", "bot", "files", "message", "open", "diff" }
+	vim.api.nvim_create_user_command("Orca", function(cmd_opts)
+		local sub = vim.trim(cmd_opts.args or ""):lower()
+		if sub == "" then
+			M.open_hub("items")
+		elseif sub == "items" or sub == "worktrees" or sub == "mrs" or sub == "chat" or sub == "agents" or sub == "bot" then
+			M.open_hub(sub)
+		elseif sub == "files" then
+			M.pick_touched_files({ scope = cmd_opts.bang and "tree" or "current" })
+		elseif sub == "message" then
+			M.message_bot({ pick = cmd_opts.bang })
+		elseif sub == "open" then
+			M.open_current_file()
+		elseif sub == "diff" then
+			M.diff_current_file()
+		else
+			cli.notify("Unknown :Orca tab '" .. sub .. "' (use: " .. table.concat(hub_subcommands, ", ") .. ")", vim.log.levels.WARN)
+		end
+	end, {
+		nargs = "?",
+		bang = true,
+		complete = function(arg_lead)
+			return vim.tbl_filter(function(s)
+				return vim.startswith(s, arg_lead)
+			end, hub_subcommands)
+		end,
+		desc = "Open unified Orca tabbed hub (:Orca [items|worktrees|mrs|chat|agents])",
+	})
+
+	vim.api.nvim_create_user_command("OrcaWorktrees", function(cmd_opts)
+		M.pick_worktrees({ include_archived = cmd_opts.bang, scope = "tree" })
+	end, { bang = true, desc = "Pick an Orca workspace in this tree (! includes archived)" })
+
+	vim.api.nvim_create_user_command("OrcaWorktreesAll", function(cmd_opts)
+		M.pick_worktrees({ include_archived = cmd_opts.bang, scope = "all" })
+	end, { bang = true, desc = "Pick any Orca workspace (! includes archived)" })
+
+	vim.api.nvim_create_user_command("OrcaAgents", function()
+		M.pick_agents({ scope = "tree" })
+	end, { desc = "Pick an active Orca agent (scoped to current tree)" })
+
+	vim.api.nvim_create_user_command("OrcaAgentsAll", function()
+		M.pick_agents({ scope = "all" })
+	end, { desc = "Pick any active Orca agent" })
+
+	vim.api.nvim_create_user_command("OrcaItems", function(cmd_opts)
+		M.pick_items({ scope = cmd_opts.bang and "all" or "bot" })
+	end, { bang = true, desc = "Pick Orca bot items (! shows all bots)" })
+
+	vim.api.nvim_create_user_command("OrcaItem", function(cmd_opts)
+		local num = tonumber(cmd_opts.args)
+		if not num then
+			cli.notify("Usage: :OrcaItem <number>", vim.log.levels.WARN)
+			return
+		end
+		M.open_item(num)
+	end, { nargs = 1, desc = "Open one Orca bot item by number" })
+
+	vim.api.nvim_create_user_command("OrcaMessage", function(cmd_opts)
+		M.message_bot({ pick = cmd_opts.bang })
+	end, { bang = true, desc = "Message current tree's bot (! picks any chat)" })
+
+	vim.api.nvim_create_user_command("OrcaRead", function(cmd_opts)
+		M.read_bot({ pick = cmd_opts.bang })
+	end, { bang = true, desc = "Read current tree's bot chat (! picks any chat)" })
+
+	vim.api.nvim_create_user_command("OrcaMRs", function(cmd_opts)
+		M.pick_mrs({ scope = cmd_opts.bang and "all" or "tree" })
+	end, { bang = true, desc = "Pick open MRs/PRs in this tree (! checks all worktrees)" })
+
+	vim.api.nvim_create_user_command("OrcaFiles", function(cmd_opts)
+		M.pick_touched_files({ scope = cmd_opts.bang and "tree" or "current" })
+	end, { bang = true, desc = "Pick agent-touched/changed files with diff stats (! scans whole tree)" })
+
+	vim.api.nvim_create_user_command("OrcaRef", function()
+		M.drop_reference({ visual = false })
+	end, { desc = "Drop file:line reference into live Orca agent terminal (no Enter)" })
+
+	vim.api.nvim_create_user_command("OrcaPaste", function(cmd_opts)
+		M.paste_to_terminal({ visual = false, submit = cmd_opts.bang })
+	end, { bang = true, desc = "Paste context/prompt into Orca terminal agent (! submits with Enter)" })
+
+	vim.api.nvim_create_user_command("OrcaOpenFile", function()
+		M.open_current_file()
+	end, { desc = "Open current file at cursor in Orca GUI" })
+
+	vim.api.nvim_create_user_command("OrcaDiffFile", function()
+		M.diff_current_file()
+	end, { desc = "Open current file diff in Orca GUI" })
+
+	vim.api.nvim_create_user_command("OrcaOpenChanged", function()
+		M.open_changed_files()
+	end, { desc = "Open all changed files in Orca diff view" })
+end
+
+return M
