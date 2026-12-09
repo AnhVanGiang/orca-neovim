@@ -1324,7 +1324,7 @@ function M.open(opts)
 			local target_label = state.chat_label or state.session_label or state.bot_name or context_name
 			local pending_q = chat.has_pending_question(state.chat_data)
 			local st = state.chat_data and state.chat_data.state or ""
-			local meta = chat.format_session_meta(state.chat_data)
+			local meta = chat.format_session_meta(state.chat_data, nil, target_sid)
 			local meta_str = meta ~= "" and (" (" .. meta .. ")") or ""
 			local st_str = pending_q and "? prompt pending in Orca (press O)"
 				or (st == "working" and "working ⟳ (live)" or (st ~= "" and st or "idle"))
@@ -2815,6 +2815,30 @@ function M.open(opts)
 				require("orca").activate_worktree_gui(state.selected_wt, state.selected_wt.displayName or state.selected_wt.bot)
 			end
 		end
+	end, map_opts)
+
+	vim.keymap.set("n", "N", function()
+		local active_id = TABS[state.tab].id
+		if active_id ~= "chat" and active_id ~= "agents" then
+			return
+		end
+		chat.launch_agent({
+			wt = state.selected_wt or state.current_wt,
+			on_launched = function(sid, lbl)
+				if not is_alive() then
+					return
+				end
+				if sid then
+					state.chat_session_id = sid
+					state.chat_label = lbl
+					state.chat_data = nil
+					state.chat_sig = ""
+					switch_tab(TAB_INDEX.chat)
+				else
+					load_agents(true)
+				end
+			end,
+		})
 	end, map_opts)
 
 	vim.keymap.set("n", "b", function()

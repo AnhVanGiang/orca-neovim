@@ -1602,6 +1602,67 @@ test("chat working animation helpers extract running tool, session metadata, and
 	vim.api.nvim_buf_delete(buf, { force = true })
 end)
 
+test("chat launcher builds safe launch args, merges model efforts, and remembers launched model/effort metadata", function()
+	local model = {
+		id = "claude-demo",
+		defaultEffort = "medium",
+		efforts = {
+			{ value = "low", label = "Low" },
+			{ value = "medium", label = "Medium" },
+			{ value = "high", label = "High" },
+		},
+		chatEfforts = {
+			{ value = "high", label = "High" }, -- duplicate should be deduped
+			{ value = "max", label = "Max" },
+		},
+	}
+	local chat_efforts = chat.collect_model_efforts(model, "chat")
+	eq(#chat_efforts, 4)
+	eq(chat_efforts[2].is_default, true)
+	eq(chat_efforts[4].value, "max")
+
+	local term_efforts = chat.collect_model_efforts(model, "terminal")
+	eq(#term_efforts, 3)
+
+	-- --effort requires --model; --prompt uses = so leading dashes are flag-safe
+	local full_args = chat.build_launch_args({
+		agent = "claude",
+		surface = "chat",
+		worktree_selector = "id:wt-1",
+		model = "claude-demo",
+		effort = "high",
+		prompt = "--check-this",
+	})
+	eq(full_args, {
+		"agent",
+		"launch",
+		"--agent",
+		"claude",
+		"--surface",
+		"chat",
+		"--worktree",
+		"id:wt-1",
+		"--model",
+		"claude-demo",
+		"--effort",
+		"high",
+		"--prompt=--check-this",
+		"--json",
+	})
+
+	local no_model_args = chat.build_launch_args({
+		agent = "codex",
+		effort = "high", -- must be omitted when model is nil
+	})
+	eq(no_model_args, { "agent", "launch", "--agent", "codex", "--surface", "chat", "--json" })
+
+	eq(chat.extract_launched_session_id({ orcaSessionId = "sid-123" }), "sid-123")
+	eq(chat.extract_launched_session_id({ outcome = { orcaSessionId = "sid-456" } }), "sid-456")
+
+	chat.remember_session_meta("sid-123", { agent = "claude", model = "Opus Demo", effort = "high" })
+	eq(chat.format_session_meta({ agent = "claude", orcaSessionId = "sid-123" }), "claude · Opus Demo · high")
+end)
+
 -- Cleanup temp directories
 for _, d in ipairs(tmp_dirs) do
 	vim.fn.delete(d, "rf")

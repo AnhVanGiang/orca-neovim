@@ -280,6 +280,17 @@ end
 
 local SPINNER_FRAMES = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }
 local DOCK_ANIM_NS = vim.api.nvim_create_namespace("orca_chat_dock_anim")
+local launched_session_meta = {} -- [session_id] = { agent, model, effort }
+
+local function remember_session_meta(sid, meta)
+	if type(sid) == "string" and sid ~= "" and type(meta) == "table" then
+		launched_session_meta[sid] = {
+			agent = meta.agent,
+			model = meta.model,
+			effort = meta.effort,
+		}
+	end
+end
 
 local function active_running_tool(res)
 	local entries = res and res.entries or {}
@@ -295,16 +306,24 @@ local function active_running_tool(res)
 	return nil
 end
 
-local function format_session_meta(res, ag)
+local function format_session_meta(res, ag, sid)
 	local parts = {}
+	local resolved_sid = sid
+		or (type(res) == "table" and res.orcaSessionId)
+		or (type(ag) == "table" and ag.orcaSessionId)
+		or nil
+	local saved = resolved_sid and launched_session_meta[resolved_sid] or nil
 	local agent = (type(res) == "table" and type(res.agent) == "string" and res.agent ~= "" and res.agent)
 		or (type(ag) == "table" and type(ag.agent) == "string" and ag.agent ~= "" and ag.agent)
+		or (saved and saved.agent)
 		or nil
 	local model = (type(res) == "table" and type(res.model) == "string" and res.model ~= "" and res.model)
 		or (type(ag) == "table" and type(ag.model) == "string" and ag.model ~= "" and ag.model)
+		or (saved and saved.model)
 		or nil
 	local effort = (type(res) == "table" and type(res.effort) == "string" and res.effort ~= "" and res.effort)
 		or (type(ag) == "table" and type(ag.effort) == "string" and ag.effort ~= "" and ag.effort)
+		or (saved and saved.effort)
 		or nil
 	local ctx = (type(res) == "table" and (res.contextRemainingPercent or res.contextPercent or res.context))
 		or (type(ag) == "table" and (ag.contextRemainingPercent or ag.contextPercent or ag.context))
@@ -1533,7 +1552,7 @@ function M.open_dock(opts)
 			local pending_q = has_pending_question(res)
 			state.pending_question = pending_q
 			state.running_tool = active_running_tool(res)
-			state.meta_badge = format_session_meta(res, tgt.ag)
+			state.meta_badge = format_session_meta(res, tgt.ag, tgt.session_id)
 			local st = pending_q and "waiting" or (res and res.state or (tgt.kind == "terminal" and "terminal" or "idle"))
 			local lines = format_chat_entries(res)
 			if st == "working" and not pending_q then
@@ -1734,6 +1753,16 @@ function M.open_dock(opts)
 	vim.keymap.set("n", "S", function()
 		require("orca").toggle_sidebar()
 	end, m)
+	vim.keymap.set("n", "N", function()
+		M.launch_agent({
+			wt = state.wt,
+			on_launched = function(sid, lbl)
+				if is_alive() and sid then
+					load_target(state.wt, sid, lbl)
+				end
+			end,
+		})
+	end, m)
 	vim.keymap.set("n", "<C-h>", function()
 		vim.cmd("wincmd h")
 	end, m)
@@ -1857,10 +1886,355 @@ function M.notify_event(evt)
 	end
 end
 
+--- Collect deduplicated effort options for a model (merging standard `efforts` + `chatEfforts`).
+local function collect_model_efforts(model, surface)
+	if type(model) ~= "table" then
+		return {}
+	end
+	local out = {}
+	local seen = {}
+	local function add_list(list)
+		if type(list) ~= "table" then
+			return
+		end
+		for _, item in ipairs(list) do
+			local val = type(item) == "string" and item or (type(item) == "table" and item.value)
+			local lbl = type(item) == "table" and (item.label or item.value) or val
+			if type(val) == "string" and val ~= "" and not seen[val] then
+				seen[val] = true
+				table.insert(out, {
+					value = val,
+					label = type(lbl) == "string" and lbl ~= "" and lbl or val,
+					is_default = model.defaultEffort == val,
+				})
+			end
+		end
+	end
+	add_list(model.efforts)
+	if (surface or "chat") == "chat" then
+		add_list(model.chatEfforts)
+	end
+	return out
+end
+
+--- Build CLI args for `orca agent launch` safely (uses `--prompt=<text>` to prevent flag ambiguity).
+local function build_launch_args(opts)
+	opts = opts or {}
+	local args = { "agent", "launch", "--agent", tostring(opts.agent or "") }
+	local surface = opts.surface or "chat"
+	table.insert(args, "--surface")
+	table.insert(args, surface)
+	if type(opts.worktree_selector) == "string" and opts.worktree_selector ~= "" then
+		table.insert(args, "--worktree")
+		table.insert(args, opts.worktree_selector)
+	end
+	if type(opts.model) == "string" and opts.model ~= "" then
+		table.insert(args, "--model")
+		table.insert(args, opts.model)
+		if type(opts.effort) == "string" and opts.effort ~= "" then
+			table.insert(args, "--effort")
+			table.insert(args, opts.effort)
+		end
+	end
+	if type(opts.prompt) == "string" and vim.trim(opts.prompt) ~= "" then
+		table.insert(args, "--prompt=" .. vim.trim(opts.prompt))
+	end
+	table.insert(args, "--json")
+	return args
+end
+
+local function extract_launched_session_id(res)
+	if type(res) ~= "table" then
+		return nil
+	end
+	local candidates = {
+		res.orcaSessionId,
+		res.sessionId,
+		res.id,
+		type(res.session) == "table" and (res.session.orcaSessionId or res.session.id) or nil,
+		type(res.outcome) == "table" and (res.outcome.orcaSessionId or res.outcome.sessionId) or nil,
+		type(res.chat) == "table" and (res.chat.orcaSessionId or res.chat.id) or nil,
+	}
+	for i = 1, 6 do
+		local c = candidates[i]
+		if type(c) == "string" and c ~= "" then
+			return c
+		end
+	end
+	return nil
+end
+
+local function pick_list(title, items, format_fn, on_pick)
+	local has_snacks, snacks = pcall(require, "snacks")
+	if has_snacks and snacks.picker then
+		local snack_items = {}
+		for _, it in ipairs(items) do
+			table.insert(snack_items, vim.tbl_extend("force", { text = it.search or it.label or "" }, it))
+		end
+		snacks.picker.pick({
+			title = title,
+			items = snack_items,
+			format = function(item)
+				return format_fn(item, true)
+			end,
+			confirm = function(picker, item)
+				picker:close()
+				if item then
+					on_pick(item)
+				end
+			end,
+		})
+		return
+	end
+
+	vim.ui.select(items, {
+		prompt = title .. ":",
+		format_item = function(item)
+			return format_fn(item, false)
+		end,
+	}, function(choice)
+		if choice then
+			on_pick(choice)
+		end
+	end)
+end
+
+--- Interactive launcher: pick agent -> model -> reasoning effort -> optional prompt, launch in Orca, and attach chat.
+function M.launch_agent(opts)
+	opts = opts or {}
+	local surface = opts.surface or "chat"
+
+	local function start_with_wt(wt)
+		local selector = type(wt) == "table" and cli.wt_selector(wt) or nil
+		local ws_label = (type(wt) == "table" and (wt.displayName or wt.bot or cli.repo_label(wt))) or "Workspace"
+
+		local function execute_launch(agent_item, model_item, effort_item, prompt_text)
+			local args = build_launch_args({
+				agent = agent_item.id,
+				surface = surface,
+				worktree_selector = selector,
+				model = model_item and model_item.id or nil,
+				effort = effort_item and effort_item.value or nil,
+				prompt = prompt_text,
+			})
+			local meta_parts = { agent_item.name or agent_item.id }
+			if model_item and model_item.label then
+				table.insert(meta_parts, model_item.label)
+			end
+			if effort_item and effort_item.label then
+				table.insert(meta_parts, effort_item.label)
+			end
+			cli.notify("Launching " .. table.concat(meta_parts, " · ") .. " in " .. ws_label .. "…")
+			cli.run(args, function(res, err)
+				if err then
+					cli.notify("Failed to launch agent: " .. err, vim.log.levels.ERROR)
+					return
+				end
+				require("orca.cache").invalidate("agents")
+				local sid = extract_launched_session_id(res)
+				local model_lbl = model_item and (model_item.label or model_item.id) or nil
+				local effort_val = effort_item and effort_item.value or nil
+				if sid then
+					remember_session_meta(sid, {
+						agent = agent_item.id,
+						model = model_lbl,
+						effort = effort_val,
+					})
+				end
+				local chat_lbl = ws_label .. " · " .. (agent_item.name or agent_item.id)
+				cli.notify("Launched " .. table.concat(meta_parts, " · ") .. (sid and "" or " (open in Orca)"))
+				if opts.on_launched then
+					opts.on_launched(sid, chat_lbl, { agent = agent_item.id, model = model_lbl, effort = effort_val })
+				elseif sid then
+					M.open_dock({
+						wt = wt,
+						session_id = sid,
+						label = chat_lbl,
+						focus = true,
+					})
+				end
+			end, { timeout = 30000 })
+		end
+
+		local function prompt_and_launch(agent_item, model_item, effort_item)
+			local summary = { agent_item.name or agent_item.id }
+			if model_item and model_item.label then
+				table.insert(summary, model_item.label)
+			end
+			if effort_item and effort_item.label then
+				table.insert(summary, effort_item.label)
+			end
+			vim.ui.input({
+				prompt = "Initial prompt for " .. table.concat(summary, " · ") .. " (blank = start chat): ",
+			}, function(input)
+				if input == nil then
+					return
+				end
+				execute_launch(agent_item, model_item, effort_item, input)
+			end)
+		end
+
+		local function pick_effort(agent_item, model_item)
+			local efforts = collect_model_efforts(model_item and model_item.raw or nil, surface)
+			if not model_item or not model_item.id or #efforts == 0 then
+				prompt_and_launch(agent_item, model_item, nil)
+				return
+			end
+			local effort_items = {
+				{
+					value = nil,
+					label = "Provider default",
+					hint = model_item.raw and model_item.raw.defaultEffort or "",
+					search = "default provider",
+				},
+			}
+			for _, ef in ipairs(efforts) do
+				table.insert(effort_items, {
+					value = ef.value,
+					label = ef.label,
+					hint = ef.is_default and "default" or ef.value,
+					search = ef.value .. " " .. ef.label,
+				})
+			end
+			pick_list("Reasoning Effort (" .. (model_item.label or model_item.id) .. ")", effort_items, function(item, rich)
+				if rich then
+					return {
+						{ item.label, item.value == nil and "Special" or "Normal" },
+						{ item.hint ~= "" and ("  (" .. item.hint .. ")") or "", "Comment" },
+					}
+				end
+				return item.hint ~= "" and string.format("%s (%s)", item.label, item.hint) or item.label
+			end, function(chosen)
+				prompt_and_launch(agent_item, model_item, chosen.value and chosen or nil)
+			end)
+		end
+
+		local function pick_model(agent_item)
+			cli.notify("Loading models for " .. (agent_item.name or agent_item.id) .. "…")
+			local m_args = { "agent", "models", "--agent", agent_item.id }
+			if selector then
+				table.insert(m_args, "--worktree")
+				table.insert(m_args, selector)
+			end
+			table.insert(m_args, "--json")
+			cli.run(m_args, function(mres, merr)
+				local raw_models = (not merr and mres and mres.models) or {}
+				if #raw_models == 0 then
+					prompt_and_launch(agent_item, nil, nil)
+					return
+				end
+				table.sort(raw_models, function(a, b)
+					local da = a.isDefault and 1 or 0
+					local db = b.isDefault and 1 or 0
+					if da ~= db then
+						return da > db
+					end
+					return tostring(a.label or a.id or "") < tostring(b.label or b.id or "")
+				end)
+				local model_items = {}
+				for _, md in ipairs(raw_models) do
+					if type(md.id) == "string" and md.id ~= "" then
+						local lbl = (type(md.label) == "string" and md.label ~= "") and md.label or md.id
+						table.insert(model_items, {
+							id = md.id,
+							label = lbl,
+							desc = type(md.description) == "string" and md.description or "",
+							is_default = md.isDefault == true,
+							raw = md,
+							search = table.concat({ lbl, md.id, md.description or "", md.isDefault and "default" or "" }, " "),
+						})
+					end
+				end
+				table.insert(model_items, {
+					id = nil,
+					label = "Provider default model",
+					desc = "Let " .. (agent_item.name or agent_item.id) .. " pick its default",
+					is_default = false,
+					raw = nil,
+					search = "default provider",
+				})
+				pick_list("Select Model (" .. (agent_item.name or agent_item.id) .. ")", model_items, function(item, rich)
+					if rich then
+						local ret = {
+							{ item.is_default and "★ " or "  ", item.is_default and "Special" or "Comment" },
+							{ item.label, item.id == nil and "Special" or "Normal" },
+						}
+						if item.id and item.id ~= item.label then
+							table.insert(ret, { "  " .. item.id, "Comment" })
+						end
+						if item.desc ~= "" then
+							table.insert(ret, { "  — " .. item.desc, "Comment" })
+						end
+						return ret
+					end
+					local star = item.is_default and "* " or "  "
+					return item.id and string.format("%s%s (%s)", star, item.label, item.id) or (star .. item.label)
+				end, function(chosen)
+					pick_effort(agent_item, chosen.id and chosen or nil)
+				end)
+			end, { silent = true, timeout = 25000 })
+		end
+
+		cli.run({ "agent", "installed", "--json" }, function(res, err)
+			if err or not res or type(res.agents) ~= "table" or #res.agents == 0 then
+				cli.notify("No installed Orca agents found" .. (err and (": " .. err) or ""), vim.log.levels.WARN)
+				return
+			end
+			local agents = vim.list_extend({}, res.agents)
+			table.sort(agents, function(a, b)
+				local da = a.default and 1 or 0
+				local db = b.default and 1 or 0
+				if da ~= db then
+					return da > db
+				end
+				return tostring(a.name or a.id or "") < tostring(b.name or b.id or "")
+			end)
+			local agent_items = {}
+			for _, ag in ipairs(agents) do
+				if type(ag.id) == "string" and ag.id ~= "" then
+					local name = (type(ag.name) == "string" and ag.name ~= "") and ag.name or ag.id
+					table.insert(agent_items, {
+						id = ag.id,
+						name = name,
+						is_default = ag.default == true,
+						search = table.concat({ name, ag.id, ag.default and "default" or "" }, " "),
+					})
+				end
+			end
+			pick_list("Launch Agent Chat in " .. ws_label, agent_items, function(item, rich)
+				if rich then
+					return {
+						{ item.is_default and "★ " or "  ", item.is_default and "Special" or "Comment" },
+						{ item.name, "Title" },
+						{ "  (" .. item.id .. ")", "Comment" },
+					}
+				end
+				return string.format("%s%s (%s)", item.is_default and "* " or "  ", item.name, item.id)
+			end, pick_model)
+		end, { silent = true })
+	end
+
+	if opts.wt then
+		start_with_wt(opts.wt)
+		return
+	end
+	local cwd = vim.uv.cwd() or ""
+	cli.list_workspaces(function(raw)
+		local visible = vim.tbl_filter(function(w)
+			return not w.isArchived
+		end, raw or {})
+		start_with_wt(cli.find_current_worktree(visible, cwd))
+	end, { silent = true })
+end
+
 M.SPINNER_FRAMES = SPINNER_FRAMES
+M.remember_session_meta = remember_session_meta
 M.active_running_tool = active_running_tool
 M.format_session_meta = format_session_meta
 M.render_working_extmark = render_working_extmark
+M.collect_model_efforts = collect_model_efforts
+M.build_launch_args = build_launch_args
+M.extract_launched_session_id = extract_launched_session_id
 M.format_chat_entries = format_chat_entries
 M.has_pending_question = has_pending_question
 M.list_agent_terminals = list_agent_terminals

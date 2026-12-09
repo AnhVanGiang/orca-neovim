@@ -76,6 +76,7 @@ local DEFAULT_CONFIG = {
 		read = "r",
 		chat_dock = "C",
 		sidebar = "S",
+		launch = "L",
 		mrs = "p",
 		files = "c",
 		ref = "y",
@@ -472,6 +473,10 @@ end
 
 function M.toggle_chat_dock(opts)
 	return chat.toggle_dock(opts)
+end
+
+function M.launch_agent(opts)
+	return chat.launch_agent(opts)
 end
 
 local function activate_worktree_gui(wt_or_id, display_name)
@@ -1528,6 +1533,9 @@ local function register_keymaps(km)
 	bind("n", km.sidebar, function()
 		M.toggle_sidebar()
 	end, "Orca: Toggle left Orca Bots & Workspaces sidebar")
+	bind("n", km.launch, function()
+		M.launch_agent()
+	end, "Orca: Launch a new agent chat (pick agent, model, effort)")
 	bind("n", km.mrs, function()
 		M.pick_mrs({ scope = "tree" })
 	end, "Orca: Open MRs/PRs (this tree)")
@@ -1689,6 +1697,7 @@ function M.setup(opts)
 
 	local hub_subcommands = {
 		"tabs",
+		"launch",
 		"tree",
 		"sidebar",
 		"jump",
@@ -1711,6 +1720,8 @@ function M.setup(opts)
 			M.open_hub()
 		elseif sub == "tabs" then
 			M.pick_tabs()
+		elseif sub == "launch" then
+			M.launch_agent()
 		elseif sub == "tree" then
 			M.open_hub(nil, { focus = "tree" })
 		elseif sub == "sidebar" then
@@ -1799,6 +1810,10 @@ function M.setup(opts)
 	vim.api.nvim_create_user_command("OrcaSidebar", function()
 		M.toggle_sidebar()
 	end, { desc = "Toggle left docked Orca Bots & Workspaces sidebar in current tab" })
+
+	vim.api.nvim_create_user_command("OrcaLaunch", function(cmd_opts)
+		M.launch_agent({ surface = cmd_opts.bang and "terminal" or "chat" })
+	end, { bang = true, desc = "Launch a new Orca agent chat in this worktree (pick agent, model, effort; ! = terminal)" })
 
 	vim.api.nvim_create_user_command("OrcaMRs", function(cmd_opts)
 		M.pick_mrs({ scope = cmd_opts.bang and "all" or "tree" })

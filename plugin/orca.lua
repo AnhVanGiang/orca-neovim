@@ -23,6 +23,8 @@ local commands = {
 				orca.open_hub()
 			elseif sub == "tabs" then
 				orca.pick_tabs()
+			elseif sub == "launch" then
+				orca.launch_agent()
 			elseif sub == "tree" then
 				orca.open_hub(nil, { focus = "tree" })
 			elseif sub == "sidebar" then
@@ -130,6 +132,13 @@ local commands = {
 		opts = { desc = "Toggle left docked Orca Bots & Workspaces sidebar" },
 		run = function()
 			ensure_setup().toggle_sidebar()
+		end,
+	},
+	{
+		name = "OrcaLaunch",
+		opts = { bang = true, desc = "Launch a new Orca agent chat (pick agent, model, effort; ! = terminal)" },
+		run = function(cmd_opts)
+			ensure_setup().launch_agent({ surface = cmd_opts.bang and "terminal" or "chat" })
 		end,
 	},
 	{
