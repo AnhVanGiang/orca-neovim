@@ -1201,8 +1201,25 @@ local function parse_path_token(tok, base_cwd)
 	return nil
 end
 
---- Resolve the best clickable link (file:// URI, https:// URL/MR, local file path with :line,
---- or Orca `item #123`) under `col` (1-based) on `line`, falling back to the first link on `line`.
+local function parse_orca_uri(raw, label)
+	if type(raw) ~= "string" or raw == "" then
+		return nil
+	end
+	local item_num = raw:match("^item:#?(%d+)$") or raw:match("^orca://items?/(%d+)$")
+	if item_num then
+		return { kind = "item", number = tonumber(item_num), label = label }
+	end
+	local sid = raw:match("^chat:([^%s/]+)$")
+		or raw:match("^orca_session_id:([^%s/]+)$")
+		or raw:match("^orca://chats?/([^%s/]+)$")
+	if sid then
+		return { kind = "chat", session_id = sid, label = label }
+	end
+	return nil
+end
+
+--- Resolve the best clickable link (file:// URI, item:N / chat:ID Orca URI, https:// URL/MR,
+--- local file path with :line, or `item #123`) under `col` (1-based) on `line`, falling back to the first link on `line`.
 local function resolve_link_in_line(line, col, base_cwd)
 	if type(line) ~= "string" or line == "" then
 		return nil
@@ -1231,7 +1248,10 @@ local function resolve_link_in_line(line, col, base_cwd)
 				break
 			end
 		end
-		if vim.startswith(chosen.target, "file://") then
+		local orca_uri = parse_orca_uri(chosen.target, chosen.label)
+		if orca_uri then
+			return orca_uri
+		elseif vim.startswith(chosen.target, "file://") then
 			return parse_file_uri(chosen.target)
 		elseif chosen.target:match("^https?://") then
 			return { kind = "url", url = chosen.target, label = chosen.label }
@@ -1314,15 +1334,15 @@ local function resolve_link_in_line(line, col, base_cwd)
 		return first_found
 	end
 
-	-- 5. Orca bot item reference (`item #183`, `Item #183`)
-	local item_num = line:match("[Ii]tem%s+#(%d+)")
+	-- 5. Orca bot item reference (`item:183`, `item #183`, `Item #183`)
+	local item_num = line:match("[Ii]tem:#?(%d+)") or line:match("[Ii]tem%s+#(%d+)")
 	if item_num then
 		return { kind = "item", number = tonumber(item_num) }
 	end
 	return nil
 end
 
---- Open a resolved chat link (file in code pane or clean new tab at line/col, MR URL in MR tab, Orca item detail, or external URL in browser).
+--- Open a resolved chat link (file in code pane or clean new tab at line/col, MR URL in MR tab, Orca item detail, Orca chat, or external URL in browser).
 local function open_link(target, opts)
 	opts = opts or {}
 	if type(target) ~= "table" then
@@ -1335,6 +1355,10 @@ local function open_link(target, opts)
 			return true
 		end
 		return false
+	end
+	if target.kind == "chat" and type(target.session_id) == "string" and target.session_id ~= "" then
+		M.open_reader(target.session_id, target.label or "Agent Chat")
+		return true
 	end
 	if target.kind == "url" and type(target.url) == "string" then
 		local ok_items, items_mod = pcall(require, "orca.items")
@@ -1449,8 +1473,13 @@ local function extract_links_from_lines(lines, base_cwd)
 		elseif t.kind == "item" then
 			icon = "📋"
 			kind_tag = "#" .. tostring(t.number)
-			title = "Item #" .. tostring(t.number)
-			detail = "Open Orca bot item detail"
+			title = label_override or t.label or ("Item #" .. tostring(t.number))
+			detail = "item:" .. tostring(t.number)
+		elseif t.kind == "chat" then
+			icon = "💬"
+			kind_tag = "chat"
+			title = label_override or t.label or t.session_id
+			detail = "chat:" .. tostring(t.session_id)
 		end
 		table.insert(out, {
 			target = t,
@@ -1475,7 +1504,10 @@ local function extract_links_from_lines(lines, base_cwd)
 				if not s then
 					break
 				end
-				if vim.startswith(target, "file://") then
+				local orca_uri = parse_orca_uri(target, label)
+				if orca_uri then
+					push_target(orca_uri, label)
+				elseif vim.startswith(target, "file://") then
 					push_target(parse_file_uri(target), label)
 				elseif target:match("^https?://") then
 					push_target({ kind = "url", url = target, label = label }, label)
@@ -1521,7 +1553,10 @@ local function extract_links_from_lines(lines, base_cwd)
 				end
 				pos = e + 1
 			end
-			-- 5. Orca item refs
+			-- 5. Orca item refs (`item:183` or `Item #183`)
+			for num in line:gmatch("[Ii]tem:#?(%d+)") do
+				push_target({ kind = "item", number = tonumber(num) })
+			end
 			for num in line:gmatch("[Ii]tem%s+#(%d+)") do
 				push_target({ kind = "item", number = tonumber(num) })
 			end

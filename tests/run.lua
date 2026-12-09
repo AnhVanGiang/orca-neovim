@@ -2238,20 +2238,31 @@ test("chat resolves multi-root/bare filenames, :L10-L20, Item #N, and extracts c
 	eq(cli.normalize_path(r_bare.path), cli.normalize_path(code))
 	eq(r_bare.line, 2)
 
-	-- Item #183 reference resolved
+	-- Item #183 and Markdown [Report](item:183) / (chat:sid-1) Orca URIs resolved cleanly
 	local r_item = chat.resolve_link_in_line("Ready for review on Item #183", 25, roots)
 	eq(r_item.kind, "item")
 	eq(r_item.number, 183)
 
-	-- extract_links_from_lines collects unique refs newest-first
+	local r_item_uri = chat.resolve_link_in_line("The full report is on [Deployment report](item:183).", 30, roots)
+	eq(r_item_uri.kind, "item")
+	eq(r_item_uri.number, 183)
+	eq(r_item_uri.label, "Deployment report")
+
+	local r_chat_uri = chat.resolve_link_in_line("See [worker thread](chat:sid-99).", 10, roots)
+	eq(r_chat_uri.kind, "chat")
+	eq(r_chat_uri.session_id, "sid-99")
+
+	-- extract_links_from_lines collects unique refs newest-first (including item:N Markdown URIs)
 	local refs = chat.extract_links_from_lines({
 		"Check `REPORT.md` first",
 		"Opened https://gitlab.example.com/group/repo/-/merge_requests/99",
-		"Fixed `sub/worker.lua:L2-L3` for Item #183",
+		"Full report on [Deployment report](item:183)",
+		"Fixed `sub/worker.lua:L2-L3`",
 	}, roots)
 	eq(#refs, 4)
 	eq(refs[1].target.kind, "file")
 	eq(refs[2].target.kind, "item")
+	eq(refs[2].title, "Deployment report")
 	eq(refs[3].icon, "🔀")
 	eq(refs[4].icon, "📝")
 
