@@ -789,6 +789,7 @@ function M.open_hub(tab, opts)
 		sidebar_width = opts.sidebar_width or hcfg.sidebar_width or 32,
 		poll_interval_ms = opts.poll_interval_ms or hcfg.poll_interval_ms or 8000,
 		focus = opts.focus,
+		files_docs_only = opts.files_docs_only == true,
 	})
 end
 
@@ -1015,6 +1016,7 @@ function M.setup(opts)
 		"agents",
 		"bot",
 		"files",
+		"docs",
 		"comments",
 		"message",
 		"open",
@@ -1026,10 +1028,18 @@ function M.setup(opts)
 			M.open_hub()
 		elseif sub == "tree" then
 			M.open_hub(nil, { focus = "tree" })
-		elseif sub == "items" or sub == "worktrees" or sub == "mrs" or sub == "chat" or sub == "agents" or sub == "bot" then
+		elseif sub == "docs" then
+			M.open_hub("files", { files_docs_only = true })
+		elseif
+			sub == "items"
+			or sub == "worktrees"
+			or sub == "mrs"
+			or sub == "chat"
+			or sub == "agents"
+			or sub == "bot"
+			or sub == "files"
+		then
 			M.open_hub(sub)
-		elseif sub == "files" then
-			M.pick_touched_files({ scope = cmd_opts.bang and "tree" or "current" })
 		elseif sub == "comments" then
 			M.list_comments()
 		elseif sub == "message" then

@@ -988,6 +988,109 @@ test("hub 2-pane sidebar renders tree, toggles with <C-b>, and reacts to live pu
 	cli.list_bots = orig_bots
 end)
 
+test("files classifies docs vs code, scans bot folders, and renders in hub Tab 7", function()
+	local md = files.classify_file("reports/review.md")
+	eq(md.is_doc, true)
+	eq(md.open_mode, "nvim")
+	eq(md.badge, "MD")
+
+	local html = files.classify_file("charts/summary.html")
+	eq(html.is_doc, true)
+	eq(html.open_mode, "external")
+	eq(html.badge, "HTML")
+
+	local pdf = files.classify_file("brief.pdf")
+	eq(pdf.is_doc, true)
+	eq(pdf.open_mode, "external")
+	eq(pdf.is_binary, true)
+
+	local code = files.classify_file("src/app.ts")
+	eq(code.is_doc, false)
+	eq(code.open_mode, "nvim")
+
+	local dir = make_tmp_dir("bot_docs")
+	vim.fn.mkdir(dir .. "/reports", "p")
+	vim.fn.mkdir(dir .. "/node_modules", "p")
+	vim.fn.mkdir(dir .. "/.hidden", "p")
+	vim.fn.writefile({ "# Summary" }, dir .. "/reports/summary.md")
+	vim.fn.writefile({ "<h1>Chart</h1>" }, dir .. "/reports/chart.html")
+	vim.fn.writefile({ "print('hi')" }, dir .. "/script.py")
+	vim.fn.writefile({ "ignored" }, dir .. "/old.md.bak-1")
+	vim.fn.writefile({ "ignored" }, dir .. "/node_modules/pkg.md")
+	vim.fn.writefile({ "ignored" }, dir .. "/.hidden/secret.md")
+
+	local found = files.scan_folder_files({
+		worktreeId = "folder:bot-docs",
+		workspaceKind = "folder-workspace",
+		displayName = "bot-docs",
+		path = dir,
+	})
+	eq(#found, 3)
+	local rels = {}
+	for _, f in ipairs(found) do
+		rels[f.path] = f
+	end
+	ok(rels["reports/summary.md"] and rels["reports/summary.md"].is_doc == true, "md should be classified as doc")
+	ok(
+		rels["reports/chart.html"] and rels["reports/chart.html"].open_mode == "external",
+		"html should open externally"
+	)
+	ok(rels["script.py"] and rels["script.py"].is_doc == false, "py should not be classified as doc")
+
+	-- Verify hub Tab 7 renders files and `f` filters to docs only
+	cache.clear()
+	local orig_list = cli.list_workspaces
+	local orig_resolve = cli.resolve_current_bot
+	local orig_bots = cli.list_bots
+	local orig_run = cli.run
+	cli.list_workspaces = function(cb)
+		cb({
+			{
+				worktreeId = "folder:bot-docs",
+				workspaceKind = "folder-workspace",
+				botHome = true,
+				bot = "bot-docs",
+				displayName = "bot-docs",
+				path = dir,
+			},
+		}, nil)
+	end
+	cli.resolve_current_bot = function(_, cb)
+		cb(nil)
+	end
+	cli.list_bots = function(cb)
+		cb({}, nil)
+	end
+	cli.run = function(args, cb)
+		if args[1] == "artifacts" then
+			cb({ artifacts = {} }, nil)
+			return
+		end
+		cb({}, nil)
+	end
+
+	hub.open({ tab = "files", layout = "tab", sidebar = false, poll_interval_ms = 60000 })
+	local hbuf = vim.api.nvim_get_current_buf()
+	local all_text = table.concat(vim.api.nvim_buf_get_lines(hbuf, 0, -1, false), "\n")
+	contains(all_text, "reports/summary.md")
+	contains(all_text, "reports/chart.html")
+	contains(all_text, "script.py")
+
+	-- Press `f` to filter to docs only (script.py disappears, md & html remain)
+	vim.api.nvim_feedkeys("f", "x", false)
+	local docs_text = table.concat(vim.api.nvim_buf_get_lines(hbuf, 0, -1, false), "\n")
+	contains(docs_text, "reports/summary.md")
+	contains(docs_text, "reports/chart.html")
+	ok(docs_text:find("script.py", 1, true) == nil, "docs-only filter should hide script.py")
+
+	vim.api.nvim_feedkeys("q", "x", false)
+	cli.list_workspaces = orig_list
+	cli.resolve_current_bot = orig_resolve
+	cli.list_bots = orig_bots
+	cli.run = orig_run
+	cache.clear()
+end)
+
 -- Cleanup temp directories
 for _, d in ipairs(tmp_dirs) do
 	vim.fn.delete(d, "rf")

@@ -4,6 +4,7 @@ local chat = require("orca.chat")
 local items_mod = require("orca.items")
 local mrs_mod = require("orca.mrs")
 local bot_mod = require("orca.bot")
+local files_mod = require("orca.files")
 local tree_mod = require("orca.tree")
 
 local M = {}
@@ -22,6 +23,7 @@ local TABS = {
 	{ id = "chat", label = "4 Chat" },
 	{ id = "agents", label = "5 Agents" },
 	{ id = "bot", label = "6 Bot" },
+	{ id = "files", label = "7 Files" },
 }
 
 local TAB_INDEX = {}
@@ -243,7 +245,7 @@ local function open_help_float(tab_id)
 		"## Layout & Navigation",
 		"- `<C-b>` — Toggle left Orca sidebar tree",
 		"- `<C-h>` / `<C-l>` — Focus left tree / right detail pane",
-		"- `1`..`6` / `<Tab>` / `<S-Tab>` — Switch detail views (Items, Worktrees, MRs, Chat, Agents, Bot)",
+		"- `1`..`7` / `<Tab>` / `<S-Tab>` — Switch detail views (Items, Worktrees, MRs, Chat, Agents, Bot, Files)",
 		"- `B` — Fuzzy-switch active bot / program tree (or All Workspaces)",
 		"- `/` — Open full fuzzy `Snacks.picker` for current view",
 		"- `A` — Toggle scope (current bot/tree <-> all)",
@@ -304,6 +306,16 @@ local function open_help_float(tab_id)
 			"- `t` on automation — Toggle enabled / disabled",
 			"- `x` on automation — Remove automation",
 			"- `A` — Toggle this bot's automations <-> all automations",
+		},
+		files = {
+			"## Files & Agent Docs View (Markdown, HTML, PDF, CSV, Git Changes, Artifacts)",
+			"- `<CR>` — Smart open (`.md`/`.csv`/code in Neovim tab; `.html`/`.pdf`/images/artifacts in browser/viewer)",
+			"- `p` — Quick read-only floating preview",
+			"- `e` — Force open/edit raw file in Neovim tab",
+			"- `b` — Open rendered in browser / system viewer",
+			"- `O` — Open file inside Orca GUI",
+			"- `f` — Toggle Docs only (`.md`, `.html`, `.pdf`, `.csv`, images) <-> All files",
+			"- `A` — Toggle scope (current bot/tree <-> all workspaces)",
 		},
 	}
 	for _, l in ipairs(per_tab[tab_id] or {}) do
@@ -391,6 +403,10 @@ function M.open(opts)
 		bot_auto_scope = "bot",
 		bot_data = nil,
 		bot_loading = false,
+		files_scope = "tree",
+		files_docs_only = opts.files_docs_only == true,
+		files_data = nil,
+		files_loading = false,
 		pinned_context = false,
 		row_map = {},
 	}
@@ -652,6 +668,14 @@ function M.open(opts)
 			return string.format("(%d)", #state.agents_data)
 		elseif id == "bot" and state.bot_data then
 			return string.format("(%d auto)", #state.bot_data.automations)
+		elseif id == "files" and state.files_data then
+			local n = 0
+			for _, f in ipairs(state.files_data) do
+				if not state.files_docs_only or f.is_doc then
+					n = n + 1
+				end
+			end
+			return state.files_docs_only and string.format("(%d docs)", n) or string.format("(%d)", n)
 		end
 		return ""
 	end
@@ -718,6 +742,17 @@ function M.open(opts)
 				{ "A", state.bot_auto_scope == "all" and "this bot" or "all" },
 				{ "R", "refresh" },
 				{ "g?", "help" },
+			}
+		elseif id == "files" then
+			return {
+				{ "<CR>", "open" },
+				{ "p", "preview" },
+				{ "e", "edit" },
+				{ "b", "browser" },
+				{ "O", "GUI" },
+				{ "f", state.files_docs_only and "all files" or "docs only" },
+				{ "A", state.files_scope == "tree" and "all" or "tree" },
+				{ "/", "picker" },
 			}
 		end
 		return { { "g?", "help" } }
@@ -1294,6 +1329,68 @@ function M.open(opts)
 					)
 				end
 			end
+		elseif active_id == "files" then
+			local scope_lbl = (state.files_scope == "tree" and (state.selected_repo or #state.family_wts > 1 or state.selected_wt or state.family_root))
+					and ("Scope: " .. context_name)
+				or "All Workspaces"
+			local mode_lbl = state.files_docs_only and " · docs only" or ""
+			add_line(
+				"  "
+					.. pad_display("TYPE", 7)
+					.. pad_display("AGE", 6)
+					.. pad_display("WORKSPACE", 22)
+					.. "FILE  ("
+					.. scope_lbl
+					.. mode_lbl
+					.. ")",
+				{ { 0, -1, "OrcaHeader" } }
+			)
+			add_line("  " .. string.rep("─", win_w), { { 0, -1, "OrcaDivider" } })
+			if state.files_loading or state.files_data == nil then
+				add_line("  Scanning agent docs, workspace files & artifacts...", { { 0, -1, "Comment" } })
+			else
+				local shown = 0
+				for _, f in ipairs(state.files_data) do
+					if not state.files_docs_only or f.is_doc then
+						shown = shown + 1
+						local badge_txt = pad_display(f.badge or "FILE", 7)
+						local age_txt = pad_display(files_mod.format_age(f.mtime), 6)
+						local ws_txt = trunc_display(f.repo or "", 21) .. " "
+						local prefix = "  " .. badge_txt .. age_txt .. ws_txt
+						local extra = ""
+						if f.is_new then
+							extra = extra .. "  new"
+						end
+						if (f.add or 0) > 0 then
+							extra = extra .. "  +" .. f.add
+						end
+						if (f.del or 0) > 0 then
+							extra = extra .. " -" .. f.del
+						end
+						if f.open_mode == "external" then
+							extra = extra .. "  ↗"
+						end
+						local text = prefix .. (f.path or "") .. extra
+						local segs = {
+							{ 2, 2 + #badge_txt, f.badge_hl or "Comment" },
+							{ 2 + #badge_txt, 2 + #badge_txt + #age_txt, "Comment" },
+							{ 2 + #badge_txt + #age_txt, #prefix, f.source == "artifact" and "Special" or "Directory" },
+						}
+						if extra ~= "" then
+							table.insert(segs, { #text - #extra, #text, f.open_mode == "external" and "Special" or "DiagnosticOk" })
+						end
+						add_line(text, segs, { kind = "file", file = f })
+					end
+				end
+				if shown == 0 then
+					add_line(
+						state.files_docs_only
+								and "  No docs (.md/.html/.pdf/.csv/images) in this scope. Press f for all files or A for all workspaces."
+							or "  No agent docs or changed files found in this scope.",
+						{ { 0, -1, "Comment" } }
+					)
+				end
+			end
 		end
 
 		local prev_count = vim.api.nvim_buf_line_count(buf)
@@ -1583,6 +1680,33 @@ function M.open(opts)
 		end)
 	end
 
+	local function load_files(force)
+		local seq = state.ctx_seq
+		state.files_loading = state.files_data == nil or force == true
+		render()
+		local wts = scoped_wts(state.files_scope)
+		if state.files_scope == "tree" and #wts == 0 and state.family_root then
+			wts = { state.family_root }
+		end
+		files_mod.fetch_files(wts, function(list)
+			if not is_alive() or state.ctx_seq ~= seq then
+				return
+			end
+			state.files_data = list
+			state.files_loading = false
+			render()
+		end, {
+			force = force == true,
+			include_artifacts = true,
+			on_refresh = function(fresh)
+				if is_alive() and state.ctx_seq == seq then
+					state.files_data = fresh
+					render()
+				end
+			end,
+		})
+	end
+
 	local function ensure_tab_loaded(tab_idx)
 		local id = TABS[tab_idx].id
 		if id == "items" and state.items_data == nil and not state.items_loading then
@@ -1595,6 +1719,8 @@ function M.open(opts)
 			load_agents()
 		elseif id == "bot" and state.bot_data == nil and not state.bot_loading then
 			load_bot()
+		elseif id == "files" and state.files_data == nil and not state.files_loading then
+			load_files()
 		end
 	end
 
@@ -1728,6 +1854,8 @@ function M.open(opts)
 			load_agents(true)
 		elseif id == "bot" then
 			load_bot(true)
+		elseif id == "files" then
+			load_files(true)
 		end
 	end
 
@@ -1740,6 +1868,7 @@ function M.open(opts)
 		state.chat_label = nil
 		state.agents_data = nil
 		state.bot_data = nil
+		state.files_data = nil
 	end
 
 	local function first_session_of(wt)
@@ -1781,6 +1910,7 @@ function M.open(opts)
 		state.wt_scope = "tree"
 		state.mrs_scope = "tree"
 		state.agents_scope = "tree"
+		state.files_scope = "tree"
 		state.bot_auto_scope = "all"
 
 		render_tree()
@@ -1813,6 +1943,7 @@ function M.open(opts)
 			state.wt_scope = "all"
 			state.mrs_scope = "all"
 			state.agents_scope = "all"
+			state.files_scope = "all"
 			state.bot_auto_scope = "all"
 			render_tree()
 			render()
@@ -1845,6 +1976,7 @@ function M.open(opts)
 		state.wt_scope = has_scope and "tree" or "all"
 		state.mrs_scope = has_scope and "tree" or "all"
 		state.agents_scope = has_scope and "tree" or "all"
+		state.files_scope = (has_scope or state.family_root ~= nil) and "tree" or "all"
 		state.bot_auto_scope = state.bot_name and "bot" or "all"
 
 		local function finish_switch()
@@ -2127,6 +2259,13 @@ function M.open(opts)
 				preloaded = state.all_agents_data or state.agents_data,
 				preloaded_wts = #state.all_wts > 0 and state.all_wts or nil,
 			})
+		elseif id == "files" then
+			files_mod.pick_touched_files({
+				scope = state.files_scope,
+				docs_only = state.files_docs_only,
+				preloaded = state.files_data,
+				scope_label = state.files_scope == "tree" and active_context_label() or "All Workspaces",
+			})
 		end
 	end, map_opts)
 
@@ -2163,6 +2302,24 @@ function M.open(opts)
 		elseif id == "bot" then
 			state.bot_auto_scope = state.bot_auto_scope == "bot" and "all" or "bot"
 			load_bot()
+		elseif id == "files" then
+			state.files_scope = state.files_scope == "tree" and "all" or "tree"
+			load_files()
+		end
+	end, map_opts)
+
+	vim.keymap.set("n", "f", function()
+		if TABS[state.tab].id == "files" then
+			state.files_docs_only = not state.files_docs_only
+			render()
+		end
+	end, map_opts)
+
+	vim.keymap.set("n", "e", function()
+		local entry = current_row_entry()
+		if entry and entry.kind == "file" then
+			leave_for_action()
+			files_mod.open_file(entry.file, { mode = "nvim" })
 		end
 	end, map_opts)
 
@@ -2195,6 +2352,9 @@ function M.open(opts)
 			pcall(vim.api.nvim_win_set_cursor, 0, { entry.fact.lnum, 0 })
 		elseif entry.kind == "automation" then
 			bot_mod.open_automation_detail(entry.auto, load_bot)
+		elseif entry.kind == "file" then
+			leave_for_action()
+			files_mod.open_file(entry.file, { mode = "smart" })
 		end
 	end, map_opts)
 
@@ -2228,6 +2388,9 @@ function M.open(opts)
 		elseif entry and entry.kind == "item" then
 			leave_for_action()
 			chat.focus_bot_chat_gui(entry.bot_name, entry.item.chat and entry.item.chat.id)
+		elseif entry and entry.kind == "file" then
+			leave_for_action()
+			files_mod.open_file(entry.file, { mode = "orca_gui" })
 		end
 	end, map_opts)
 
@@ -2252,6 +2415,8 @@ function M.open(opts)
 		local entry = current_row_entry()
 		if entry and entry.kind == "mr" and entry.mr.web_url ~= "" then
 			vim.ui.open(entry.mr.web_url)
+		elseif entry and entry.kind == "file" then
+			files_mod.open_file(entry.file, { mode = "external" })
 		end
 	end, map_opts)
 
@@ -2267,6 +2432,8 @@ function M.open(opts)
 		local entry = current_row_entry()
 		if entry and entry.kind == "automation" then
 			bot_mod.run_automation(entry.auto, load_bot)
+		elseif entry and entry.kind == "file" then
+			files_mod.open_file(entry.file, { mode = "preview" })
 		end
 	end, map_opts)
 
