@@ -309,6 +309,59 @@ local function extract_attachments(item, events)
 		end
 	end
 
+	local function expand_home(p)
+		if type(p) ~= "string" then
+			return ""
+		end
+		if vim.startswith(p, "~/") then
+			return (vim.uv.os_homedir() or "") .. p:sub(2)
+		end
+		return p
+	end
+
+	local function push_file(raw_path, fallback_title, must_exist)
+		if type(raw_path) ~= "string" or raw_path == "" then
+			return
+		end
+		local expanded = expand_home(raw_path)
+		if must_exist then
+			local st = vim.uv.fs_stat(expanded)
+			if not (st and st.type == "file") then
+				return
+			end
+		end
+		local ext = (expanded:match("%.([%w]+)$") or ""):lower()
+		push({
+			kind = "file",
+			icon = (ext == "md" or ext == "markdown") and "📝" or "📄",
+			title = (type(fallback_title) == "string" and fallback_title ~= "") and fallback_title or vim.fs.basename(expanded),
+			path = expanded,
+			ext = ext,
+		})
+	end
+
+	--- Scan free text (worker report bodies, item descriptions, question context) for
+	--- MR/PR URLs and existing local file paths (e.g. `Wrote /path/to/runbook.md:` or `~/.agents/docs/...md`).
+	local function scan_text_for_attachments(text)
+		if type(text) ~= "string" or text == "" then
+			return
+		end
+		-- 1. MR/PR URLs
+		for raw_url in text:gmatch("https?://[^%s%)%]%>\"'`]+") do
+			local cleaned = raw_url:gsub("[.,;:]+$", "")
+			if parse_mr_url(cleaned) then
+				try_push_url(cleaned)
+			end
+		end
+		-- 2. Existing absolute or ~/ file paths with extensions
+		for tok in text:gmatch("([~/][%w%._%-%+/]+%.[%a][%w]*)") do
+			local cleaned = tok:gsub("[.,;:%)]+$", "")
+			if not cleaned:match("^//") then
+				push_file(cleaned, nil, true)
+			end
+		end
+	end
+
 	for idx, lk in ipairs(type(item) == "table" and item.links or {}) do
 		if type(lk) == "table" then
 			if lk.kind == "url" or lk.kind == "pr" or lk.kind == "mr" then
@@ -320,20 +373,11 @@ local function extract_attachments(item, events)
 			end
 
 			if lk.kind == "file" or (type(lk.path) == "string" and lk.path ~= "") then
-				local fpath = lk.path or lk.ref
-				if type(fpath) == "string" and fpath ~= "" then
-					local ext = (fpath:match("%.([%w]+)$") or ""):lower()
-					push({
-						kind = "file",
-						icon = (ext == "md" or ext == "markdown") and "📝" or "📄",
-						title = (type(lk.title) == "string" and lk.title ~= "") and lk.title or vim.fs.basename(fpath),
-						path = fpath,
-						ext = ext,
-					})
-				end
+				push_file(lk.path or lk.ref, lk.title, false)
 			end
 
 			if type(lk.report) == "table" and type(lk.report.body) == "string" and vim.trim(lk.report.body) ~= "" then
+				scan_text_for_attachments(lk.report.body)
 				local subj = (type(lk.report.subject) == "string" and vim.trim(lk.report.subject) ~= "")
 						and vim.trim(lk.report.subject)
 					or (type(lk.title) == "string" and lk.title ~= "" and lk.title)
@@ -352,21 +396,18 @@ local function extract_attachments(item, events)
 		end
 	end
 
+	if type(item) == "table" then
+		scan_text_for_attachments(item.description)
+		if type(item.question) == "table" then
+			scan_text_for_attachments(item.question.context)
+		end
+	end
+
 	for _, ev in ipairs(type(events) == "table" and events or {}) do
 		if type(ev) == "table" and type(ev.data) == "table" and type(ev.data.files) == "table" then
 			for _, f in ipairs(ev.data.files) do
 				local fpath = type(f) == "string" and f or (type(f) == "table" and (f.path or f.filePath))
-				if type(fpath) == "string" and fpath ~= "" then
-					local ext = (fpath:match("%.([%w]+)$") or ""):lower()
-					push({
-						kind = "file",
-						icon = (ext == "md" or ext == "markdown") and "📝" or "📄",
-						title = (type(f) == "table" and type(f.name) == "string" and f.name ~= "") and f.name
-							or vim.fs.basename(fpath),
-						path = fpath,
-						ext = ext,
-					})
-				end
+				push_file(fpath, type(f) == "table" and f.name or nil, false)
 			end
 		end
 	end
@@ -767,7 +808,7 @@ local function open_attachment(att, opts)
 		local uri = "orca://report/item_" .. tostring(att.item_number or 0) .. "_" .. tostring(att.ref or "1"):gsub("[^%w%-%._]", "_")
 		local wb = "%#OrcaBrand# 📋 Report · "
 			.. tostring(att.title or "Worker Report"):gsub("%%", "%%%%")
-			.. " %#WinBar#%%=%#Comment# q:close "
+			.. " %#WinBar#%%=%#Comment# <CR>/o:open file/MR · q:close "
 		local lines = {
 			"# 📋 " .. tostring(att.title or "Worker Report"),
 			"",
@@ -783,7 +824,28 @@ local function open_attachment(att, opts)
 			end
 		end
 		append_multiline(clean, att.body or "")
-		open_scratch_tab(uri, wb, clean, "markdown")
+		local rbuf, rwin = open_scratch_tab(uri, wb, clean, "markdown")
+		chat.apply_chat_highlights(rbuf, nil, clean)
+		local function open_report_link()
+			if not (vim.api.nvim_buf_is_valid(rbuf) and vim.api.nvim_win_is_valid(rwin)) then
+				return
+			end
+			local pos = vim.api.nvim_win_get_cursor(rwin)
+			local cur = vim.api.nvim_buf_get_lines(rbuf, pos[1] - 1, pos[1], false)[1] or ""
+			local target = chat.resolve_link_in_line(cur, pos[2] + 1, vim.uv.cwd())
+			if target then
+				chat.open_link(target, { new_tab = true })
+			else
+				chat.pick_chat_links(vim.api.nvim_buf_get_lines(rbuf, 0, -1, false), vim.uv.cwd(), { new_tab = true })
+			end
+		end
+		vim.keymap.set("n", "<CR>", open_report_link, { buffer = rbuf, nowait = true, silent = true })
+		vim.keymap.set("n", "gf", open_report_link, { buffer = rbuf, nowait = true, silent = true })
+		vim.keymap.set("n", "o", function()
+			if vim.api.nvim_buf_is_valid(rbuf) then
+				chat.pick_chat_links(vim.api.nvim_buf_get_lines(rbuf, 0, -1, false), vim.uv.cwd(), { new_tab = true })
+			end
+		end, { buffer = rbuf, nowait = true, silent = true })
 	elseif att.url then
 		vim.ui.open(att.url)
 	end
@@ -1115,12 +1177,21 @@ function M.open_item_detail(item_number, bot_name, opts)
 		})
 
 		vim.keymap.set("n", "<CR>", function()
-			local row = vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_cursor(win)[1] or 1
-			local hovered = att_line_map[row]
+			local pos = vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_cursor(win) or { 1, 0 }
+			local hovered = att_line_map[pos[1]]
 			if hovered then
 				close()
 				open_attachment(hovered)
-			elseif #atts > 0 then
+				return
+			end
+			local cur = vim.api.nvim_buf_get_lines(buf, pos[1] - 1, pos[1], false)[1] or ""
+			local inline_target = chat.resolve_link_in_line(cur, pos[2] + 1, vim.uv.cwd())
+			if inline_target then
+				close()
+				chat.open_link(inline_target, { new_tab = true })
+				return
+			end
+			if #atts > 0 then
 				close()
 				pick_attachments(item, events)
 			end

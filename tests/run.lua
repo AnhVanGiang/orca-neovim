@@ -2446,6 +2446,40 @@ test("tree collapses quiet child worktree subtrees by default and expands active
 	eq(labels["busy-kid"], true) -- visible under expanded active parent
 end)
 
+test("items.extract_attachments extracts existing markdown file paths and MR URLs from worker report bodies", function()
+	local dir = make_tmp_dir("item-report-files")
+	local md_path = dir .. "/cutover-runbook-draft.md"
+	vim.fn.writefile({ "# Cutover Runbook", "", "## Gate 1" }, md_path)
+
+	local item = {
+		number = 186,
+		title = "Runbook draft",
+		status = "needs_you",
+		links = {
+			{
+				kind = "dispatch",
+				ref = "ctx_demo",
+				title = "Draft runbook (markdown)",
+				report = {
+					subject = "Runbook written",
+					body = "Wrote " .. md_path .. ": 8 gates and 51 steps. Also opened https://gitlab.example.com/group/app/-/merge_requests/315.",
+				},
+			},
+		},
+	}
+
+	local atts = items_mod.extract_attachments(item)
+	eq(#atts, 3)
+	-- Sorted: MR first, then extracted .md file, then worker report summary
+	eq(atts[1].kind, "mr")
+	eq(atts[1].number, 315)
+	eq(atts[2].kind, "file")
+	eq(atts[2].icon, "📝")
+	eq(atts[2].path, md_path)
+	eq(atts[2].title, "cutover-runbook-draft.md")
+	eq(atts[3].kind, "report")
+end)
+
 -- Cleanup temp directories
 for _, d in ipairs(tmp_dirs) do
 	vim.fn.delete(d, "rf")
