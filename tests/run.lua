@@ -972,12 +972,16 @@ test("hub 2-pane sidebar renders tree, toggles with <C-b>, and reacts to live pu
 	contains(updated_tree, "[1!]")
 	eq(orca.statusline(), "Orca ! 1")
 
-	-- Toggle sidebar closed and back open via <C-b>
+	-- Toggle sidebar closed and back open via S (tmux-safe) and <C-b>
 	local wins_before = #vim.api.nvim_tabpage_list_wins(0)
 	eq(wins_before, 2)
-	vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-b>", true, false, true), "x", false)
+	vim.api.nvim_feedkeys("S", "x", false)
 	eq(#vim.api.nvim_tabpage_list_wins(0), 1)
 	eq(vim.bo[vim.api.nvim_get_current_buf()].filetype, "orca")
+	vim.api.nvim_feedkeys("S", "x", false)
+	eq(#vim.api.nvim_tabpage_list_wins(0), 2)
+	vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-b>", true, false, true), "x", false)
+	eq(#vim.api.nvim_tabpage_list_wins(0), 1)
 	vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-b>", true, false, true), "x", false)
 	eq(#vim.api.nvim_tabpage_list_wins(0), 2)
 

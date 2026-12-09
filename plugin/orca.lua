@@ -23,6 +23,8 @@ local commands = {
 				orca.open_hub()
 			elseif sub == "tree" then
 				orca.open_hub(nil, { focus = "tree" })
+			elseif sub == "sidebar" then
+				orca.toggle_sidebar()
 			elseif sub == "jump" then
 				orca.jump_to_attention()
 			elseif sub == "docs" then

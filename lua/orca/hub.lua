@@ -214,14 +214,24 @@ local function fit_tree_name(str, max_w)
 	return head .. "…" .. tail
 end
 
--- Track active singleton hub instance so :Orca reuses the sticky tab instead of duplicating it.
+-- Track active singleton hub instance and session-level sidebar/fold preferences.
 local active_hub = nil
+local saved_collapsed = {}
+local saved_sidebar_open = nil
 
 function M.get_tabpage()
 	if active_hub and active_hub.is_alive() then
 		return active_hub.tabpage
 	end
 	return nil
+end
+
+function M.toggle_sidebar()
+	if active_hub and active_hub.is_alive() and active_hub.toggle_sidebar then
+		active_hub.toggle_sidebar()
+		return true
+	end
+	return false
 end
 
 function M.get_live_summary()
@@ -234,6 +244,8 @@ end
 
 function M.reset_live_state()
 	live_state = tree_mod.new_live_state()
+	saved_collapsed = {}
+	saved_sidebar_open = nil
 end
 
 local function prev_agent_state_for(evt)
@@ -291,7 +303,7 @@ local function open_help_float(tab_id)
 		"# Orca Hub Keymaps",
 		"",
 		"## Layout & Navigation",
-		"- `<C-b>` — Toggle left Orca sidebar tree",
+		"- `S` / `<C-b>` — Hide or show the left Orca sidebar tree",
 		"- `<C-h>` / `<C-l>` — Focus left tree / right detail pane",
 		"- `1`..`6` / `<Tab>` / `<S-Tab>` — Switch views (Items, MRs, Chat, Agents, Bot, Files)",
 		"- `B` — Fuzzy-switch active bot / program tree (or All Workspaces)",
@@ -309,6 +321,7 @@ local function open_help_float(tab_id)
 		"- `e` — Open worktree or bot folder in a Neovim code tab",
 		"- `m` — Reply to selected bot / worktree's active agent (multi-line composer)",
 		"- `l` / `h` / `za` — Expand / collapse node (or jump to parent / detail pane)",
+		"- `W` — Collapse or expand the `WORKSPACES` section",
 		"- `zR` / `zM` — Expand all / collapse all bots & repos",
 		"- `O` — Focus bot or worktree in Orca GUI",
 		"- `d` / `L` — Open `DiffviewOpen` / floating `lazygit` for worktree",
@@ -379,7 +392,11 @@ function M.open(opts)
 	local layout = opts.layout or "tab" -- "tab" | "float"
 	local requested_tab = opts.tab == "worktrees" and nil or opts.tab
 	local initial_tab = TAB_INDEX[requested_tab] or 1
-	local sidebar_enabled = layout == "tab" and opts.sidebar ~= false
+	local sidebar_pref = opts.sidebar
+	if sidebar_pref == nil and saved_sidebar_open ~= nil then
+		sidebar_pref = saved_sidebar_open
+	end
+	local sidebar_enabled = layout == "tab" and sidebar_pref ~= false
 	local sidebar_width = math.max(24, math.min(52, tonumber(opts.sidebar_width) or 32))
 	local poll_interval_ms = math.max(2000, tonumber(opts.poll_interval_ms) or 8000)
 	local has_deep_link = opts.workspace_id ~= nil or opts.bot_name ~= nil or opts.node_id ~= nil or opts.session_id ~= nil
@@ -429,7 +446,7 @@ function M.open(opts)
 		family_root = nil,
 		all_wts = {},
 		family_wts = {},
-		collapsed = {},
+		collapsed = saved_collapsed,
 		bot_needs = {},
 		tree_rows = {},
 		tree_row_map = {},
@@ -469,6 +486,10 @@ function M.open(opts)
 		pinned_context = false,
 		row_map = {},
 	}
+
+	if opts.collapse_workspaces == true and state.collapsed["sec:workspaces"] == nil then
+		state.collapsed["sec:workspaces"] = true
+	end
 
 	setup_highlights()
 
@@ -668,8 +689,10 @@ function M.open(opts)
 
 	local function toggle_sidebar()
 		if is_tree_open() then
+			saved_sidebar_open = false
 			close_sidebar()
 		else
+			saved_sidebar_open = true
 			open_sidebar(true)
 		end
 	end
@@ -765,7 +788,7 @@ function M.open(opts)
 				{ "<CR>", "detail" },
 				{ "O", "GUI" },
 				{ "n", state.items_only_needs and "show all" or "needs-you" },
-				{ "<C-b>", "tree" },
+				{ "S", "tree" },
 				{ "A", state.items_scope == "all" and "this bot" or "all bots" },
 				{ "/", "picker" },
 				{ "R", "refresh" },
@@ -777,7 +800,7 @@ function M.open(opts)
 				{ "L", "lazygit" },
 				{ "b", "browser" },
 				{ "m", "ask bot" },
-				{ "<C-b>", "tree" },
+				{ "S", "tree" },
 				{ "A", state.mrs_scope == "tree" and "all" or "tree" },
 				{ "R", "refresh" },
 				{ "g?", "help" },
@@ -785,7 +808,7 @@ function M.open(opts)
 		elseif id == "chat" then
 			return {
 				{ "m", "reply" },
-				{ "<C-b>", "tree" },
+				{ "S", "tree" },
 				{ "R", "refresh" },
 				{ "/", "switch chat" },
 				{ "g?", "help" },
@@ -794,7 +817,7 @@ function M.open(opts)
 			return {
 				{ "<CR>", "open chat" },
 				{ "O", "Orca GUI" },
-				{ "<C-b>", "tree" },
+				{ "S", "tree" },
 				{ "A", state.agents_scope == "tree" and "all" or "tree" },
 				{ "/", "picker" },
 				{ "R", "refresh" },
@@ -803,7 +826,7 @@ function M.open(opts)
 		elseif id == "bot" then
 			return {
 				{ "<CR>", "open" },
-				{ "<C-b>", "tree" },
+				{ "S", "tree" },
 				{ "p", "run" },
 				{ "t", "toggle" },
 				{ "x", "forget/rm" },
@@ -819,7 +842,7 @@ function M.open(opts)
 				{ "b", "browser" },
 				{ "O", "GUI" },
 				{ "f", state.files_docs_only and "all files" or "docs only" },
-				{ "A", state.files_scope == "tree" and "all" or "tree" },
+				{ "S", "tree" },
 				{ "/", "picker" },
 			}
 		end
@@ -852,7 +875,7 @@ function M.open(opts)
 				status_pill = " %#OrcaTreeDone#●%#WinBar#"
 			end
 		end
-		vim.wo[tree_win].winbar = "%#OrcaBrand# ◆ Orca %#WinBar#" .. status_pill .. "%=%#Comment# <C-b> "
+		vim.wo[tree_win].winbar = "%#OrcaBrand# ◆ Orca %#WinBar#" .. status_pill .. "%=%#Comment# S:hide "
 	end
 
 	local function update_sticky_winbar()
@@ -2405,6 +2428,7 @@ function M.open(opts)
 	vim.keymap.set("n", "g?", function()
 		open_help_float(TABS[state.tab].id)
 	end, map_opts)
+	vim.keymap.set("n", "S", toggle_sidebar, map_opts)
 	vim.keymap.set("n", "<C-b>", toggle_sidebar, map_opts)
 	vim.keymap.set("n", "<C-h>", function()
 		if is_tree_open() then
@@ -2711,7 +2735,12 @@ function M.open(opts)
 		end
 
 		vim.keymap.set("n", "q", close, tmap)
+		vim.keymap.set("n", "S", toggle_sidebar, tmap)
 		vim.keymap.set("n", "<C-b>", toggle_sidebar, tmap)
+		vim.keymap.set("n", "W", function()
+			state.collapsed["sec:workspaces"] = not (state.collapsed["sec:workspaces"] == true)
+			render_tree()
+		end, tmap)
 		vim.keymap.set("n", "<C-l>", function()
 			if vim.api.nvim_win_is_valid(win) then
 				vim.api.nvim_set_current_win(win)

@@ -12,8 +12,9 @@ local hub = require("orca.hub")
 local DEFAULT_CONFIG = {
 	hub = {
 		layout = "tab", -- "tab" | "float"
-		sidebar = true, -- 2-pane Orca GUI layout with left bots/workspaces tree (toggle with <C-b>)
+		sidebar = true, -- 2-pane Orca GUI layout with left bots/workspaces tree (toggle with S or <C-b>)
 		sidebar_width = 32, -- columns for left tree sidebar
+		collapse_workspaces = false, -- start with the WORKSPACES worktree section collapsed (toggle with W)
 		poll_interval_ms = 8000, -- background CLI status sync while :Orca is visible & focused
 	},
 	worktrees = {
@@ -798,8 +799,9 @@ function M.open_hub(tab, opts)
 	hub.open({
 		tab = tab,
 		layout = opts.layout or hcfg.layout or "tab",
-		sidebar = opts.sidebar ~= nil and opts.sidebar or (hcfg.sidebar ~= false),
+		sidebar = opts.sidebar ~= nil and opts.sidebar or (hcfg.sidebar == false and false or nil),
 		sidebar_width = opts.sidebar_width or hcfg.sidebar_width or 32,
+		collapse_workspaces = opts.collapse_workspaces ~= nil and opts.collapse_workspaces or (hcfg.collapse_workspaces == true),
 		poll_interval_ms = opts.poll_interval_ms or hcfg.poll_interval_ms or 8000,
 		focus = opts.focus,
 		files_docs_only = opts.files_docs_only == true,
@@ -809,6 +811,12 @@ function M.open_hub(tab, opts)
 		session_id = opts.session_id,
 		chat_label = opts.chat_label,
 	})
+end
+
+function M.toggle_sidebar()
+	if not hub.toggle_sidebar() then
+		M.open_hub()
+	end
 end
 
 --- Jump directly to the latest alerted agent or bot item (`:OrcaJump` / `<leader>oj`).
@@ -1131,6 +1139,7 @@ function M.setup(opts)
 
 	local hub_subcommands = {
 		"tree",
+		"sidebar",
 		"jump",
 		"items",
 		"worktrees",
@@ -1151,6 +1160,8 @@ function M.setup(opts)
 			M.open_hub()
 		elseif sub == "tree" then
 			M.open_hub(nil, { focus = "tree" })
+		elseif sub == "sidebar" then
+			M.toggle_sidebar()
 		elseif sub == "jump" then
 			M.jump_to_attention()
 		elseif sub == "docs" then
