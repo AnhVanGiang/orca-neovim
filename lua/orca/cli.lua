@@ -553,6 +553,7 @@ function M.open_inline_input(parent_win, opts)
 	end
 
 	local current_label = opts.label or "Agent"
+	local current_notice = opts.notice
 
 	local function is_alive()
 		return vim.api.nvim_buf_is_valid(buf)
@@ -560,14 +561,30 @@ function M.open_inline_input(parent_win, opts)
 			and vim.api.nvim_win_get_buf(win) == buf
 	end
 
-	local function set_label(lbl)
+	local function set_label(lbl, notice)
 		current_label = lbl or "Agent"
+		if notice ~= nil then
+			current_notice = notice ~= "" and notice or nil
+		elseif lbl ~= nil and notice == nil then
+			-- Allow callers passing only `set_label(lbl)` to preserve notice unless explicitly cleared via `false`
+		end
+		if notice == false then
+			current_notice = nil
+		end
 		if not is_alive() then
 			return
 		end
-		vim.wo[win].winbar = "%#OrcaBrand# ▸ Reply %#WinBar# "
-			.. esc_wb(current_label)
-			.. "%<%#WinBar#%=%#Comment# <CR>:send · <C-j>:nl · <C-k>:chat "
+		if current_notice then
+			vim.wo[win].winbar = "%#DiagnosticWarn# ⚠ "
+				.. esc_wb(current_notice)
+				.. " %#WinBar# "
+				.. esc_wb(current_label)
+				.. "%<%#WinBar#%=%#Comment# <C-k>+O:Orca · <CR>:queue "
+		else
+			vim.wo[win].winbar = "%#OrcaBrand# ▸ Reply %#WinBar# "
+				.. esc_wb(current_label)
+				.. "%<%#WinBar#%=%#Comment# <CR>:send · <C-j>:nl · <C-k>:chat "
+		end
 	end
 
 	local function close()

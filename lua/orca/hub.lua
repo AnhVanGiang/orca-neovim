@@ -918,7 +918,8 @@ function M.open(opts)
 		end
 		if chat_input_box and chat_input_box.is_alive() then
 			local target_label = state.chat_label or state.session_label or state.bot_name or ctx
-			chat_input_box.set_label(target_label)
+			local pending_q = chat.has_pending_question(state.chat_data)
+			chat_input_box.set_label(target_label, pending_q and "Prompt pending in Orca" or false)
 		end
 		update_tree_winbar()
 	end
@@ -1259,12 +1260,13 @@ function M.open(opts)
 		elseif active_id == "chat" then
 			local target_sid = state.chat_session_id or state.session_id
 			local target_label = state.chat_label or state.session_label or state.bot_name or context_name
+			local pending_q = chat.has_pending_question(state.chat_data)
 			local st = state.chat_data and state.chat_data.state or ""
-			local st_str = st == "working" and "working ⟳ (live)" or (st ~= "" and st or "idle")
-			add_line(
-				string.format("  CHAT · %s [%s]", target_label, st_str),
-				{ { 0, -1, st == "working" and "DiagnosticInfo" or "OrcaHeader" } }
-			)
+			local st_str = pending_q and "? prompt pending in Orca (press O)"
+				or (st == "working" and "working ⟳ (live)" or (st ~= "" and st or "idle"))
+			local hdr_hl = pending_q and "DiagnosticWarn"
+				or (st == "working" and "DiagnosticInfo" or "OrcaHeader")
+			add_line(string.format("  CHAT · %s [%s]", target_label, st_str), { { 0, -1, hdr_hl } })
 			add_line("  " .. string.rep("─", win_w), { { 0, -1, "OrcaDivider" } })
 			if state.chat_err then
 				add_line("  Error reading chat: " .. state.chat_err, { { 0, -1, "DiagnosticError" } })
@@ -1276,7 +1278,9 @@ function M.open(opts)
 				local md = chat.format_chat_entries(state.chat_data)
 				for _, l in ipairs(md) do
 					local hl = nil
-					if vim.startswith(l, "## ") then
+					if vim.startswith(l, "## ? ") then
+						hl = "DiagnosticWarn"
+					elseif vim.startswith(l, "## ") then
 						hl = "Title"
 					elseif vim.startswith(l, "> ") or l == "---" then
 						hl = "Comment"
@@ -1676,15 +1680,16 @@ function M.open(opts)
 				return
 			end
 			state.chat_err = nil
+			local pending_q = chat.has_pending_question(res)
 			local st = res and res.state or ""
 			local lines = chat.format_chat_entries(res)
-			local sig = target_sid .. ":" .. st .. ":" .. table.concat(lines, "\n")
+			local sig = target_sid .. ":" .. st .. ":" .. tostring(pending_q or "") .. ":" .. table.concat(lines, "\n")
 			state.chat_data = res
 			if not is_poll or sig ~= state.chat_sig then
 				state.chat_sig = sig
 				render()
 			end
-			if is_visible() and TABS[state.tab].id == "chat" and st == "working" then
+			if is_visible() and TABS[state.tab].id == "chat" and (st == "working" or pending_q ~= nil) then
 				state.chat_grace_polls = 0
 				start_chat_poll()
 			elseif is_visible() and TABS[state.tab].id == "chat" and state.chat_grace_polls > 0 then
@@ -1828,6 +1833,12 @@ function M.open(opts)
 			cli.notify("No active agent chat selected — pick a bot/workspace on the left or press /", vim.log.levels.WARN)
 			return
 		end
+		if chat.has_pending_question(state.chat_data) then
+			cli.notify(
+				"Agent is waiting on an interactive prompt in Orca — your message will queue behind it. Press <C-k> then O to answer in Orca.",
+				vim.log.levels.WARN
+			)
+		end
 		chat.send_to_session(target_sid, target_label, input, function(ok, req_id)
 			if ok then
 				state.chat_grace_polls = 8
@@ -1862,8 +1873,9 @@ function M.open(opts)
 			return
 		end
 		local target_label = state.chat_label or state.session_label or state.bot_name or active_context_label()
+		local pending_q = chat.has_pending_question(state.chat_data)
 		if chat_input_box and chat_input_box.is_alive() then
-			chat_input_box.set_label(target_label)
+			chat_input_box.set_label(target_label, pending_q and "Prompt pending in Orca" or false)
 			if focus_insert then
 				chat_input_box.focus(true)
 			end
@@ -1873,6 +1885,7 @@ function M.open(opts)
 			name = "orca://hub-input",
 			height = 4,
 			label = target_label,
+			notice = pending_q and "Prompt pending in Orca" or nil,
 			focus = focus_insert == true,
 			on_submit = send_chat_reply_text,
 			on_close = close,
@@ -2696,6 +2709,25 @@ function M.open(opts)
 		elseif entry and entry.kind == "file" then
 			leave_for_action()
 			files_mod.open_file(entry.file, { mode = "orca_gui" })
+		elseif TABS[state.tab].id == "chat" then
+			local target_sid = state.chat_session_id or state.session_id
+			local matched_ag = nil
+			if target_sid and type(state.all_agents_data) == "table" then
+				for _, ag in ipairs(state.all_agents_data) do
+					if ag.orcaSessionId == target_sid then
+						matched_ag = ag
+						break
+					end
+				end
+			end
+			leave_for_action()
+			if matched_ag then
+				chat.focus_agent_gui(matched_ag)
+			elseif state.bot_name and state.bot_name ~= "" then
+				chat.focus_bot_chat_gui(state.bot_name, target_sid)
+			elseif state.selected_wt then
+				require("orca").activate_worktree_gui(state.selected_wt, state.selected_wt.displayName or state.selected_wt.bot)
+			end
 		end
 	end, map_opts)
 

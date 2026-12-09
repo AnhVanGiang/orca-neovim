@@ -1416,6 +1416,43 @@ test("open_worktree_tab opens :tcd tab with right-side docked workspace chat and
 	cache.clear()
 end)
 
+test("chat.format_chat_entries and has_pending_question render Orca question prompts and fallback kinds", function()
+	local pending_res = {
+		state = "working",
+		entries = {
+			{ kind = "tool", name = "ask_question", state = "running" },
+			{ kind = "question", text = "Which layout do you prefer?", pending = true },
+		},
+	}
+	eq(chat.has_pending_question(pending_res), "Which layout do you prefer?")
+	local lines = table.concat(chat.format_chat_entries(pending_res), "\n")
+	contains(lines, "## ? Waiting for your answer (in Orca)")
+	contains(lines, "> Which layout do you prefer?")
+	contains(lines, "press `O` to answer in Orca GUI")
+
+	local answered_res = {
+		state = "done",
+		entries = {
+			{
+				kind = "question",
+				text = "Pick deployment target",
+				pending = false,
+				options = { "Staging", "Production" },
+				answer = "Staging",
+			},
+			{ kind = "approval", text = "Approve running db migration", pending = true },
+		},
+	}
+	eq(chat.has_pending_question(answered_res), nil)
+	local answered_lines = table.concat(chat.format_chat_entries(answered_res), "\n")
+	contains(answered_lines, "## ? Question")
+	contains(answered_lines, "1. Staging")
+	contains(answered_lines, "2. Production")
+	contains(answered_lines, "_Answer: Staging_")
+	contains(answered_lines, "## Approval (pending)")
+	contains(answered_lines, "Approve running db migration")
+end)
+
 -- Cleanup temp directories
 for _, d in ipairs(tmp_dirs) do
 	vim.fn.delete(d, "rf")

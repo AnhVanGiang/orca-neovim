@@ -278,6 +278,34 @@ function M.message(opts)
 	end)
 end
 
+local function has_pending_question(res)
+	local entries = res and res.entries or {}
+	for i = #entries, 1, -1 do
+		local e = entries[i]
+		if type(e) == "table" and e.kind == "question" and e.pending == true then
+			if type(e.text) == "string" and vim.trim(e.text) ~= "" then
+				return vim.trim(e.text)
+			end
+			return "Waiting for your answer in Orca"
+		end
+	end
+	return nil
+end
+
+local function append_option_list(lines, list)
+	if type(list) ~= "table" or #list == 0 then
+		return
+	end
+	for idx, opt in ipairs(list) do
+		local label = type(opt) == "string" and opt
+			or (type(opt) == "table" and (opt.label or opt.text or opt.title or opt.value))
+			or nil
+		if type(label) == "string" and vim.trim(label) ~= "" then
+			table.insert(lines, string.format("  %d. %s", idx, vim.trim(label)))
+		end
+	end
+end
+
 local function format_chat_entries(res)
 	local lines = {}
 	local entries = res and res.entries or {}
@@ -302,6 +330,60 @@ local function format_chat_entries(res)
 			flush_tools()
 			local header = e.role == "user" and "## You" or "## Bot / Agent"
 			table.insert(lines, header)
+			table.insert(lines, "")
+			for _, l in ipairs(vim.split(e.text, "\n", { plain = true })) do
+				table.insert(lines, l)
+			end
+			table.insert(lines, "")
+			table.insert(lines, "---")
+			table.insert(lines, "")
+		elseif e.kind == "question" then
+			flush_tools()
+			local is_pending = e.pending == true
+			table.insert(lines, is_pending and "## ? Waiting for your answer (in Orca)" or "## ? Question")
+			table.insert(lines, "")
+			if type(e.text) == "string" and vim.trim(e.text) ~= "" then
+				for _, l in ipairs(vim.split(e.text, "\n", { plain = true })) do
+					table.insert(lines, "> " .. l)
+				end
+			else
+				table.insert(lines, "> _Agent is asking an interactive question._")
+			end
+			local opts_list = e.options or e.choices
+			if type(opts_list) == "table" and #opts_list > 0 then
+				table.insert(lines, "")
+				append_option_list(lines, opts_list)
+			elseif type(e.questions) == "table" and #e.questions > 0 then
+				for _, q in ipairs(e.questions) do
+					if type(q) == "table" then
+						if type(q.question) == "string" and vim.trim(q.question) ~= "" then
+							table.insert(lines, "")
+							table.insert(lines, "> " .. vim.trim(q.question))
+						end
+						append_option_list(lines, q.options or q.choices)
+					end
+				end
+			end
+			if type(e.answer) == "string" and vim.trim(e.answer) ~= "" then
+				table.insert(lines, "")
+				table.insert(lines, "_Answer: " .. vim.trim(e.answer) .. "_")
+			end
+			if is_pending then
+				table.insert(lines, "")
+				table.insert(
+					lines,
+					"_Interactive prompt (e.g. multiple choice) — press `O` to answer in Orca GUI. Messages sent from Neovim queue behind this prompt._"
+				)
+			end
+			table.insert(lines, "")
+			table.insert(lines, "---")
+			table.insert(lines, "")
+		elseif type(e.text) == "string" and vim.trim(e.text) ~= "" then
+			flush_tools()
+			local kind_lbl = type(e.kind) == "string" and e.kind ~= ""
+					and (e.kind:sub(1, 1):upper() .. e.kind:sub(2))
+				or "Update"
+			table.insert(lines, "## " .. kind_lbl .. (e.pending == true and " (pending)" or ""))
 			table.insert(lines, "")
 			for _, l in ipairs(vim.split(e.text, "\n", { plain = true })) do
 				table.insert(lines, l)
@@ -394,9 +476,10 @@ function M.open_reader(session_id, label)
 				end
 				return
 			end
-			local state = res and res.state or "unknown"
+			local pending_q = has_pending_question(res)
+			local state = pending_q and "waiting" or (res and res.state or "unknown")
 			local lines = format_chat_entries(res)
-			local live_tag = state == "working" and "working ⟳" or state
+			local live_tag = pending_q and "? prompt in Orca" or (state == "working" and "working ⟳" or state)
 			local title = string.format("%s [%s]", label, live_tag)
 			local sig = state .. "\n" .. table.concat(lines, "\n")
 
@@ -471,7 +554,7 @@ function M.open_reader(session_id, label)
 				end, { buffer = buf, nowait = true, silent = true })
 			end
 
-			if is_visible() and state == "working" then
+			if is_visible() and (state == "working" or pending_q ~= nil) then
 				grace_polls = 0
 				start_poll()
 			elseif is_visible() and grace_polls > 0 then
@@ -1054,6 +1137,7 @@ function M.open_dock(opts)
 		seq = 0,
 		last_sig = "",
 		last_state = "",
+		pending_question = nil,
 		grace_polls = 0,
 		timer = nil,
 		active_wait = nil,
@@ -1116,16 +1200,19 @@ function M.open_dock(opts)
 			or (type(state.wt) == "table" and (state.wt.displayName or state.wt.bot))
 			or "Chat"
 		local st = state.last_state or ""
-		local st_hl = st == "working" and "%#DiagnosticInfo#"
-			or ((st == "blocked" or st == "waiting") and "%#DiagnosticError#" or "%#Comment#")
-		local st_txt = st == "working" and " [working ⟳]" or (st ~= "" and (" [" .. st .. "]") or "")
+		local has_pending = state.pending_question ~= nil
+		local st_hl = has_pending and "%#DiagnosticWarn#"
+			or (st == "working" and "%#DiagnosticInfo#"
+				or ((st == "blocked" or st == "waiting") and "%#DiagnosticError#" or "%#Comment#"))
+		local st_txt = has_pending and " [? prompt in Orca]"
+			or (st == "working" and " [working ⟳]" or (st ~= "" and (" [" .. st .. "]") or ""))
 		vim.wo[win].winbar = "%#OrcaBrand# ◆ Chat %#WinBar# "
 			.. esc_wb(lbl)
 			.. st_hl
 			.. esc_wb(st_txt)
-			.. "%<%#WinBar#%=%#Comment# i:reply · /:switch · q:close "
+			.. "%<%#WinBar#%=%#Comment# i:reply · O:Orca · /:switch · q:close "
 		if input_box and input_box.is_alive() then
-			input_box.set_label(lbl)
+			input_box.set_label(lbl, has_pending and "Prompt pending in Orca" or false)
 		end
 	end
 
@@ -1272,17 +1359,19 @@ function M.open_dock(opts)
 				return
 			end
 			state.in_flight = false
-			local st = res and res.state or (tgt.kind == "terminal" and "terminal" or "idle")
+			local pending_q = has_pending_question(res)
+			state.pending_question = pending_q
+			local st = pending_q and "waiting" or (res and res.state or (tgt.kind == "terminal" and "terminal" or "idle"))
 			local lines = format_chat_entries(res)
 			state.last_state = st
-			local sig = tgt.session_id .. ":" .. st .. ":" .. table.concat(lines, "\n")
+			local sig = tgt.session_id .. ":" .. st .. ":" .. tostring(pending_q or "") .. ":" .. table.concat(lines, "\n")
 			if not is_poll or sig ~= state.last_sig then
 				state.last_sig = sig
 				write_lines(lines, force_bottom)
 			else
 				update_winbar()
 			end
-			if is_visible() and st == "working" then
+			if is_visible() and (st == "working" or pending_q ~= nil) then
 				state.grace_polls = 0
 				start_poll()
 			elseif is_visible() and state.grace_polls > 0 then
@@ -1302,6 +1391,7 @@ function M.open_dock(opts)
 		state.target = nil
 		state.last_sig = ""
 		state.last_state = ""
+		state.pending_question = nil
 		state.limit = 16
 		stop_poll()
 		cancel_wait()
@@ -1338,6 +1428,12 @@ function M.open_dock(opts)
 		if not tgt.session_id then
 			cli.notify("Cannot send to this session directly — press O to open in Orca GUI", vim.log.levels.WARN)
 			return
+		end
+		if state.pending_question then
+			cli.notify(
+				"Agent is waiting on an interactive prompt in Orca — your message will queue behind it. Press <C-k> then O to answer in Orca.",
+				vim.log.levels.WARN
+			)
 		end
 		M.send_to_session(tgt.session_id, tgt.label or "Agent", input, function(ok, req_id)
 			if not is_alive() or not ok then
@@ -1554,6 +1650,7 @@ function M.notify_event(evt)
 end
 
 M.format_chat_entries = format_chat_entries
+M.has_pending_question = has_pending_question
 M.list_agent_terminals = list_agent_terminals
 M.pick_terminal_target = pick_terminal_target
 M.pick_chat_target = pick_chat_target
