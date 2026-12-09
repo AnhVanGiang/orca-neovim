@@ -6,6 +6,7 @@ local mrs_mod = require("orca.mrs")
 local bot_mod = require("orca.bot")
 local files_mod = require("orca.files")
 local tree_mod = require("orca.tree")
+local sidebar_mod = require("orca.sidebar")
 local notify_mod = require("orca.notify")
 
 local M = {}
@@ -282,6 +283,7 @@ function M.on_event(evt)
 			and vim.api.nvim_get_current_tabpage() == active_hub.tabpage
 		pcall(notify_mod.on_agent_event, evt, prev_state, { hub_visible = hub_visible })
 		pcall(chat.notify_event, evt)
+		pcall(sidebar_mod.notify_event, evt)
 		if active_hub and active_hub.is_alive() and active_hub.handle_event then
 			pcall(active_hub.handle_event, evt, res)
 		end

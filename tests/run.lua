@@ -1364,7 +1364,21 @@ test("open_worktree_tab opens :tcd tab with right-side docked workspace chat and
 		cb({}, nil)
 	end
 
-	orca.setup({ prefix = false, worktrees = { picker = "none", chat_dock = true } })
+	local orig_wts = cli.list_workspaces
+	cli.list_workspaces = function(cb)
+		cb({
+			{
+				worktreeId = "wt-session-1",
+				workspaceKind = "git",
+				repo = "acme-api",
+				displayName = "demo-wt",
+				sidebarStatus = "active",
+				path = dir,
+			},
+		}, nil)
+	end
+
+	orca.setup({ prefix = false, worktrees = { picker = "none", sidebar = true, chat_dock = true } })
 	local wt = {
 		worktreeId = "wt-session-1",
 		workspaceKind = "git",
@@ -1374,15 +1388,18 @@ test("open_worktree_tab opens :tcd tab with right-side docked workspace chat and
 	}
 	orca.open_worktree_tab(wt, "demo-wt")
 
-	-- Tab is :tcd'd to worktree and has 3 windows: left code editor + right transcript + right bottom inline input box
+	-- Tab is :tcd'd to worktree and has 4 windows: far-left Orca sidebar + center editor + right transcript + inline input box
 	eq(cli.normalize_path(vim.fn.getcwd()), cli.normalize_path(dir))
 	local wins = vim.api.nvim_tabpage_list_wins(0)
-	eq(#wins, 3)
-	local dock_buf, dock_win, input_buf, input_win = nil, nil, nil, nil
+	eq(#wins, 4)
+	local sb_buf, sb_win, dock_buf, dock_win, input_buf, input_win = nil, nil, nil, nil, nil, nil
 	for _, w in ipairs(wins) do
 		local b = vim.api.nvim_win_get_buf(w)
 		local name = vim.api.nvim_buf_get_name(b)
-		if vim.startswith(name, "orca://chat/") then
+		if vim.startswith(name, "orca://sidebar/") then
+			sb_buf = b
+			sb_win = w
+		elseif vim.startswith(name, "orca://chat/") then
 			dock_buf = b
 			dock_win = w
 		elseif vim.startswith(name, "orca://chat-input/") then
@@ -1390,10 +1407,14 @@ test("open_worktree_tab opens :tcd tab with right-side docked workspace chat and
 			input_win = w
 		end
 	end
+	ok(sb_buf ~= nil and sb_win ~= nil, "expected far-left docked orca://sidebar buffer")
+	eq(vim.bo[sb_buf].filetype, "orca-sidebar")
+	eq(vim.api.nvim_win_get_position(sb_win)[2], 0)
+	local sb_text = table.concat(vim.api.nvim_buf_get_lines(sb_buf, 0, -1, false), "\n")
+	contains(sb_text, "demo-wt")
+
 	ok(dock_buf ~= nil and dock_win ~= nil, "expected docked right-side orca://chat buffer")
 	ok(input_buf ~= nil, "expected docked inline orca://chat-input buffer below transcript")
-	local expected_half = math.max(36, math.floor(vim.o.columns * 0.50))
-	ok(math.abs(vim.api.nvim_win_get_width(dock_win) - expected_half) <= 2, "expected ~50:50 split width for chat dock")
 	eq(vim.bo[dock_buf].filetype, "markdown")
 	eq(vim.bo[input_buf].filetype, "orca-input")
 	eq(vim.b[input_buf].completion, false)
@@ -1408,6 +1429,13 @@ test("open_worktree_tab opens :tcd tab with right-side docked workspace chat and
 	contains(sent_messages[1], "Please add a unit test")
 	eq(vim.api.nvim_buf_get_lines(input_buf, 0, -1, false), { "" })
 
+	-- Toggling sidebar hides and restores the left Orca sidebar cleanly
+	eq(orca.toggle_sidebar(), false)
+	eq(#vim.api.nvim_tabpage_list_wins(0), 3)
+	eq(orca.toggle_sidebar(), true)
+	eq(#vim.api.nvim_tabpage_list_wins(0), 4)
+	eq(orca.toggle_sidebar(), false)
+
 	-- Toggling chat dock closes BOTH transcript and inline input box cleanly
 	eq(orca.toggle_chat_dock(), false)
 	eq(#vim.api.nvim_tabpage_list_wins(0), 1)
@@ -1416,6 +1444,7 @@ test("open_worktree_tab opens :tcd tab with right-side docked workspace chat and
 	vim.cmd.tabclose()
 	cli.run = orig_run
 	cli.list_agents = orig_agents
+	cli.list_workspaces = orig_wts
 	cache.clear()
 end)
 

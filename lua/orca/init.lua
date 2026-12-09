@@ -7,6 +7,7 @@ local bot = require("orca.bot")
 local files = require("orca.files")
 local comments = require("orca.comments")
 local notify = require("orca.notify")
+local sidebar = require("orca.sidebar")
 local hub = require("orca.hub")
 
 local DEFAULT_CONFIG = {
@@ -20,8 +21,10 @@ local DEFAULT_CONFIG = {
 	worktrees = {
 		open = "tab", -- "tab" (single nvim tab per worktree) | "orca_nvim" (separate nvim in Orca)
 		picker = "explorer", -- "explorer" (50:50 dir tree + chat) | "files" | "none"
+		sidebar = true, -- dock the far-left Orca Bots & Workspaces sidebar in every worktree tab (toggle with S)
+		sidebar_width = 28, -- columns for docked Orca sidebar in worktree tabs
 		chat_dock = true, -- dock workspace's live agent chat on the right when entering a worktree tab
-		chat_width = nil, -- optional fixed width in cols (default: 50% for 50:50 split)
+		chat_width = nil, -- optional fixed width in cols (default: 50% of remaining space)
 	},
 	nvim = {
 		command = "nvim", -- matches Orca plugin setting `command`
@@ -70,6 +73,7 @@ local DEFAULT_CONFIG = {
 		message_pick = "M",
 		read = "r",
 		chat_dock = "C",
+		sidebar = "S",
 		mrs = "p",
 		files = "c",
 		ref = "y",
@@ -204,7 +208,7 @@ local function open_worktree_dir_tree(path, left_win, dock_handle, half_width)
 						local ok_w, new_win = pcall(vim.api.nvim_open_win, new_buf, true, { split = "left", win = anchor })
 						if ok_w and new_win then
 							code_win = new_win
-							local side_w = math.min(34, math.max(26, math.floor(vim.o.columns * 0.22)))
+							local side_w = math.min(34, math.max(24, math.floor(vim.o.columns * 0.18)))
 							if p.layout and p.layout.root and p.layout.root.opts then
 								p.layout.root.opts.width = side_w
 								pcall(function()
@@ -215,8 +219,13 @@ local function open_worktree_dir_tree(path, left_win, dock_handle, half_width)
 								pcall(
 									vim.api.nvim_win_set_width,
 									dock_win,
-									math.max(44, math.min(68, math.floor(vim.o.columns * 0.38)))
+									math.max(40, math.min(64, math.floor(vim.o.columns * 0.34)))
 								)
+							end
+							local sb_win = sidebar.get_win(tabpage)
+							if sb_win and vim.api.nvim_win_is_valid(sb_win) then
+								local sb_w = tonumber(M.config.worktrees and M.config.worktrees.sidebar_width) or 28
+								pcall(vim.api.nvim_win_set_width, sb_win, sb_w)
 							end
 						end
 					end
@@ -257,7 +266,7 @@ local function open_worktree_dir_tree(path, left_win, dock_handle, half_width)
 				picker.layout:update()
 			end)
 		end
-		return
+		return picker
 	end
 
 	local has_oil, oil = pcall(require, "oil")
@@ -286,8 +295,39 @@ local function open_worktree_dir_tree(path, left_win, dock_handle, half_width)
 	end
 end
 
+local function rebalance_worktree_panes(sb_handle, side_w, picker, dock_handle, half_width)
+	if picker and picker.layout and picker.layout.root and picker.layout.root.opts then
+		picker.layout.root.opts.width = half_width
+		if sb_handle and sb_handle.is_alive() then
+			pcall(vim.api.nvim_win_set_width, sb_handle.win, side_w)
+		end
+		if picker.layout.root.win and vim.api.nvim_win_is_valid(picker.layout.root.win) then
+			pcall(vim.api.nvim_win_set_width, picker.layout.root.win, half_width)
+		end
+		if dock_handle and dock_handle.is_alive() then
+			pcall(vim.api.nvim_win_set_width, dock_handle.win, half_width)
+		end
+		pcall(function()
+			picker.layout:update()
+		end)
+		if sb_handle and sb_handle.is_alive() then
+			pcall(vim.api.nvim_win_set_width, sb_handle.win, side_w)
+		end
+	else
+		if sb_handle and sb_handle.is_alive() then
+			pcall(vim.api.nvim_win_set_width, sb_handle.win, side_w)
+		end
+		if dock_handle and dock_handle.is_alive() then
+			pcall(vim.api.nvim_win_set_width, dock_handle.win, half_width)
+		end
+		if sb_handle and sb_handle.is_alive() then
+			pcall(vim.api.nvim_win_set_width, sb_handle.win, side_w)
+		end
+	end
+end
+
 --- Open or reuse a Neovim tab :tcd'd to wt.path inside this single nvim instance,
---- optionally docking that workspace's live agent chat on the right (Orca ADE layout).
+--- docking the far-left Orca Sidebar + 50:50 Dir Tree & Live Workspace Chat (Orca ADE layout).
 function M.open_worktree_tab(wt, display_name, opts)
 	opts = opts or {}
 	local path = wt and wt.path
@@ -301,8 +341,15 @@ function M.open_worktree_tab(wt, display_name, opts)
 		and (M.config.worktrees and M.config.worktrees.chat_dock ~= false)
 		and type(wt) == "table"
 		and cli.wt_id(wt) ~= ""
+	local want_sidebar = opts.sidebar ~= false
+		and (M.config.worktrees and M.config.worktrees.sidebar ~= false)
+	local cfg_side_w = tonumber(M.config.worktrees and M.config.worktrees.sidebar_width)
+		or tonumber(M.config.hub and M.config.hub.sidebar_width)
+		or 28
+	local side_w = math.min(cfg_side_w, math.max(22, math.floor(vim.o.columns * 0.25)))
+	local rem_cols = want_sidebar and math.max(40, vim.o.columns - side_w - 2) or vim.o.columns
 	local half_width = tonumber(M.config.worktrees and M.config.worktrees.chat_width)
-		or math.max(36, math.floor(vim.o.columns * 0.50))
+		or math.max(24, math.floor(rem_cols * 0.50))
 
 	local picker_mode = opts.picker or (M.config.worktrees and M.config.worktrees.picker) or "explorer"
 
@@ -329,8 +376,20 @@ function M.open_worktree_tab(wt, display_name, opts)
 						focus = false,
 					})
 				end
+				local picker = nil
 				if single_empty_win and picker_mode == "explorer" then
-					open_worktree_dir_tree(path, single_empty_win, dock_handle, half_width)
+					picker = open_worktree_dir_tree(path, single_empty_win, dock_handle, half_width)
+				end
+				local sb_handle = nil
+				if want_sidebar then
+					sb_handle = sidebar.open({
+						width = side_w,
+						current_wt = wt,
+						focus = false,
+					})
+				end
+				if single_empty_win or sb_handle then
+					rebalance_worktree_panes(sb_handle, side_w, picker, dock_handle, half_width)
 				end
 				cli.notify("Switched to workspace: " .. (display_name or vim.fs.basename(path)))
 				return
@@ -351,14 +410,24 @@ function M.open_worktree_tab(wt, display_name, opts)
 			focus = false,
 		})
 	end
+	local picker = nil
 	if picker_mode == "explorer" then
-		open_worktree_dir_tree(path, left_win, dock_handle, half_width)
+		picker = open_worktree_dir_tree(path, left_win, dock_handle, half_width)
 	elseif picker_mode == "files" then
 		local has_snacks, snacks = pcall(require, "snacks")
 		if has_snacks and snacks.picker then
 			snacks.picker.files({ cwd = path })
 		end
 	end
+	local sb_handle = nil
+	if want_sidebar then
+		sb_handle = sidebar.open({
+			width = side_w,
+			current_wt = wt,
+			focus = false,
+		})
+	end
+	rebalance_worktree_panes(sb_handle, side_w, picker, dock_handle, half_width)
 end
 
 function M.open_worktree(wt, display_name, opts)
@@ -993,10 +1062,16 @@ function M.open_hub(tab, opts)
 	})
 end
 
-function M.toggle_sidebar()
-	if not hub.toggle_sidebar() then
-		M.open_hub()
+function M.toggle_sidebar(opts)
+	local hub_tp = hub.get_tabpage and hub.get_tabpage() or nil
+	if hub_tp and vim.api.nvim_get_current_tabpage() == hub_tp then
+		return hub.toggle_sidebar()
 	end
+	local w = (opts and opts.width)
+		or (M.config.worktrees and M.config.worktrees.sidebar_width)
+		or (M.config.hub and M.config.hub.sidebar_width)
+		or 28
+	return sidebar.toggle(vim.tbl_extend("force", { width = w }, opts or {}))
 end
 
 --- Jump directly to the latest alerted agent or bot item (`:OrcaJump` / `<leader>oj`).
@@ -1161,6 +1236,9 @@ local function register_keymaps(km)
 	bind("n", km.chat_dock, function()
 		M.toggle_chat_dock()
 	end, "Orca: Toggle right-side workspace chat dock")
+	bind("n", km.sidebar, function()
+		M.toggle_sidebar()
+	end, "Orca: Toggle left Orca Bots & Workspaces sidebar")
 	bind("n", km.mrs, function()
 		M.pick_mrs({ scope = "tree" })
 	end, "Orca: Open MRs/PRs (this tree)")
@@ -1421,6 +1499,10 @@ function M.setup(opts)
 	vim.api.nvim_create_user_command("OrcaChat", function()
 		M.toggle_chat_dock()
 	end, { desc = "Toggle right-side docked live workspace agent chat in current tab" })
+
+	vim.api.nvim_create_user_command("OrcaSidebar", function()
+		M.toggle_sidebar()
+	end, { desc = "Toggle left docked Orca Bots & Workspaces sidebar in current tab" })
 
 	vim.api.nvim_create_user_command("OrcaMRs", function(cmd_opts)
 		M.pick_mrs({ scope = cmd_opts.bang and "all" or "tree" })

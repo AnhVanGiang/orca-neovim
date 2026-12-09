@@ -1027,4 +1027,261 @@ function M.live_summary(live)
 	return { needs = needs, working = working }
 end
 
+--- Shared fold memory across :Orca hub and per-tab Orca sidebars.
+M.shared_collapsed = {}
+
+local function get_hl(name)
+	local ok, hl = pcall(vim.api.nvim_get_hl, 0, { name = name, link = false })
+	return ok and type(hl) == "table" and hl or {}
+end
+
+local function blend_color(fg, bg, alpha)
+	if type(fg) ~= "number" or type(bg) ~= "number" then
+		return nil
+	end
+	local fr, fg_c, fb = math.floor(fg / 65536) % 256, math.floor(fg / 256) % 256, fg % 256
+	local br, bg_c, bb = math.floor(bg / 65536) % 256, math.floor(bg / 256) % 256, bg % 256
+	local r = math.floor(fr * alpha + br * (1 - alpha) + 0.5)
+	local g = math.floor(fg_c * alpha + bg_c * (1 - alpha) + 0.5)
+	local b = math.floor(fb * alpha + bb * (1 - alpha) + 0.5)
+	return r * 65536 + g * 256 + b
+end
+
+local hl_au_setup = false
+
+--- Define sidebar tree highlight groups (idempotent; also refreshes on ColorScheme).
+function M.ensure_highlights()
+	local normal = get_hl("Normal")
+	local cursorline = get_hl("CursorLine")
+	local visual = get_hl("Visual")
+	local title = get_hl("Title")
+	local special = get_hl("Special")
+	local dir = get_hl("Directory")
+	local comment = get_hl("Comment")
+	local err = get_hl("DiagnosticError")
+	local info = get_hl("DiagnosticInfo")
+	local warn = get_hl("DiagnosticWarn")
+	local ok_hl = get_hl("DiagnosticOk")
+	local border = get_hl("FloatBorder")
+
+	local base_bg = normal.bg or cursorline.bg
+	local pill_bg = cursorline.bg or visual.bg
+	local accent_fg = title.fg or dir.fg
+	local brand_fg = special.fg or accent_fg
+
+	vim.api.nvim_set_hl(0, "OrcaBrand", {
+		fg = brand_fg,
+		bg = blend_color(brand_fg, base_bg, 0.16) or pill_bg,
+		bold = true,
+	})
+	vim.api.nvim_set_hl(0, "OrcaTreeNeedsYou", {
+		fg = err.fg,
+		bold = true,
+	})
+	vim.api.nvim_set_hl(0, "OrcaTreeWorking", {
+		fg = info.fg,
+		bold = true,
+	})
+	vim.api.nvim_set_hl(0, "OrcaTreeUnread", {
+		fg = warn.fg or brand_fg,
+		bold = true,
+	})
+	vim.api.nvim_set_hl(0, "OrcaTreeDone", {
+		fg = ok_hl.fg or comment.fg,
+	})
+	vim.api.nvim_set_hl(0, "OrcaTreeSelected", {
+		fg = accent_fg,
+		bg = blend_color(accent_fg, base_bg, 0.22) or pill_bg,
+		bold = true,
+	})
+	vim.api.nvim_set_hl(0, "OrcaTreeSection", {
+		fg = comment.fg,
+		bold = true,
+	})
+	vim.api.nvim_set_hl(0, "OrcaTreeGuide", {
+		fg = blend_color(border.fg or comment.fg, base_bg, 0.45) or comment.fg,
+	})
+
+	if not hl_au_setup then
+		hl_au_setup = true
+		vim.api.nvim_create_autocmd("ColorScheme", {
+			group = vim.api.nvim_create_augroup("orca_tree_hl", { clear = true }),
+			callback = function()
+				M.ensure_highlights()
+			end,
+		})
+	end
+end
+
+local function fit_tree_name(s, max_w)
+	local clean = tostring(s or ""):gsub("[\r\n]+", " ")
+	if max_w <= 1 then
+		return ""
+	end
+	if vim.fn.strdisplaywidth(clean) <= max_w then
+		return clean
+	end
+	local out = {}
+	local w = 0
+	local limit = max_w - 1
+	for _, ch in ipairs(vim.fn.split(clean, "\\zs")) do
+		local cw = vim.fn.strdisplaywidth(ch)
+		if w + cw > limit then
+			break
+		end
+		table.insert(out, ch)
+		w = w + cw
+	end
+	return table.concat(out) .. "…"
+end
+
+--- Render tree rows into buffer lines, extmark highlight descriptors, and 1-based line->row lookup.
+function M.render_lines(rows, opts)
+	opts = opts or {}
+	local win_w = math.max(20, tonumber(opts.win_w) or 28)
+	local selected_id = opts.selected_id
+	local lines = {}
+	local hls = {}
+	local row_map = {}
+
+	local function push_line(text, segs, row)
+		local safe = tostring(text or ""):gsub("[\r\n]+", " ")
+		table.insert(lines, safe)
+		local lnum = #lines
+		if row then
+			row_map[lnum] = row
+		end
+		if segs then
+			for _, seg in ipairs(segs) do
+				table.insert(hls, { row = lnum - 1, col = seg[1], end_col = seg[2], hl = seg[3] })
+			end
+		end
+	end
+
+	if opts.ws_err then
+		push_line(" Error loading tree:", { { 0, -1, "DiagnosticError" } })
+		push_line(" " .. fit_tree_name(opts.ws_err, win_w - 2), { { 0, -1, "Comment" } })
+		return lines, hls, row_map
+	end
+
+	if opts.loading or not rows or #rows == 0 then
+		push_line(" Loading Orca tree...", { { 0, -1, "Comment" } })
+		return lines, hls, row_map
+	end
+
+	for _, row in ipairs(rows) do
+		if row.kind == "section" then
+			if #lines > 0 then
+				push_line("")
+			end
+			local chev = row.collapsed and "▸ " or "▾ "
+			local text = " " .. chev .. row.label
+			local segs = { { 0, #text, "OrcaTreeSection" } }
+			local st = row.status
+			if row.collapsed and st then
+				local sbadge, shl = "", nil
+				if (st.needs or 0) > 0 then
+					sbadge = string.format("[%d!]", st.needs)
+					shl = "OrcaTreeNeedsYou"
+				elseif (st.working or 0) > 0 then
+					sbadge = string.format("●%d", st.working)
+					shl = "OrcaTreeWorking"
+				end
+				if sbadge ~= "" then
+					local gap = math.max(1, win_w - vim.fn.strdisplaywidth(text) - vim.fn.strdisplaywidth(sbadge) - 1)
+					text = text .. string.rep(" ", gap)
+					local bs = #text
+					text = text .. sbadge
+					table.insert(segs, { bs, #text, shl })
+				end
+			end
+			push_line(text, segs, row)
+		else
+			local is_selected = selected_id ~= nil and row.id == selected_id
+			local st = row.status or { state = "idle", needs = 0, working = 0, unread = false }
+			local style = M.status_style(st)
+
+			local lead = " "
+			local segs = {}
+			local prefix_str = ""
+			local chev_str = ""
+
+			if row.kind == "all" then
+				prefix_str = "★ "
+				table.insert(segs, { #lead, #lead + #prefix_str, "Special" })
+			else
+				if row.prefix ~= "" then
+					prefix_str = row.prefix
+					table.insert(segs, { #lead, #lead + #prefix_str, "OrcaTreeGuide" })
+				end
+				if row.has_children then
+					chev_str = row.collapsed and "▸ " or "▾ "
+					local cs = #lead + #prefix_str
+					table.insert(segs, { cs, cs + #chev_str, "Comment" })
+				elseif row.prefix == " " then
+					chev_str = "  "
+				end
+			end
+
+			local glyph_str = ""
+			local glyph_s = #lead + #prefix_str + #chev_str
+			if row.kind ~= "all" then
+				glyph_str = style.glyph .. " "
+				table.insert(segs, { glyph_s, glyph_s + #glyph_str, style.hl })
+			end
+
+			local badge = ""
+			local badge_hl = nil
+			local is_agg = row.kind == "all" or row.kind == "bot" or row.kind == "repo"
+			if (st.needs or 0) > 1 or ((st.needs or 0) > 0 and is_agg) then
+				badge = string.format("[%d!]", st.needs)
+				badge_hl = "OrcaTreeNeedsYou"
+			elseif (st.working or 0) > 1 then
+				badge = string.format("●%d", st.working)
+				badge_hl = "OrcaTreeWorking"
+			elseif st.unread and st.state ~= "unread" then
+				badge = "•"
+				badge_hl = "OrcaTreeUnread"
+			elseif row.is_gui_active then
+				badge = "◈"
+				badge_hl = "Special"
+			end
+
+			local left_base = lead .. prefix_str .. chev_str .. glyph_str
+			local badge_w = badge ~= "" and (vim.fn.strdisplaywidth(badge) + 1) or 0
+			local avail_w = math.max(6, win_w - vim.fn.strdisplaywidth(left_base) - badge_w - 1)
+			local name_str = fit_tree_name(row.label, avail_w)
+			local name_s = #left_base
+			local name_e = name_s + #name_str
+
+			local name_hl = nil
+			if is_selected then
+				name_hl = "OrcaTreeSelected"
+			elseif row.is_current then
+				name_hl = "DiagnosticOk"
+			elseif row.kind == "bot" then
+				name_hl = "Special"
+			elseif row.kind == "repo" then
+				name_hl = "Directory"
+			end
+			if name_hl then
+				table.insert(segs, { name_s, name_e, name_hl })
+			end
+
+			local line = left_base .. name_str
+			if badge ~= "" then
+				local gap = math.max(1, win_w - vim.fn.strdisplaywidth(line) - vim.fn.strdisplaywidth(badge) - 1)
+				line = line .. string.rep(" ", gap)
+				local bs = #line
+				line = line .. badge
+				table.insert(segs, { bs, #line, badge_hl })
+			end
+
+			push_line(line, segs, row)
+		end
+	end
+
+	return lines, hls, row_map
+end
+
 return M

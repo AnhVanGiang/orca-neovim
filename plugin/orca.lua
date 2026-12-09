@@ -117,6 +117,13 @@ local commands = {
 		end,
 	},
 	{
+		name = "OrcaSidebar",
+		opts = { desc = "Toggle left docked Orca Bots & Workspaces sidebar" },
+		run = function()
+			ensure_setup().toggle_sidebar()
+		end,
+	},
+	{
 		name = "OrcaMRs",
 		opts = { bang = true, desc = "Pick open MRs/PRs" },
 		run = function(cmd_opts)
