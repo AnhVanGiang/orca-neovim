@@ -649,8 +649,13 @@ function M.preload(opts)
 			end
 		end
 
-		-- Warm agents cache
+		-- Warm agents + bot list cache (makes standalone global :Orca TUI instant even from ~)
 		cli.list_agents(function()
+			finish_one()
+		end, { silent = true, force = opts.force })
+
+		pending = pending + 1
+		cli.list_bots(function()
 			finish_one()
 		end, { silent = true, force = opts.force })
 

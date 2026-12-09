@@ -20,7 +20,9 @@ const SETTINGS = {
   command: 'nvim',
   tabTitle: 'nvim',
   singlePerTree: true,
-  autoOpen: false
+  autoOpen: false,
+  externalSocket: '',
+  externalApp: ''
 }
 
 function makeDeps(overrides: Partial<RuntimeDeps> = {}): RuntimeDeps {
@@ -32,6 +34,7 @@ function makeDeps(overrides: Partial<RuntimeDeps> = {}): RuntimeDeps {
     cleanupStaleSocket: () => {},
     socketExists: () => true,
     openPanel: async () => true,
+    focusExternalApp: async () => true,
     ...overrides
   }
 }
@@ -502,4 +505,59 @@ test('vimSingleQuote and real rpcOpenPath handle quotes/spaces safely and block 
     await new Promise((r) => setTimeout(r, 100))
     rmSync(base, { recursive: true, force: true })
   }
+})
+
+test('externalSocket mode switches tabs in standalone external Neovim without creating embedded terminals', async () => {
+  const rpcCalls: { sock: string; path: string }[] = []
+  const focusedApps: string[] = []
+  const host = mockHost({
+    capabilities: CAPABILITIES,
+    settings: { ...SETTINGS, externalSocket: '/tmp/orca-nvim.sock', externalApp: 'Ghostty' },
+    results: {
+      'workspace.readContext': {
+        workspaceId: 'wt-api',
+        branch: 'feat/auth',
+        displayName: 'feat-auth',
+        terminals: [{ id: 't-claude', title: 'Claude Code' }]
+      },
+      'workspace.list': {
+        workspaces: [
+          {
+            id: 'wt-api',
+            kind: 'worktree',
+            name: 'feat-auth',
+            project: 'acme-api',
+            path: '/repos/acme-api/.worktrees/feat-auth',
+            branch: 'feat/auth',
+            hostId: 'local'
+          }
+        ],
+        truncated: false
+      },
+      'statusBar.update': { ok: true }
+    }
+  })
+
+  const deps = makeDeps({
+    rpcOpenPath: async (sock, path) => {
+      rpcCalls.push({ sock, path })
+      return { ok: true, status: 'ok' }
+    },
+    focusExternalApp: async (app) => {
+      focusedApps.push(app)
+      return true
+    }
+  })
+
+  const worker = await mountWorker({ default: createWorker(deps) }, { host })
+  const res = await worker.command('open')
+
+  assert.equal(res, 'Switched external nvim tab')
+  assert.equal(host.callsOf('terminal.create').length, 0)
+  assert.equal(host.callsOf('terminal.focus').length, 0)
+  assert.deepEqual(rpcCalls, [{ sock: '/tmp/orca-nvim.sock', path: '/repos/acme-api/.worktrees/feat-auth' }])
+  assert.deepEqual(focusedApps, ['Ghostty'])
+  assert.equal((host.callsOf('statusBar.update').at(-1) as { tone?: string })?.tone, 'accent')
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
 })

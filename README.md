@@ -1,9 +1,16 @@
 # orca-neovim
 
-Neovim integration for [Orca ADE](https://orca.dev) in one repository:
+Neovim integration & standalone TUI for [Orca ADE](https://orca.dev) in one repository.
 
-1. **Orca desktop plugin** (`orca-plugin.json` + `src/worker.ts` + `src/panel.tsx`) — one-hotkey (`Cmd+Opt+V`) persistent, socket-backed Neovim per Orca program tree (`--listen`), automatic RPC worktree switching from child worktrees, cross-tree sidebar switcher (`Cmd+Opt+Shift+V`), unsaved-buffer guard on restart, status bar indicator, and quick jump back to agent terminals (`Cmd+Opt+T`).
-2. **Neovim plugin** (`lua/orca/`) — a `kubectl.nvim`-style sticky-tab `:Orca` hub plus `Snacks.picker` (and `vim.ui.select`) workflows for nested worktree trees, bot items & multiple-choice questions, open GitHub PRs / GitLab MRs (`diffview.nvim` + `lazygit`), live-streaming bot/agent chat, changed files with `+N -M` diff stats, extmark-anchored batched code-review annotations (including `DiffviewOpen`), safe bracketed-paste context drops, statusline integration, `:checkhealth orca`, and bot Soul/Memory/Automations/Tools.
+Use it either as **one standalone Neovim ("Orca TUI")** in your own terminal emulator (Ghostty, Kitty, WezTerm, Alacritty, tmux) connecting to Orca via CLI across **all** bots & workspaces, or with the optional **Orca desktop plugin** for `Cmd+Opt+V` msgpack-RPC worktree tab switching.
+
+## Choose Your Setup
+
+| Mode | How it works | What to install |
+|---|---|---|
+| **1. Standalone External Neovim ("Orca TUI")** *(recommended for Ghostty / Kitty / WezTerm / tmux)* | Run **one** standalone `nvim` outside Orca. `:Orca` gives you full access to **all** Orca bots, items, worktrees (`:tabnew` + `:tcd`), PRs/MRs, live chats, agents, and batched code reviews via `orca` CLI. Press `B` in `:Orca` (or `s` on a tree) to switch active bot/tree context anytime. | **Neovim plugin only** (`lazy.nvim`). *Optional:* start `nvim --listen /tmp/orca-nvim.sock` and set `externalSocket` (+ `externalApp`) in the Orca desktop plugin so `Cmd+Opt+V` in Orca jumps straight into your external Neovim. |
+| **2. Embedded Single-Neovim-per-Tree** | Orca runs **one** socket-backed `nvim` tab at each program tree root (`singlePerTree = true`). Pressing `Cmd+Opt+V` in any child worktree focuses that root `nvim` and switches its Neovim tab via `<2ms` direct msgpack-RPC; `Cmd+Opt+Shift+V` opens the cross-tree switcher sidebar. | **Neovim plugin + Orca desktop plugin** |
+| **3. Embedded Per-Workspace Neovim** | One embedded `nvim` tab per individual worktree (`singlePerTree = false`). | **Neovim plugin + Orca desktop plugin** |
 
 ## Interface Preview
 
@@ -25,19 +32,8 @@ Run `:checkhealth orca` inside Neovim to verify your setup.
 
 ## Install
 
-### 1. Orca desktop plugin
-Install directly from GitHub:
-```sh
-orca plugin install https://github.com/AnhVanGiang/orca-neovim --json
-```
-Or load a local checkout for development:
-```sh
-orca plugin dev load /path/to/orca-neovim --json
-```
-*(Approve the printed fingerprint when prompted.)*
-
-### 2. Neovim (`lazy.nvim`)
-Use `event = "VeryLazy"` so default keymaps register automatically (commands are also lazily bootstrapped via `plugin/orca.lua`):
+### 1. Neovim plugin (`lazy.nvim`) — all you need for Standalone Orca TUI
+Use `event = "VeryLazy"` so default keymaps register automatically and eager background preloading warms caches on startup (commands are also lazily bootstrapped via `plugin/orca.lua`):
 ```lua
 return {
   "AnhVanGiang/orca-neovim",
@@ -70,6 +66,23 @@ return {
 ```
 Existing user/LazyVim mappings are **never overwritten** unless you set `keymaps = { force = true }`.
 
+### 2. Orca desktop plugin *(optional — for `Cmd+Opt+V` GUI → Neovim jumps & sidebar switcher)*
+Install directly from GitHub:
+```sh
+orca plugin install https://github.com/AnhVanGiang/orca-neovim --json
+```
+Or load a local checkout for development:
+```sh
+orca plugin dev load /path/to/orca-neovim --json
+```
+*(Approve the printed fingerprint when prompted.)*
+
+- **Using Standalone External Neovim (Ghostty / Kitty / WezTerm / tmux)?** Launch your external Neovim with:
+  ```sh
+  nvim --listen /tmp/orca-nvim.sock
+  ```
+  Then set **External Neovim RPC socket** (`externalSocket`) to `/tmp/orca-nvim.sock` (and optionally **External terminal app** e.g. `Ghostty` on macOS) in **Orca Settings → Plugins → Neovim**. Now `Cmd+Opt+V` in any Orca workspace switches tabs straight in your external Neovim without opening embedded tabs inside Orca.
+
 ### 3. Statusline (`lualine.nvim`, optional)
 `require("orca").statusline()` shows queued review comment counts (`◆ N`) and `needs-you` bot items (`! M`), returning `""` when idle:
 ```lua
@@ -87,7 +100,7 @@ require("lualine").setup({
 - `Cmd+Opt+Shift+V` — open the **Neovim** right-sidebar switcher panel to jump directly to any other program tree's running `nvim` (or launch one in another workspace)
 - `Cmd+Opt+T` — focus the workspace's agent/other terminal tab (jumps back to your child worktree's agent terminal after an RPC switch)
 - Palette: **Neovim: Jump to next tree's Neovim** (cycles across all running trees), **Neovim: Restart in workspace** (guards unsaved buffers), **Neovim: Open cross-tree switcher panel**
-- Settings (**Orca Settings → Plugins → Neovim**): `command`, `tabTitle`, `singlePerTree` (default `true`), `autoOpen` (default `false`)
+- Settings (**Orca Settings → Plugins → Neovim**): `command`, `tabTitle`, `singlePerTree` (default `true`), `autoOpen` (default `false`), `externalSocket` (standalone external Neovim socket), `externalApp` (macOS terminal app to focus)
 
 ## Neovim keymaps (default `prefix = "<leader>o"`)
 Remap every binding in one line with `opts = { prefix = "<leader>g" }`, disable all defaults with `opts = { prefix = false }`, or override individual suffixes via `opts.keymaps`:
@@ -110,9 +123,9 @@ Remap every binding in one line with `opts = { prefix = "<leader>g" }`, disable 
 
 ## Neovim commands & hub (`:Orca`)
 See `:help orca` for full reference.
-- `:Orca [items|worktrees|mrs|chat|agents|bot|files|comments|message|open|diff]` — opens the sticky-winbar tabbed hub (`1`–`6` / `<Tab>` switch views, `/` opens full `Snacks.picker`, `A` toggles tree/bot ↔ all, `R` refreshes, `g?` help, `q` closes):
+- `:Orca [items|worktrees|mrs|chat|agents|bot|files|comments|message|open|diff]` — opens the sticky-winbar tabbed hub (`1`–`6` / `<Tab>` switch views, `B` switches active bot/tree or All Bots, `/` opens full `Snacks.picker`, `A` toggles tree/bot ↔ all, `R` refreshes, `g?` help, `q` closes):
   - **1 Items:** bot items sorted with `! NEEDS YOU` first (`<CR>` detail + multiple-choice answer via chat, `O` Orca GUI, `n` / `<BS>` needs-you toggle)
-  - **2 Worktrees:** nested bot/worktree tree (`<CR>` open/reuse single-`nvim` tab, `o` separate socket-backed Orca `nvim`, `l` `lazygit`, `d` `DiffviewOpen`, `O` Orca GUI, `c` `:tcd`)
+  - **2 Worktrees:** nested bot/worktree tree (`<CR>` open/reuse single-`nvim` tab, `s` scope `:Orca` hub to this bot/tree, `o` separate socket-backed Orca `nvim`, `l` `lazygit`, `d` `DiffviewOpen`, `O` Orca GUI, `c` `:tcd`)
   - **3 MRs:** parallel `gh`/`glab` open PRs/MRs across the tree (`<CR>` `DiffviewOpen`, `l` `lazygit`, `b` browser, `m` ask bot)
   - **4 Chat:** live-polling bot/agent chat (pauses off-tab, `m` reply + `agent wait` flush)
   - **5 Agents:** active agents in the tree (`<CR>` opens in Tab 4 Chat, `r` focuses out to Orca GUI)

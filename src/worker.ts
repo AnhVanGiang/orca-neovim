@@ -35,6 +35,8 @@ type PluginConfig = {
   tabTitle: string
   singlePerTree: boolean
   autoOpen: boolean
+  externalSocket: string
+  externalApp: string
 }
 
 type PsWorkspace = {
@@ -59,6 +61,7 @@ export type RuntimeDeps = {
   cleanupStaleSocket: (socketPath: string) => void
   socketExists: (socketPath: string) => boolean
   openPanel: (panelId: string) => Promise<boolean>
+  focusExternalApp: (appName: string) => Promise<boolean>
 }
 
 function normalizeMap(raw: unknown): TerminalMap {
@@ -243,6 +246,17 @@ const defaultDeps: RuntimeDeps = {
     } catch {
       return false
     }
+  },
+
+  async focusExternalApp(appName: string): Promise<boolean> {
+    const clean = appName.trim()
+    if (!clean || process.platform !== 'darwin') return false
+    try {
+      await execFileAsync('/usr/bin/open', ['-a', clean], 2000)
+      return true
+    } catch {
+      return false
+    }
   }
 }
 
@@ -264,17 +278,22 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
     }
 
     async function readConfig(): Promise<PluginConfig> {
-      const [rawCommand, rawTitle, rawSinglePerTree, rawAutoOpen] = await Promise.all([
-        orca.settings.get('command'),
-        orca.settings.get('tabTitle'),
-        orca.settings.get('singlePerTree'),
-        orca.settings.get('autoOpen')
-      ])
+      const [rawCommand, rawTitle, rawSinglePerTree, rawAutoOpen, rawExternalSocket, rawExternalApp] =
+        await Promise.all([
+          orca.settings.get('command'),
+          orca.settings.get('tabTitle'),
+          orca.settings.get('singlePerTree'),
+          orca.settings.get('autoOpen'),
+          orca.settings.get('externalSocket'),
+          orca.settings.get('externalApp')
+        ])
       const command = typeof rawCommand === 'string' && rawCommand.trim() ? rawCommand.trim() : 'nvim'
       const tabTitle = typeof rawTitle === 'string' && rawTitle.trim() ? rawTitle.trim() : 'nvim'
       const singlePerTree = rawSinglePerTree !== false
       const autoOpen = rawAutoOpen === true
-      return { command, tabTitle, singlePerTree, autoOpen }
+      const externalSocket = typeof rawExternalSocket === 'string' ? rawExternalSocket.trim() : ''
+      const externalApp = typeof rawExternalApp === 'string' ? rawExternalApp.trim() : ''
+      return { command, tabTitle, singlePerTree, autoOpen, externalSocket, externalApp }
     }
 
     async function readMap(): Promise<TerminalMap> {
@@ -431,12 +450,54 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
       }
     }
 
+    async function resolveWorkspacePath(workspaceId: string): Promise<string | null> {
+      try {
+        const listRes = await orca.host.call('workspace.list', { includeStatus: false })
+        const found = listRes?.workspaces?.find((w) => w.id === workspaceId)
+        if (found?.path) return found.path
+      } catch {
+        // Fallback to CLI tree resolution below
+      }
+      const resolved = await deps.resolveTree(workspaceId)
+      return resolved.targetPath
+    }
+
+    async function openInExternalNvim(
+      targetWorkspaceId: string,
+      context: WorkspaceContext,
+      config: PluginConfig
+    ): Promise<string> {
+      const targetPath = await resolveWorkspacePath(targetWorkspaceId)
+      if (!targetPath) {
+        return `Could not resolve filesystem path for workspace ${targetWorkspaceId}`
+      }
+      const rpc = await deps.rpcOpenPath(config.externalSocket, targetPath)
+      if (context && context.workspaceId === targetWorkspaceId) {
+        await syncStatusBar(context, rpc.ok, config.tabTitle)
+      }
+      if (!rpc.ok) {
+        orca.log(`External nvim RPC (${rpc.status}) at ${config.externalSocket}: ${rpc.error ?? 'unknown'}`)
+        if (rpc.status === 'refused') {
+          return `External nvim not listening at ${config.externalSocket} — run: nvim --listen '${config.externalSocket}'`
+        }
+        return `External nvim RPC ${rpc.status}: ${rpc.error ?? 'tab switch failed'}`
+      }
+      if (config.externalApp) {
+        await deps.focusExternalApp(config.externalApp)
+      }
+      return `Switched external ${config.tabTitle} tab`
+    }
+
     async function openForWorkspace(
       targetWorkspaceId: string,
       context: WorkspaceContext,
       config: PluginConfig,
       explicitTerminalId?: string | null
     ): Promise<string> {
+      if (config.externalSocket) {
+        return openInExternalNvim(targetWorkspaceId, context, config)
+      }
+
       if (explicitTerminalId) {
         await saveTerminalId(targetWorkspaceId, explicitTerminalId)
         await orca.host.call('terminal.focus', { terminalId: explicitTerminalId })
@@ -643,6 +704,13 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
         return
       }
       const workspaceId = context.workspaceId
+      if (config.externalSocket) {
+        const live = deps.socketExists(config.externalSocket) && (await deps.rpcPing(config.externalSocket))
+        await syncStatusBar(context, live, config.tabTitle)
+        await broadcastSessions(config)
+        return
+      }
+
       const resolved = config.singlePerTree
         ? await deps.resolveTree(workspaceId)
         : { rootId: workspaceId, targetPath: null }

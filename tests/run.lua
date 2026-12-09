@@ -629,6 +629,9 @@ test("hub renders errors cleanly on CLI failure and avoids g vs g? conflict", fu
 	eq(g_map.buffer, nil)
 	local o_map = vim.fn.maparg("O", "n", false, true)
 	eq(o_map.buffer, 1)
+	-- Standalone TUI bot/tree switcher maps `B` and `s` exist
+	eq(vim.fn.maparg("B", "n", false, true).buffer, 1)
+	eq(vim.fn.maparg("s", "n", false, true).buffer, 1)
 
 	vim.api.nvim_feedkeys("q", "x", false)
 	cli.list_workspaces = orig_list

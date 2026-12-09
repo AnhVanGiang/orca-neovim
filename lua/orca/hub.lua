@@ -174,6 +174,7 @@ local function open_help_float(tab_id)
 		"",
 		"## Navigation",
 		"- `1`..`6` / `<Tab>` / `<S-Tab>` — Switch views (Items, Worktrees, MRs, Chat, Agents, Bot)",
+		"- `B` — Switch active bot / program tree (or All Bots & Workspaces)",
 		"- `/` — Open full fuzzy `Snacks.picker` for current view",
 		"- `A` — Toggle scope (current bot/tree <-> all)",
 		"- `R` — Refresh current view",
@@ -191,6 +192,7 @@ local function open_help_float(tab_id)
 		worktrees = {
 			"## Worktrees View",
 			"- `<CR>` — Open/reuse Neovim tab `:tcd`'d to this worktree (single `nvim`, configurable)",
+			"- `s` — Scope `:Orca` hub to this bot / program tree",
 			"- `o` — Open/focus a separate `nvim` terminal inside that Orca workspace",
 			"- `O` — Focus worktree/bot Home chat in Orca GUI",
 			"- `c` — Run `:tcd` in current tab without opening a new tab",
@@ -246,7 +248,7 @@ function M.open(opts)
 
 	-- Reuse existing live hub if already open (sticky tab behavior like kubectl.nvim)
 	if active_hub and active_hub.is_alive() and active_hub.layout == layout then
-		active_hub.focus(opts.tab and initial_tab or nil)
+		active_hub.focus(opts.tab and initial_tab or nil, cwd)
 		return
 	end
 	if active_hub and active_hub.is_alive() then
@@ -289,6 +291,7 @@ function M.open(opts)
 		bot_auto_scope = "bot",
 		bot_data = nil,
 		bot_loading = false,
+		pinned_context = false,
 		row_map = {},
 	}
 
@@ -430,6 +433,7 @@ function M.open(opts)
 				{ "<CR>", "detail" },
 				{ "O", "GUI" },
 				{ "n", state.items_only_needs and "show all" or "needs-you" },
+				{ "B", "bot" },
 				{ "A", state.items_scope == "all" and "this bot" or "all bots" },
 				{ "/", "picker" },
 				{ "R", "refresh" },
@@ -438,11 +442,11 @@ function M.open(opts)
 		elseif id == "worktrees" then
 			return {
 				{ "<CR>", "tab" },
-				{ "o", "orca-nvim" },
+				{ "s", "scope" },
+				{ "B", "bot" },
 				{ "d", "diff" },
 				{ "l", "lazygit" },
 				{ "O", "GUI" },
-				{ "c", "tcd" },
 				{ "A", state.wt_scope == "tree" and "all" or "tree" },
 				{ "g?", "help" },
 			}
@@ -452,6 +456,7 @@ function M.open(opts)
 				{ "l", "lazygit" },
 				{ "b", "browser" },
 				{ "m", "ask bot" },
+				{ "B", "bot" },
 				{ "A", state.mrs_scope == "tree" and "all" or "tree" },
 				{ "R", "refresh" },
 				{ "g?", "help" },
@@ -459,6 +464,7 @@ function M.open(opts)
 		elseif id == "chat" then
 			return {
 				{ "m", "reply" },
+				{ "B", "bot" },
 				{ "R", "refresh" },
 				{ "/", "switch chat" },
 				{ "g?", "help" },
@@ -467,6 +473,7 @@ function M.open(opts)
 			return {
 				{ "<CR>", "open chat" },
 				{ "r", "Orca GUI" },
+				{ "B", "bot" },
 				{ "A", state.agents_scope == "tree" and "all" or "tree" },
 				{ "/", "picker" },
 				{ "R", "refresh" },
@@ -475,6 +482,7 @@ function M.open(opts)
 		elseif id == "bot" then
 			return {
 				{ "<CR>", "open" },
+				{ "B", "switch bot" },
 				{ "p", "run" },
 				{ "t", "toggle" },
 				{ "x", "forget/rm" },
@@ -754,7 +762,7 @@ function M.open(opts)
 				end
 			end
 		elseif active_id == "bot" then
-			local bname = state.bot_name or "No bot for this workspace"
+			local bname = state.bot_name or "All Bots (press B or / to pick a bot)"
 			add_line(
 				string.format(
 					"  BOT · %s  (automations: %s)",
@@ -1149,6 +1157,182 @@ function M.open(opts)
 		end
 	end
 
+	local function reset_tab_caches()
+		state.items_data = nil
+		state.mrs_data = nil
+		state.chat_data = nil
+		state.chat_sig = ""
+		state.chat_session_id = nil
+		state.chat_label = nil
+		state.agents_data = nil
+		state.bot_data = nil
+	end
+
+	--- Scope the entire :Orca TUI hub to a specific bot/worktree tree, or nil for All Bots/Workspaces.
+	local function set_hub_context(target_wt, target_bot_name, pinned)
+		state.pinned_context = pinned == true
+		stop_chat_poll()
+		reset_tab_caches()
+
+		if not target_wt and not target_bot_name then
+			state.bot_name = nil
+			state.session_id = nil
+			state.family_root = nil
+			state.family_wts = {}
+			state.items_scope = "all"
+			state.wt_scope = "all"
+			state.mrs_scope = "all"
+			state.agents_scope = "all"
+			state.bot_auto_scope = "all"
+			render()
+			load_items()
+			if TABS[state.tab].id ~= "items" then
+				ensure_tab_loaded(state.tab)
+			end
+			return
+		end
+
+		local fam, root = nil, nil
+		if target_wt then
+			fam, root = cli.get_family_subtree(state.all_wts, target_wt)
+		end
+		state.family_wts = fam or {}
+		state.family_root = root or target_wt
+		local resolved_bot = target_bot_name or (root and root.bot) or (target_wt and target_wt.bot)
+		state.bot_name = (type(resolved_bot) == "string" and resolved_bot ~= "") and resolved_bot or nil
+		state.session_id = nil
+		if root and type(root.agents) == "table" then
+			for _, ag in ipairs(root.agents) do
+				if type(ag.orcaSessionId) == "string" and ag.orcaSessionId ~= "" then
+					state.session_id = ag.orcaSessionId
+					break
+				end
+			end
+		end
+
+		state.items_scope = state.bot_name and "bot" or "all"
+		state.wt_scope = (#state.family_wts > 1) and "tree" or "all"
+		state.mrs_scope = (#state.family_wts > 1) and "tree" or "all"
+		state.agents_scope = (#state.family_wts > 1) and "tree" or "all"
+		state.bot_auto_scope = state.bot_name and "bot" or "all"
+
+		local function finish_switch()
+			if not is_alive() then
+				return
+			end
+			render()
+			load_items()
+			if TABS[state.tab].id ~= "items" then
+				ensure_tab_loaded(state.tab)
+			end
+		end
+
+		if state.bot_name and not state.session_id then
+			cli.run({ "bot", "chats", "--bot", state.bot_name, "--json" }, function(chat_res)
+				local chats = chat_res and chat_res.chats or {}
+				for _, c in ipairs(chats) do
+					if c.home and c.id then
+						state.session_id = c.id
+						break
+					end
+				end
+				if not state.session_id and chats[1] then
+					state.session_id = chats[1].id
+				end
+				finish_switch()
+			end, { silent = true })
+		else
+			finish_switch()
+		end
+	end
+
+	local function pick_bot_context()
+		cli.list_bots(function(bots)
+			local choices = {
+				{
+					text = "All Bots / Workspaces global",
+					label = "All Bots & Workspaces",
+					detail = string.format("%d workspaces", #state.all_wts),
+					is_all = true,
+					is_active = state.bot_name == nil and state.family_root == nil,
+				},
+			}
+			local bot_wts = {}
+			for _, wt in ipairs(state.all_wts) do
+				if type(wt.bot) == "string" and wt.bot ~= "" and cli.is_folder_workspace(wt) then
+					bot_wts[wt.bot] = wt
+				end
+			end
+			local seen = {}
+			for _, b in ipairs(bots or {}) do
+				if type(b.name) == "string" and b.name ~= "" and not seen[b.name] then
+					seen[b.name] = true
+					local bwt = bot_wts[b.name]
+					local fam = bwt and cli.get_family_subtree(state.all_wts, bwt) or {}
+					table.insert(choices, {
+						text = b.name .. " " .. (b.specialty or ""),
+						label = b.name,
+						detail = #fam > 0 and string.format("%d workspaces in tree", #fam) or (b.specialty or "bot"),
+						bot_name = b.name,
+						wt = bwt,
+						is_active = state.bot_name == b.name,
+					})
+				end
+			end
+			for bname, bwt in pairs(bot_wts) do
+				if not seen[bname] then
+					local fam = cli.get_family_subtree(state.all_wts, bwt) or {}
+					table.insert(choices, {
+						text = bname,
+						label = bname,
+						detail = string.format("%d workspaces in tree", #fam),
+						bot_name = bname,
+						wt = bwt,
+						is_active = state.bot_name == bname,
+					})
+				end
+			end
+
+			local function apply_choice(choice)
+				if not choice then
+					return
+				end
+				if choice.is_all then
+					set_hub_context(nil, nil, true)
+				else
+					set_hub_context(choice.wt, choice.bot_name, true)
+				end
+			end
+
+			local has_snacks, snacks = pcall(require, "snacks")
+			if has_snacks and snacks.picker then
+				snacks.picker.pick({
+					title = "Orca TUI: Switch Bot / Program Tree",
+					items = choices,
+					format = function(item)
+						return {
+							{ item.is_active and "● " or "  ", item.is_active and "DiagnosticOk" or "Comment" },
+							{ item.label, item.is_all and "Title" or "Special" },
+							{ "  " .. (item.detail or ""), "Comment" },
+						}
+					end,
+					confirm = function(picker, item)
+						picker:close()
+						apply_choice(item)
+					end,
+				})
+				return
+			end
+
+			vim.ui.select(choices, {
+				prompt = "Switch Orca TUI Bot / Tree:",
+				format_item = function(item)
+					return (item.is_active and "* " or "  ") .. item.label .. " — " .. (item.detail or "")
+				end,
+			}, apply_choice)
+		end)
+	end
+
 	active_hub = {
 		buf = buf,
 		win = win,
@@ -1156,12 +1340,28 @@ function M.open(opts)
 		layout = layout,
 		is_alive = is_alive,
 		close = close,
-		focus = function(tab_idx)
+		focus = function(tab_idx, caller_cwd)
 			if tabpage and vim.api.nvim_tabpage_is_valid(tabpage) then
 				vim.api.nvim_set_current_tabpage(tabpage)
 			end
 			if vim.api.nvim_win_is_valid(win) then
 				vim.api.nvim_set_current_win(win)
+			end
+			if type(caller_cwd) == "string" and caller_cwd ~= "" and #state.all_wts > 0 then
+				local next_wt = cli.find_current_worktree(state.all_wts, caller_cwd)
+				local cur_id = state.current_wt and cli.wt_id(state.current_wt) or ""
+				local next_id = next_wt and cli.wt_id(next_wt) or ""
+				if next_wt and next_id ~= cur_id then
+					state.current_wt = next_wt
+					if not state.pinned_context then
+						local _, next_root = cli.get_family_subtree(state.all_wts, next_wt)
+						local cur_root_id = state.family_root and cli.wt_id(state.family_root) or ""
+						local next_root_id = next_root and cli.wt_id(next_root) or ""
+						if next_root_id ~= cur_root_id then
+							set_hub_context(next_wt, nil, false)
+						end
+					end
+				end
 			end
 			if tab_idx then
 				switch_tab(tab_idx)
@@ -1190,11 +1390,20 @@ function M.open(opts)
 		end, map_opts)
 	end
 	vim.keymap.set("n", "R", refresh_current, map_opts)
+	vim.keymap.set("n", "B", pick_bot_context, map_opts)
+
+	vim.keymap.set("n", "s", function()
+		local entry = current_row_entry()
+		if entry and entry.kind == "worktree" then
+			set_hub_context(entry.wt, entry.wt.bot, true)
+			cli.notify("Scoped :Orca to " .. (entry.wt.bot or entry.name))
+		end
+	end, map_opts)
 
 	vim.keymap.set("n", "/", function()
 		local id = TABS[state.tab].id
 		if id == "bot" then
-			cli.notify("Use <CR> on files/automations or R to refresh in Bot view", vim.log.levels.INFO)
+			pick_bot_context()
 			return
 		end
 		leave_for_action()

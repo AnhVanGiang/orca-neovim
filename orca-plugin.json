@@ -118,6 +118,22 @@
         "description": "When enabled, starts a background Neovim tab automatically when entering a workspace that does not have one.",
         "type": "boolean",
         "default": false
+      },
+      {
+        "key": "externalSocket",
+        "title": "External Neovim RPC socket (standalone TUI mode)",
+        "description": "Optional path to a standalone Neovim started in an external terminal (e.g. nvim --listen /tmp/orca-nvim.sock). When set, Cmd+Opt+V opens/switches worktree tabs in that external Neovim instead of launching embedded tabs inside Orca.",
+        "type": "string",
+        "default": "",
+        "placeholder": "/tmp/orca-nvim.sock"
+      },
+      {
+        "key": "externalApp",
+        "title": "External terminal app to focus (macOS)",
+        "description": "Optional macOS application name to activate after switching tabs in external Neovim (e.g. Ghostty, WezTerm, kitty, Alacritty, iTerm).",
+        "type": "string",
+        "default": "",
+        "placeholder": "Ghostty"
       }
     ]
   },

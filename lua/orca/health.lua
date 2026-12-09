@@ -39,10 +39,10 @@ function M.check()
 		if server:find("orca-nvim-", 1, true) then
 			health.ok("Neovim RPC server active on Orca socket: " .. server)
 		else
-			health.info("Neovim RPC server active at " .. server .. " (not launched via Orca singlePerTree socket)")
+			health.ok("Neovim RPC server active at " .. server .. " (compatible with standalone Orca externalSocket mode)")
 		end
 	else
-		health.warn("Neovim has no active --listen RPC socket; launch via Orca (Cmd+Opt+V) for cross-worktree tab switching")
+		health.info("No --listen RPC socket set (fine for standalone Orca TUI; add --listen /tmp/orca-nvim.sock for Orca GUI -> external Neovim jumps)")
 	end
 
 	-- 4. Optional Neovim plugins

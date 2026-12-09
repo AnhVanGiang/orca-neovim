@@ -137,6 +137,8 @@ Under `prefix` (default `<leader>o`; existing user maps are preserved unless
 
 Inside `:Orca` hub:
     `1`-`6` / `<Tab>`   Switch tabs
+    `B`                 Switch active bot / program tree (or All Bots)
+    `s`                 Scope `:Orca` hub to selected bot/worktree (Worktrees)
     `<CR>`              Primary action for selected row
     `O`                 Focus item/worktree in Orca GUI
     `/`                 Open full `Snacks.picker`
