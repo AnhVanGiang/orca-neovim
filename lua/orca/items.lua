@@ -142,14 +142,496 @@ local function format_item_preview(item)
 	return lines
 end
 
+--- Parse a GitLab MR or GitHub PR URL into structured metadata.
+local function parse_mr_url(url)
+	if type(url) ~= "string" or url == "" then
+		return nil
+	end
+	local clean = url:gsub("[#?].*$", "")
+	-- GitLab: https://<host>/<group/sub/repo>/-/merge_requests/<num>
+	local gl_host, gl_repo, gl_num = clean:match("^https?://([^/]+)/(.+)/%-/merge_requests/(%d+)")
+	if gl_host and gl_repo and gl_num then
+		local short_repo = gl_repo:match("([^/]+)$") or gl_repo
+		return {
+			forge = "gitlab",
+			host = gl_host,
+			repo_path = gl_host .. "/" .. gl_repo,
+			repo = short_repo,
+			number = tonumber(gl_num),
+			ref_label = "!" .. gl_num,
+			url = clean,
+		}
+	end
+	-- GitHub: https://<host>/<owner>/<repo>/pull/<num>
+	local gh_host, gh_owner, gh_repo, gh_num = clean:match("^https?://([^/]+)/([^/]+)/([^/]+)/pull/(%d+)")
+	if gh_host and gh_owner and gh_repo and gh_num then
+		return {
+			forge = "github",
+			host = gh_host,
+			repo_path = gh_owner .. "/" .. gh_repo,
+			repo = gh_repo,
+			number = tonumber(gh_num),
+			ref_label = "#" .. gh_num,
+			url = clean,
+		}
+	end
+	return nil
+end
+
+--- Extract all openable attachments (MRs/PRs, Markdown/local files, worker reports, URLs) from a bot item.
+local function extract_attachments(item, events)
+	local out = {}
+	local seen = {}
+
+	local function push(att)
+		local key = att.kind .. ":" .. tostring(att.url or att.path or att.ref or att.title or "")
+		if seen[key] then
+			return
+		end
+		seen[key] = true
+		table.insert(out, att)
+	end
+
+	local function try_push_url(raw_url, fallback_title)
+		if type(raw_url) ~= "string" or raw_url == "" then
+			return
+		end
+		local mr = parse_mr_url(raw_url)
+		if mr then
+			push({
+				kind = "mr",
+				icon = "🔀",
+				forge = mr.forge,
+				host = mr.host,
+				repo_path = mr.repo_path,
+				repo = mr.repo,
+				number = mr.number,
+				ref = mr.ref_label,
+				title = (type(fallback_title) == "string" and fallback_title ~= "" and fallback_title ~= raw_url)
+						and fallback_title
+					or (mr.repo .. " " .. mr.ref_label),
+				url = mr.url,
+			})
+		elseif raw_url:match("^https?://") then
+			push({
+				kind = "url",
+				icon = "🔗",
+				title = (type(fallback_title) == "string" and fallback_title ~= "") and fallback_title or raw_url,
+				url = raw_url,
+			})
+		end
+	end
+
+	for idx, lk in ipairs(type(item) == "table" and item.links or {}) do
+		if type(lk) == "table" then
+			if lk.kind == "url" or lk.kind == "pr" or lk.kind == "mr" then
+				try_push_url(lk.url or lk.ref, lk.title)
+			elseif type(lk.pr) == "string" and lk.pr ~= "" then
+				try_push_url(lk.pr, lk.title)
+			elseif type(lk.pr) == "table" then
+				try_push_url(lk.pr.url or lk.pr.web_url or lk.pr.ref, lk.pr.title or lk.title)
+			end
+
+			if lk.kind == "file" or (type(lk.path) == "string" and lk.path ~= "") then
+				local fpath = lk.path or lk.ref
+				if type(fpath) == "string" and fpath ~= "" then
+					local ext = (fpath:match("%.([%w]+)$") or ""):lower()
+					push({
+						kind = "file",
+						icon = (ext == "md" or ext == "markdown") and "📝" or "📄",
+						title = (type(lk.title) == "string" and lk.title ~= "") and lk.title or vim.fs.basename(fpath),
+						path = fpath,
+						ext = ext,
+					})
+				end
+			end
+
+			if type(lk.report) == "table" and type(lk.report.body) == "string" and vim.trim(lk.report.body) ~= "" then
+				local subj = (type(lk.report.subject) == "string" and vim.trim(lk.report.subject) ~= "")
+						and vim.trim(lk.report.subject)
+					or (type(lk.title) == "string" and lk.title ~= "" and lk.title)
+					or ("Worker report #" .. tostring(idx))
+				push({
+					kind = "report",
+					icon = "📋",
+					ref = lk.ref or ("report-" .. tostring(idx)),
+					title = subj,
+					body = lk.report.body,
+					state = lk.state,
+					agent = lk.agent,
+					item_number = item.number,
+				})
+			end
+		end
+	end
+
+	for _, ev in ipairs(type(events) == "table" and events or {}) do
+		if type(ev) == "table" and type(ev.data) == "table" and type(ev.data.files) == "table" then
+			for _, f in ipairs(ev.data.files) do
+				local fpath = type(f) == "string" and f or (type(f) == "table" and (f.path or f.filePath))
+				if type(fpath) == "string" and fpath ~= "" then
+					local ext = (fpath:match("%.([%w]+)$") or ""):lower()
+					push({
+						kind = "file",
+						icon = (ext == "md" or ext == "markdown") and "📝" or "📄",
+						title = (type(f) == "table" and type(f.name) == "string" and f.name ~= "") and f.name
+							or vim.fs.basename(fpath),
+						path = fpath,
+						ext = ext,
+					})
+				end
+			end
+		end
+	end
+
+	-- Sort MRs first, then local files/markdown, then worker reports, then generic URLs
+	local order = { mr = 1, file = 2, report = 3, url = 4 }
+	table.sort(out, function(a, b)
+		local oa, ob = order[a.kind] or 9, order[b.kind] or 9
+		if oa ~= ob then
+			return oa < ob
+		end
+		return tostring(a.title or "") < tostring(b.title or "")
+	end)
+	return out
+end
+
+local function open_scratch_tab(uri, title_bar, lines, ft)
+	vim.cmd.tabnew()
+	local win = vim.api.nvim_get_current_win()
+	local buf = vim.api.nvim_create_buf(false, true)
+	vim.bo[buf].buftype = "nofile"
+	vim.bo[buf].bufhidden = "wipe"
+	vim.bo[buf].swapfile = false
+	vim.bo[buf].buflisted = false
+	vim.bo[buf].filetype = ft or "markdown"
+	vim.b[buf].barbecue_entries = nil
+	pcall(vim.api.nvim_buf_set_name, buf, uri)
+	vim.api.nvim_buf_set_lines(buf, 0, -1, false, cli.sanitize_lines(lines))
+	vim.bo[buf].modifiable = false
+	vim.api.nvim_win_set_buf(win, buf)
+	vim.wo[win].wrap = true
+	vim.wo[win].linebreak = true
+	vim.wo[win].number = false
+	vim.wo[win].relativenumber = false
+	vim.wo[win].signcolumn = "no"
+	vim.wo[win].winbar = title_bar
+	vim.keymap.set("n", "q", function()
+		if #vim.api.nvim_list_tabpages() > 1 then
+			pcall(vim.cmd.tabclose)
+		elseif vim.api.nvim_buf_is_valid(buf) then
+			pcall(vim.api.nvim_buf_delete, buf, { force = true })
+		end
+	end, { buffer = buf, nowait = true, silent = true })
+	return buf, win
+end
+
+--- Open an attached MR/PR in a new Neovim tab with live details (`glab`/`gh`), `d` diff split, and `b` browser.
+local function open_mr_tab(att)
+	local label = (att.repo or "MR") .. " " .. (att.ref or "")
+	local uri = "orca://mr/" .. (att.repo or "repo"):gsub("[^%w%-%._]", "_") .. "_" .. tostring(att.number or "0")
+	local wb = "%#OrcaBrand# 🔀 "
+		.. label:gsub("%%", "%%%%")
+		.. " %#WinBar#%%=%#Comment# d:diff · b:browser · q:close "
+	local buf, win = open_scratch_tab(uri, wb, {
+		"# 🔀 " .. label,
+		"",
+		"- **URL:** " .. tostring(att.url or ""),
+		"",
+		"_Loading MR/PR details..._",
+	}, "markdown")
+
+	local function set_buf_lines(new_lines)
+		if not vim.api.nvim_buf_is_valid(buf) then
+			return
+		end
+		vim.bo[buf].modifiable = true
+		vim.api.nvim_buf_set_lines(buf, 0, -1, false, cli.sanitize_lines(new_lines))
+		vim.bo[buf].modifiable = false
+	end
+
+	vim.keymap.set("n", "b", function()
+		if att.url then
+			vim.ui.open(att.url)
+		end
+	end, { buffer = buf, nowait = true, silent = true })
+
+	vim.keymap.set("n", "d", function()
+		local diff_cmd = nil
+		if att.forge == "gitlab" and vim.fn.executable("glab") == 1 and att.number and att.repo_path then
+			diff_cmd = { "glab", "mr", "diff", tostring(att.number), "--repo", att.repo_path }
+		elseif att.forge == "github" and vim.fn.executable("gh") == 1 and att.url then
+			diff_cmd = { "gh", "pr", "diff", att.url }
+		end
+		if not diff_cmd then
+			cli.notify("No glab/gh CLI available for MR diff — opening in browser", vim.log.levels.INFO)
+			if att.url then
+				vim.ui.open(att.url)
+			end
+			return
+		end
+		cli.notify("Loading diff for " .. label .. "…")
+		vim.system(diff_cmd, { text = true, timeout = 20000 }, function(res)
+			vim.schedule(function()
+				if res.code ~= 0 then
+					cli.notify("Failed to load diff: " .. vim.trim(res.stderr or "error"), vim.log.levels.WARN)
+					return
+				end
+				local diff_lines = cli.sanitize_lines({ res.stdout or "" })
+				if #diff_lines == 0 then
+					diff_lines = { "# Empty diff" }
+				end
+				local dbuf = vim.api.nvim_create_buf(false, true)
+				vim.bo[dbuf].buftype = "nofile"
+				vim.bo[dbuf].bufhidden = "wipe"
+				vim.bo[dbuf].swapfile = false
+				vim.bo[dbuf].filetype = "diff"
+				pcall(vim.api.nvim_buf_set_name, dbuf, uri .. "/diff")
+				vim.api.nvim_buf_set_lines(dbuf, 0, -1, false, diff_lines)
+				vim.bo[dbuf].modifiable = false
+				local target_win = vim.api.nvim_win_is_valid(win) and win or vim.api.nvim_get_current_win()
+				local dwin = vim.api.nvim_open_win(dbuf, true, { split = "right", win = target_win })
+				vim.wo[dwin].wrap = false
+				vim.wo[dwin].winbar = "%#OrcaBrand# 🔀 Diff · "
+					.. label:gsub("%%", "%%%%")
+					.. " %#WinBar#%%=%#Comment# b:browser · q:close "
+				vim.keymap.set("n", "q", function()
+					if vim.api.nvim_win_is_valid(dwin) then
+						pcall(vim.api.nvim_win_close, dwin, true)
+					end
+				end, { buffer = dbuf, nowait = true, silent = true })
+				vim.keymap.set("n", "b", function()
+					if att.url then
+						vim.ui.open(att.url)
+					end
+				end, { buffer = dbuf, nowait = true, silent = true })
+			end)
+		end)
+	end, { buffer = buf, nowait = true, silent = true })
+
+	local view_cmd = nil
+	if att.forge == "gitlab" and vim.fn.executable("glab") == 1 and att.number and att.repo_path then
+		view_cmd = { "glab", "mr", "view", tostring(att.number), "--repo", att.repo_path, "--output", "json" }
+	elseif att.forge == "github" and vim.fn.executable("gh") == 1 and att.url then
+		view_cmd = {
+			"gh",
+			"pr",
+			"view",
+			att.url,
+			"--json",
+			"number,title,state,isDraft,author,headRefName,baseRefName,body,files,url",
+		}
+	end
+	if not view_cmd then
+		set_buf_lines({
+			"# 🔀 " .. label,
+			"",
+			"- **URL:** " .. tostring(att.url or ""),
+			"",
+			"_Install `glab` (GitLab) or `gh` (GitHub) to preview MR details & diffs inside Neovim. Press `b` to open in browser._",
+		})
+		return
+	end
+
+	vim.system(view_cmd, { text = true, timeout = 15000 }, function(res)
+		vim.schedule(function()
+			if not vim.api.nvim_buf_is_valid(buf) then
+				return
+			end
+			if res.code ~= 0 or not res.stdout or vim.trim(res.stdout) == "" then
+				set_buf_lines({
+					"# 🔀 " .. label,
+					"",
+					"- **URL:** " .. tostring(att.url or ""),
+					"",
+					"_Could not fetch MR details: " .. vim.trim(res.stderr or "CLI error") .. ". Press `b` to open in browser._",
+				})
+				return
+			end
+			local ok_json, data = pcall(vim.json.decode, res.stdout)
+			if not ok_json or type(data) ~= "table" then
+				set_buf_lines({ "# 🔀 " .. label, "", "- **URL:** " .. tostring(att.url or "") })
+				return
+			end
+			data = cli.strip_nil(data)
+			local title = data.title or label
+			local state = data.state or ""
+			local draft = (data.draft == true or data.isDraft == true) and " [Draft]" or ""
+			local author = type(data.author) == "table" and (data.author.username or data.author.login or data.author.name) or ""
+			local src = data.source_branch or data.headRefName or ""
+			local tgt = data.target_branch or data.baseRefName or ""
+			local desc = data.description or data.body or ""
+			local out_lines = {
+				"# 🔀 " .. (att.ref or "") .. " " .. tostring(title) .. draft,
+				"",
+				"- **State:** `" .. tostring(state) .. "`"
+					.. (author ~= "" and (" · **Author:** @" .. author) or ""),
+				(src ~= "" and tgt ~= "") and ("- **Branch:** `" .. src .. "` → `" .. tgt .. "`") or nil,
+				"- **URL:** " .. tostring(data.web_url or data.url or att.url or ""),
+				"- **Actions:** press `d` to view full unified diff · `b` to open in browser · `q` to close tab",
+				"",
+				"---",
+				"",
+			}
+			local clean_out = {}
+			for _, l in ipairs(out_lines) do
+				if l ~= nil then
+					table.insert(clean_out, l)
+				end
+			end
+			if type(desc) == "string" and vim.trim(desc) ~= "" then
+				append_multiline(clean_out, desc)
+			else
+				table.insert(clean_out, "_No description._")
+			end
+			if type(data.files) == "table" and #data.files > 0 then
+				table.insert(clean_out, "")
+				table.insert(clean_out, "## Changed files (" .. tostring(#data.files) .. ")")
+				for _, f in ipairs(data.files) do
+					local p = type(f) == "table" and f.path or tostring(f)
+					local add = type(f) == "table" and tonumber(f.additions) or nil
+					local del = type(f) == "table" and tonumber(f.deletions) or nil
+					local stat = (add and del) and string.format(" (+%d -%d)", add, del) or ""
+					table.insert(clean_out, "- `" .. p .. "`" .. stat)
+				end
+			end
+			set_buf_lines(clean_out)
+		end)
+	end)
+end
+
+--- Open a single item attachment (MR in new tab, markdown/code file in new tab, worker report in new tab, or URL in browser).
+local function open_attachment(att, opts)
+	opts = opts or {}
+	if type(att) ~= "table" then
+		return
+	end
+	if att.kind == "mr" then
+		if opts.browser == true then
+			vim.ui.open(att.url)
+		else
+			open_mr_tab(att)
+		end
+	elseif att.kind == "file" and type(att.path) == "string" and att.path ~= "" then
+		local ext = (att.ext or ""):lower()
+		if ext == "pdf" or ext == "png" or ext == "jpg" or ext == "jpeg" or ext == "gif" or ext == "webp" or ext == "html" then
+			vim.ui.open(att.path)
+		else
+			vim.cmd("tabedit " .. vim.fn.fnameescape(att.path))
+		end
+	elseif att.kind == "report" then
+		local uri = "orca://report/item_" .. tostring(att.item_number or 0) .. "_" .. tostring(att.ref or "1"):gsub("[^%w%-%._]", "_")
+		local wb = "%#OrcaBrand# 📋 Report · "
+			.. tostring(att.title or "Worker Report"):gsub("%%", "%%%%")
+			.. " %#WinBar#%%=%#Comment# q:close "
+		local lines = {
+			"# 📋 " .. tostring(att.title or "Worker Report"),
+			"",
+			(att.agent or att.state) and string.format("- **Agent:** `%s` · **State:** `%s`", att.agent or "worker", att.state or "") or nil,
+			"",
+			"---",
+			"",
+		}
+		local clean = {}
+		for _, l in ipairs(lines) do
+			if l ~= nil then
+				table.insert(clean, l)
+			end
+		end
+		append_multiline(clean, att.body or "")
+		open_scratch_tab(uri, wb, clean, "markdown")
+	elseif att.url then
+		vim.ui.open(att.url)
+	end
+end
+
+--- Pick & open one of an item's attachments (opens immediately if there is only one).
+local function pick_attachments(item, events, opts)
+	opts = opts or {}
+	local atts = extract_attachments(item, events)
+	if opts.only_kind then
+		atts = vim.tbl_filter(function(a)
+			return a.kind == opts.only_kind
+		end, atts)
+	end
+	if #atts == 0 then
+		cli.notify("No MRs, markdown docs, or reports attached to item #" .. tostring(item and item.number or ""), vim.log.levels.INFO)
+		return
+	end
+	if #atts == 1 then
+		open_attachment(atts[1], opts)
+		return
+	end
+
+	local has_snacks, snacks = pcall(require, "snacks")
+	if has_snacks and snacks.picker then
+		local picker_items = {}
+		for _, a in ipairs(atts) do
+			table.insert(picker_items, {
+				text = table.concat({ a.kind, a.ref or "", a.repo or "", a.title or "", a.url or "", a.path or "" }, " "),
+				att = a,
+			})
+		end
+		snacks.picker.pick({
+			title = string.format("Item #%d Attachments · <CR> open in tab · <C-b> browser", item.number or 0),
+			items = picker_items,
+			format = function(p)
+				local a = p.att
+				local tag = a.kind == "mr" and (a.ref or "MR") or a.kind
+				return {
+					{ a.icon .. " ", "Special" },
+					{ string.format("%-8s ", tag), a.kind == "mr" and "DiagnosticInfo" or "Comment" },
+					{ a.title or "", "Normal" },
+					{ a.url and ("  " .. a.url) or (a.path and ("  " .. a.path) or ""), "Comment" },
+				}
+			end,
+			confirm = function(picker, chosen)
+				picker:close()
+				if chosen and chosen.att then
+					open_attachment(chosen.att, opts)
+				end
+			end,
+			actions = {
+				open_browser = function(picker, chosen)
+					picker:close()
+					if chosen and chosen.att then
+						open_attachment(chosen.att, { browser = true })
+					end
+				end,
+			},
+			win = {
+				input = {
+					keys = {
+						["<C-b>"] = { "open_browser", mode = { "i", "n" } },
+					},
+				},
+			},
+		})
+		return
+	end
+
+	vim.ui.select(atts, {
+		prompt = string.format("Open attachment on #%d:", item.number or 0),
+		format_item = function(a)
+			return string.format("%s [%s] %s", a.icon, a.ref or a.kind, a.title or a.url or a.path or "")
+		end,
+	}, function(choice)
+		if choice then
+			open_attachment(choice, opts)
+		end
+	end)
+end
+
 local function format_item_detail(item, events)
 	local lines = format_item_preview(item)
 	local ask = normalize_ask(item.question, events)
+	local atts = extract_attachments(item, events)
+	local att_line_map = {}
 
 	-- Show active question/decisions first so the user immediately sees what needs a decision
 	if ask then
 		table.insert(lines, "")
-		table.insert(lines, "## Needs Your Decision (press `a` to answer)")
+		table.insert(lines, "## ❓ Needs Your Decision (press `a` to answer)")
 		if type(ask.context) == "string" and ask.context ~= "" then
 			table.insert(lines, "")
 			append_multiline(lines, ask.context)
@@ -164,6 +646,18 @@ local function format_item_detail(item, events)
 					append_multiline(lines, string.format("   - %s%s%s", opt.label or "", detail, rec))
 				end
 			end
+		end
+	end
+
+	if #atts > 0 then
+		table.insert(lines, "")
+		table.insert(lines, "## 📎 Attachments (press `<CR>` on a line to open in new tab · `o` picker · `b` browser)")
+		for _, a in ipairs(atts) do
+			local suffix = a.url and (" — `" .. a.url .. "`") or (a.path and (" — `" .. a.path .. "`") or "")
+			local label = (a.title or "attachment"):gsub("[\r\n]+", " ")
+			local tag = a.kind == "mr" and ("`" .. (a.ref or "MR") .. "` ") or ""
+			table.insert(lines, string.format("- %s %s**%s**%s", a.icon, tag, label, suffix))
+			att_line_map[#lines] = a
 		end
 	end
 
@@ -200,7 +694,7 @@ local function format_item_detail(item, events)
 			end
 		end
 	end
-	return lines, ask
+	return lines, ask, atts, att_line_map
 end
 
 local function answer_item(item, ask, opts)
@@ -307,14 +801,47 @@ function M.open_item_detail(item_number, bot_name, opts)
 		end
 		item._botName = bot_name or (item.owner and item.owner.name)
 		local events = res and res.events or {}
-		local lines, ask = format_item_detail(item, events)
+		local lines, ask, atts, att_line_map = format_item_detail(item, events)
 
-		local buf, _, close = cli.open_float({
+		local buf, win, close = cli.open_float({
 			lines = lines,
-			title = string.format("%s · Item #%d [%s]", item._botName or "Bot", item.number, item.status or ""),
-			footer = "a: answer · r: open chat · O: Orca GUI · q: close",
+			title = string.format("📋 %s · Item #%d [%s]", item._botName or "Bot", item.number, item.status or ""),
+			footer = "a: answer · <CR>/o: open MR/doc · b: browser · r: chat · O: Orca GUI · q: close",
 			ft = "markdown",
 		})
+
+		vim.keymap.set("n", "<CR>", function()
+			local row = vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_cursor(win)[1] or 1
+			local hovered = att_line_map[row]
+			if hovered then
+				close()
+				open_attachment(hovered)
+			elseif #atts > 0 then
+				close()
+				pick_attachments(item, events)
+			end
+		end, { buffer = buf, nowait = true, silent = true })
+
+		vim.keymap.set("n", "o", function()
+			close()
+			pick_attachments(item, events)
+		end, { buffer = buf, nowait = true, silent = true })
+
+		vim.keymap.set("n", "b", function()
+			local row = vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_cursor(win)[1] or 1
+			local hovered = att_line_map[row]
+			if hovered and hovered.url then
+				vim.ui.open(hovered.url)
+				return
+			end
+			for _, a in ipairs(atts) do
+				if a.url then
+					vim.ui.open(a.url)
+					return
+				end
+			end
+			cli.notify("No MR or web URL attached to item #" .. tostring(item.number), vim.log.levels.INFO)
+		end, { buffer = buf, nowait = true, silent = true })
 
 		-- Keep detail float open while answering so user can read context & option details
 		vim.keymap.set("n", "a", function()
@@ -600,6 +1127,10 @@ function M.pick_items(opts)
 	end, { force = force })
 end
 
+M.parse_mr_url = parse_mr_url
+M.extract_attachments = extract_attachments
+M.open_attachment = open_attachment
+M.pick_attachments = pick_attachments
 M.fetch_items_for_bots = fetch_items_for_bots
 M.show_items_picker = show_items_picker
 

@@ -334,7 +334,9 @@ local function open_help_float(tab_id)
 	local per_tab = {
 		items = {
 			"## Items View",
-			"- `<CR>` — Inspect item detail, questions & linked reports (`a` answers while keeping context open)",
+			"- `<CR>` — Inspect item detail, questions & attachments (`a` answers, `<CR>`/`o` opens MR or doc in new tab)",
+			"- `o` — Quickly open attached MR, markdown doc, or worker report in a new Neovim tab",
+			"- `b` — Open attached MR / URL in browser",
 			"- `O` — Focus this item's bot chat in Orca GUI",
 			"- `n` — Toggle `needs-you` filter",
 		},
@@ -1281,7 +1283,36 @@ function M.open(opts)
 						if bot_tag ~= "" then
 							table.insert(segs, { #prefix, #prefix + #bot_tag, "Special" })
 						end
-						add_line(text, segs, { kind = "item", item = it, bot_name = bname })
+						local atts = items_mod.extract_attachments(it)
+						local mr_refs, doc_count, report_count = {}, 0, 0
+						for _, a in ipairs(atts) do
+							if a.kind == "mr" then
+								table.insert(mr_refs, a.ref or "MR")
+							elseif a.kind == "file" then
+								doc_count = doc_count + 1
+							elseif a.kind == "report" then
+								report_count = report_count + 1
+							end
+						end
+						if #mr_refs > 0 then
+							local pill = "  🔀 " .. (#mr_refs <= 2 and table.concat(mr_refs, ",") or tostring(#mr_refs))
+							local ps = #text
+							text = text .. pill
+							table.insert(segs, { ps, #text, "DiagnosticInfo" })
+						end
+						if doc_count > 0 then
+							local pill = "  📝 " .. tostring(doc_count)
+							local ps = #text
+							text = text .. pill
+							table.insert(segs, { ps, #text, "Special" })
+						end
+						if report_count > 0 then
+							local pill = "  📋 " .. tostring(report_count)
+							local ps = #text
+							text = text .. pill
+							table.insert(segs, { ps, #text, "Comment" })
+						end
+						add_line(text, segs, { kind = "item", item = it, bot_name = bname, attachments = atts })
 					end
 				end
 				if shown == 0 then
@@ -2872,10 +2903,19 @@ function M.open(opts)
 	vim.keymap.set("x", "<CR>", quote_chat_selection, map_opts)
 	vim.keymap.set("x", "r", quote_chat_selection, map_opts)
 
+	vim.keymap.set("n", "o", function()
+		local entry = current_row_entry()
+		if entry and entry.kind == "item" then
+			items_mod.pick_attachments(entry.item)
+		end
+	end, map_opts)
+
 	vim.keymap.set("n", "b", function()
 		local entry = current_row_entry()
 		if entry and entry.kind == "mr" and entry.mr.web_url ~= "" then
 			vim.ui.open(entry.mr.web_url)
+		elseif entry and entry.kind == "item" then
+			items_mod.pick_attachments(entry.item, nil, { only_kind = "mr", browser = true })
 		elseif entry and entry.kind == "file" then
 			files_mod.open_file(entry.file, { mode = "external" })
 		end

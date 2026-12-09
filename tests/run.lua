@@ -1731,6 +1731,68 @@ test("chat.format_quote_lines formats multi-line selections and cli.clamp_scroll
 	vim.api.nvim_buf_delete(buf, { force = true })
 end)
 
+test("items extracts attached MRs, markdown docs, and worker reports and opens them in a new tab", function()
+	local gl = items_mod.parse_mr_url("https://gitlab.example.com/team/sub/service-api/-/merge_requests/412#note_1")
+	eq(gl.forge, "gitlab")
+	eq(gl.repo, "service-api")
+	eq(gl.repo_path, "gitlab.example.com/team/sub/service-api")
+	eq(gl.number, 412)
+	eq(gl.ref_label, "!412")
+
+	local gh = items_mod.parse_mr_url("https://github.com/acme/web/pull/99")
+	eq(gh.forge, "github")
+	eq(gh.repo, "web")
+	eq(gh.number, 99)
+	eq(gh.ref_label, "#99")
+	eq(items_mod.parse_mr_url("https://example.com/docs"), nil)
+
+	local dir = make_tmp_dir("item_att")
+	local md_path = dir .. "/design.md"
+	vim.fn.writefile({ "# Design Doc", "", "Details here." }, md_path)
+
+	local item = {
+		number = 77,
+		title = "Ship feature",
+		links = {
+			{ kind = "url", ref = "https://gitlab.example.com/team/service-api/-/merge_requests/412" },
+			{ kind = "url", ref = "https://example.com/runbook", title = "Runbook" },
+			{
+				kind = "dispatch",
+				ref = "ctx_abc",
+				state = "done",
+				agent = "claude",
+				report = { subject = "Migration report", body = "## Summary\nAll checks passed." },
+			},
+			{ kind = "file", path = md_path },
+		},
+	}
+
+	local atts = items_mod.extract_attachments(item)
+	eq(#atts, 4)
+	eq(atts[1].kind, "mr")
+	eq(atts[1].ref, "!412")
+	eq(atts[2].kind, "file")
+	eq(atts[2].path, md_path)
+	eq(atts[3].kind, "report")
+	eq(atts[3].title, "Migration report")
+	eq(atts[4].kind, "url")
+
+	-- Opening a worker report opens a markdown buffer in a new tab
+	local before_tabs = #vim.api.nvim_list_tabpages()
+	items_mod.open_attachment(atts[3])
+	eq(#vim.api.nvim_list_tabpages(), before_tabs + 1)
+	local rep_text = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
+	contains(rep_text, "Migration report")
+	contains(rep_text, "All checks passed.")
+	vim.cmd.tabclose()
+
+	-- Opening a markdown file opens it in a new tab
+	items_mod.open_attachment(atts[2])
+	eq(#vim.api.nvim_list_tabpages(), before_tabs + 1)
+	eq(cli.normalize_path(vim.api.nvim_buf_get_name(0)), cli.normalize_path(md_path))
+	vim.cmd.tabclose()
+end)
+
 -- Cleanup temp directories
 for _, d in ipairs(tmp_dirs) do
 	vim.fn.delete(d, "rf")

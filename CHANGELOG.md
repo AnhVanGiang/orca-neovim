@@ -2,6 +2,7 @@
 
 ## Unreleased
 ### Added
+- **Bot item MR, Markdown & worker report viewer:** Surfaced attached MRs (`🔀 !N`), Markdown docs (`📝`), and worker reports (`📋`) directly as inline pills on `:Orca` Tab `1 📋 Items` and inside item details. Press `o` (from Items or detail) or `<CR>` on any attachment line to open MRs (live `glab`/`gh` summary + `d` unified diff split + `b` browser), Markdown files, or worker reports cleanly in a new Neovim tab.
 - **Visual quote-reply (`v`/`V` + `<CR>` or `r`) & scroll-bottom clamping:** Visually selecting any lines in docked Workspace Chat or `:Orca` Tab `3 Chat` and pressing `<CR>` (or `r`) automatically quotes them (`> ...`) into the inline reply box ready to type. Added wrap-aware `cli.clamp_scroll_bottom` so `zz`/`zt`/`<C-e>` never overscrolls past the bottom of chat transcripts into empty space.
 - **Lively icons across chat, hub & sidebars:** Replaced plain `Bot / Agent` headers with per-agent icons (`🪐 Antigravity`, `✨ Claude`, `⚡ Codex`, `✦ Gemini`, `🤖` fallback, `👤 You`, `🔧 Tools`, `❓`/`💬` prompts) and added crisp icons across `🐋 Orca` headers, the 6 hub tabs (`📋`, `🔀`, `💬`, `🤖`, `🧠`, `📄`), sidebar sections (`📌`, `🤖`, `🌿`, `💤`), and `:OrcaTabs`.
 - **2-pane `:Orca` hub & persistent 3-pane worktree tabs:** Added Orca-GUI-modeled left Bots & Workspaces sidebar (`lua/orca/tree.lua`, `lua/orca/sidebar.lua`) with hierarchical status rollup, active vs. collapsed `SLEEPING` workspaces, `S`/`<C-b>`/`<leader>oS`/`:OrcaSidebar` toggle, and `W` workspaces-section fold memory.
