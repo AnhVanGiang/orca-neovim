@@ -5,6 +5,17 @@ Neovim integration for [Orca ADE](https://orca.dev) in one repository:
 1. **Orca desktop plugin** (`orca-plugin.json` + `src/worker.ts` + `src/panel.tsx`) — one-hotkey (`Cmd+Opt+V`) persistent, socket-backed Neovim per Orca program tree (`--listen`), automatic RPC worktree switching from child worktrees, cross-tree sidebar switcher (`Cmd+Opt+Shift+V`), status bar indicator, and quick jump back to agent terminals (`Cmd+Opt+T`).
 2. **Neovim plugin** (`lua/orca/`) — a `kubectl.nvim`-style sticky-tab `:Orca` hub plus `Snacks.picker` workflows for nested worktree trees, bot items & multiple-choice questions, open GitLab MRs / GitHub PRs (`diffview.nvim` + `lazygit`), live-streaming bot/agent chat, agent-touched files with `+N -M` diff stats, extmark-anchored batched code-review annotations (including `DiffviewOpen`), inline `path:line` reference drops, and bot Soul/Memory/Automations/Tools.
 
+## Interface Preview
+
+### Orca Desktop Plugin & Cross-Tree Switcher (`Cmd+Opt+Shift+V`)
+![Orca Neovim sidebar switcher and status bar](docs/assets/orca-sidebar.png)
+
+### Sticky-Winbar `:Orca` Hub (Items & Nested Worktrees)
+![Neovim :Orca sticky-winbar tabbed hub](docs/assets/orca-hub.png)
+
+### Batched Code-Review Annotations (`:OrcaComment` / `:OrcaComments` / `:OrcaCommentsSend`)
+![Batched extmark code-review annotations and grouped payload](docs/assets/orca-comments.png)
+
 ## Install
 
 ### 1. Orca plugin
