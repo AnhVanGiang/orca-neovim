@@ -857,6 +857,14 @@ test("tree builds Orca GUI hierarchy with status rollup and live push overlays",
 			sidebarStatus = "inactive",
 			lastActivityAt = 80,
 		},
+		{
+			worktreeId = "wt-sleeping",
+			workspaceKind = "git",
+			repo = "acme-legacy",
+			displayName = "old-branch",
+			sidebarStatus = "inactive",
+			lastActivityAt = 10,
+		},
 	}
 
 	-- Live event pushes wt-standalone agent into `blocked` (needs-you)
@@ -889,6 +897,8 @@ test("tree builds Orca GUI hierarchy with status rollup and live push overlays",
 	ok(vim.tbl_contains(ids, "sec:pinned"), "expected PINNED section")
 	ok(vim.tbl_contains(ids, "sec:bots"), "expected BOTS section")
 	ok(vim.tbl_contains(ids, "sec:workspaces"), "expected WORKSPACES section")
+	ok(vim.tbl_contains(ids, "sec:sleeping"), "expected collapsed SLEEPING section for inactive workspaces")
+	ok(not vim.tbl_contains(ids, "wt:wt-sleeping"), "sleeping workspace must stay collapsed by default")
 	ok(vim.tbl_contains(ids, "wt:wt-alpha-child"), "bot child expands under active working bot")
 	ok(not vim.tbl_contains(ids, "repo:acme-api"), "bot child repo must not duplicate under WORKSPACES")
 

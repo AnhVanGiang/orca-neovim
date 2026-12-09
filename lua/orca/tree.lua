@@ -5,15 +5,17 @@ local M = {}
 M.STATUS_RANK = {
 	idle = 0,
 	done = 1,
-	unread = 2,
-	working = 3,
-	needs_you = 4,
+	active = 2,
+	unread = 3,
+	working = 4,
+	needs_you = 5,
 }
 
 M.STATUS_STYLE = {
 	needs_you = { glyph = "!", hl = "OrcaTreeNeedsYou" },
 	working = { glyph = "●", hl = "OrcaTreeWorking" },
 	unread = { glyph = "•", hl = "OrcaTreeUnread" },
+	active = { glyph = "○", hl = "OrcaTreeDone" },
 	done = { glyph = "✓", hl = "OrcaTreeDone" },
 	idle = { glyph = "·", hl = "Comment" },
 }
@@ -51,7 +53,7 @@ end
 
 local normalize_agent_state = M.normalize_agent_state
 
-local function make_status(needs, working, unread, recently_done, active_tool)
+local function make_status(needs, working, unread, active, recently_done, active_tool)
 	local state = "idle"
 	if needs > 0 then
 		state = "needs_you"
@@ -59,6 +61,8 @@ local function make_status(needs, working, unread, recently_done, active_tool)
 		state = "working"
 	elseif unread then
 		state = "unread"
+	elseif active then
+		state = "active"
 	elseif recently_done then
 		state = "done"
 	end
@@ -68,6 +72,7 @@ local function make_status(needs, working, unread, recently_done, active_tool)
 		needs = needs,
 		working = working,
 		unread = unread == true,
+		active = active == true,
 		active_tool = active_tool,
 	}
 end
@@ -233,7 +238,14 @@ function M.evaluate_worktree_status(wt, live_agents, bot_needs_count)
 
 	local needs = needs_agents + (tonumber(bot_needs_count) or 0)
 	local unread = wt.unread == true
-	return make_status(needs, working, unread, recently_done, active_tool)
+	local is_awake = wt.sidebarStatus == "active"
+		or wt.status == "active"
+		or wt.sidebarStatus == "working"
+		or wt.status == "working"
+		or (tonumber(wt.liveTerminalCount) or 0) > 0
+		or wt.hasAttachedPty == true
+		or wt.isActive == true
+	return make_status(needs, working, unread, is_awake, recently_done, active_tool)
 end
 
 --- Roll up status from a node's own status and its child statuses (highest priority wins).
@@ -241,6 +253,7 @@ function M.rollup_status(own, child_statuses)
 	local needs = own and own.needs or 0
 	local working = own and own.working or 0
 	local unread = own and own.unread == true or false
+	local active = own and own.active == true or false
 	local recently_done = own and own.state == "done" or false
 	local active_tool = own and own.active_tool or nil
 
@@ -250,6 +263,9 @@ function M.rollup_status(own, child_statuses)
 		if cs.unread then
 			unread = true
 		end
+		if cs.active then
+			active = true
+		end
 		if cs.state == "done" then
 			recently_done = true
 		end
@@ -258,7 +274,7 @@ function M.rollup_status(own, child_statuses)
 		end
 	end
 
-	return make_status(needs, working, unread, recently_done, active_tool)
+	return make_status(needs, working, unread, active, recently_done, active_tool)
 end
 
 function M.status_style(status)
@@ -293,9 +309,17 @@ local function wt_display_name(wt)
 	return cli.wt_id(wt)
 end
 
+local GENERIC_BRANCH_NAMES = {
+	main = true,
+	master = true,
+	develop = true,
+	dev = true,
+	trunk = true,
+}
+
 local function pinned_display_name(wt)
 	local name = wt_display_name(wt)
-	if not is_bot_root(wt) then
+	if not is_bot_root(wt) and GENERIC_BRANCH_NAMES[name:lower()] then
 		local repo = cli.repo_label(wt)
 		if repo ~= "" and repo ~= name then
 			return repo .. "/" .. name
@@ -315,6 +339,9 @@ local function sort_by_priority(a, b, status_of)
 	end
 	if (sa.unread == true) ~= (sb.unread == true) then
 		return sa.unread == true
+	end
+	if (sa.active == true) ~= (sb.active == true) then
+		return sa.active == true
 	end
 	local act_a = a.lastActivityAt or 0
 	local act_b = b.lastActivityAt or 0
@@ -485,7 +512,7 @@ function M.build_rows(all_wts, opts)
 		end
 	end
 	local global_status = M.rollup_status(
-		make_status(extra_needs, 0, false, false, nil),
+		make_status(extra_needs, 0, false, false, false, nil),
 		{ bots_section_status, ws_section_status }
 	)
 
@@ -636,12 +663,12 @@ function M.build_rows(all_wts, opts)
 		end
 	end
 
-	-- 4. WORKSPACES section (grouped by repo)
+	-- 4. WORKSPACES section (active/awake repos expanded right at the top, sleeping repos tucked in a collapsible SLEEPING section)
 	if #repo_order > 0 then
 		local repo_status = {}
 		local repo_has_current = {}
 		local repo_all_wts = {}
-		local total_standalone_wts = 0
+		local repo_last_activity = {}
 
 		local function collect_subtree_wts(wt, out, seen)
 			local id = cli.wt_id(wt)
@@ -655,66 +682,101 @@ function M.build_rows(all_wts, opts)
 			end
 		end
 
+		local function is_awake_wt(wt)
+			local st = get_rolled(wt)
+			if st.state == "needs_you" or st.state == "working" or st.state == "unread" or st.state == "active" then
+				return true
+			end
+			if wt.isPinned == true then
+				return true
+			end
+			return subtree_contains(cli.wt_id(wt), current_wt_id)
+		end
+
+		local active_repos = {}
+		local sleeping_repos = {}
+		local active_ws_count = 0
+		local sleeping_ws_count = 0
+		local active_stats = {}
+		local sleeping_stats = {}
+
 		for _, rname in ipairs(repo_order) do
 			local stats = {}
 			local flat = {}
 			local seen = {}
 			local has_cur = false
+			local max_act = 0
+			local awake_roots = {}
+			local sleep_roots = {}
 			for _, rwt in ipairs(repo_groups[rname]) do
 				table.insert(stats, get_rolled(rwt))
 				collect_subtree_wts(rwt, flat, seen)
 				if subtree_contains(cli.wt_id(rwt), current_wt_id) then
 					has_cur = true
 				end
+				max_act = math.max(max_act, rwt.lastActivityAt or 0)
+				if is_awake_wt(rwt) then
+					table.insert(awake_roots, rwt)
+				else
+					table.insert(sleep_roots, rwt)
+				end
 			end
 			repo_status[rname] = M.rollup_status(nil, stats)
 			repo_has_current[rname] = has_cur
 			repo_all_wts[rname] = flat
-			total_standalone_wts = total_standalone_wts + #flat
+			repo_last_activity[rname] = max_act
+			if #awake_roots > 0 then
+				table.insert(active_repos, { name = rname, roots = awake_roots })
+				active_ws_count = active_ws_count + #awake_roots
+				for _, aw in ipairs(awake_roots) do
+					table.insert(active_stats, get_rolled(aw))
+				end
+			end
+			if #sleep_roots > 0 then
+				table.insert(sleeping_repos, { name = rname, roots = sleep_roots })
+				sleeping_ws_count = sleeping_ws_count + #sleep_roots
+				for _, sw in ipairs(sleep_roots) do
+					table.insert(sleeping_stats, get_rolled(sw))
+				end
+			end
 		end
 
-		table.sort(repo_order, function(a, b)
-			local sa = repo_status[a]
-			local sb = repo_status[b]
-			if (sa.needs or 0) ~= (sb.needs or 0) then
-				return (sa.needs or 0) > (sb.needs or 0)
-			end
-			if (sa.working or 0) ~= (sb.working or 0) then
-				return (sa.working or 0) > (sb.working or 0)
-			end
-			if (sa.unread == true) ~= (sb.unread == true) then
-				return sa.unread == true
-			end
-			if repo_has_current[a] ~= repo_has_current[b] then
-				return repo_has_current[a]
-			end
-			return a:lower() < b:lower()
-		end)
+		local function sort_repo_entries(list)
+			table.sort(list, function(a, b)
+				local sa = repo_status[a.name]
+				local sb = repo_status[b.name]
+				if (sa.needs or 0) ~= (sb.needs or 0) then
+					return (sa.needs or 0) > (sb.needs or 0)
+				end
+				if (sa.working or 0) ~= (sb.working or 0) then
+					return (sa.working or 0) > (sb.working or 0)
+				end
+				if (sa.unread == true) ~= (sb.unread == true) then
+					return sa.unread == true
+				end
+				if (sa.active == true) ~= (sb.active == true) then
+					return sa.active == true
+				end
+				if repo_has_current[a.name] ~= repo_has_current[b.name] then
+					return repo_has_current[a.name]
+				end
+				if (repo_last_activity[a.name] or 0) ~= (repo_last_activity[b.name] or 0) then
+					return (repo_last_activity[a.name] or 0) > (repo_last_activity[b.name] or 0)
+				end
+				return a.name:lower() < b.name:lower()
+			end)
+		end
 
-		local sec_id = "sec:workspaces"
-		local sec_col = is_collapsed(sec_id, false)
-		table.insert(rows, {
-			id = sec_id,
-			kind = "section",
-			label = string.format("WORKSPACES (%d)", total_standalone_wts),
-			depth = 0,
-			prefix = "",
-			has_children = true,
-			collapsed = sec_col,
-			status = ws_section_status,
-		})
-		if not sec_col then
-			for _, rname in ipairs(repo_order) do
-				local row_id = "repo:" .. rname
+		sort_repo_entries(active_repos)
+		sort_repo_entries(sleeping_repos)
+
+		local function emit_repo_list(entries, sec_id, default_repo_collapsed, row_id_prefix)
+			for _, entry in ipairs(entries) do
+				local rname = entry.name
+				local rwts = entry.roots
+				local row_id = row_id_prefix .. rname
 				local rst = repo_status[rname]
-				local rwts = repo_groups[rname]
-				local default_col = not (
-					#repo_order <= 4
-					or repo_has_current[rname]
-					or rst.state == "needs_you"
-					or rst.state == "working"
-				)
-				local col = is_collapsed(row_id, default_col)
+				local col = is_collapsed(row_id, default_repo_collapsed)
 				table.insert(rows, {
 					id = row_id,
 					kind = "repo",
@@ -767,6 +829,42 @@ function M.build_rows(all_wts, opts)
 						end
 					end
 				end
+			end
+		end
+
+		if #active_repos > 0 then
+			local sec_id = "sec:workspaces"
+			local sec_col = is_collapsed(sec_id, false)
+			table.insert(rows, {
+				id = sec_id,
+				kind = "section",
+				label = string.format("WORKSPACES (%d)", active_ws_count),
+				depth = 0,
+				prefix = "",
+				has_children = true,
+				collapsed = sec_col,
+				status = M.rollup_status(nil, active_stats),
+			})
+			if not sec_col then
+				emit_repo_list(active_repos, sec_id, false, "repo:")
+			end
+		end
+
+		if #sleeping_repos > 0 then
+			local sec_id = "sec:sleeping"
+			local sec_col = is_collapsed(sec_id, #active_repos > 0)
+			table.insert(rows, {
+				id = sec_id,
+				kind = "section",
+				label = string.format("SLEEPING (%d)", sleeping_ws_count),
+				depth = 0,
+				prefix = "",
+				has_children = true,
+				collapsed = sec_col,
+				status = M.rollup_status(nil, sleeping_stats),
+			})
+			if not sec_col then
+				emit_repo_list(sleeping_repos, sec_id, #sleeping_repos > 4, "sleep-repo:")
 			end
 		end
 	end
