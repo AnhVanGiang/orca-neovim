@@ -4,9 +4,11 @@ import { existsSync, unlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
+import type { NvimSessionItem, NvimSessionsSnapshot } from './protocol'
 
 const STORAGE_KEY = 'nvimTerminals'
 const STATUS_BAR_ID = 'nvim'
+const PANEL_ID = 'switcher'
 const ORCA_BIN_FALLBACK = '/Applications/Orca.app/Contents/Resources/bin/orca'
 const NVIM_BIN_FALLBACK = '/opt/homebrew/bin/nvim'
 
@@ -46,6 +48,7 @@ export type RuntimeDeps = {
   rpcOpenPath: (socketPath: string, targetPath: string) => Promise<boolean>
   cleanupStaleSocket: (socketPath: string) => void
   socketExists: (socketPath: string) => boolean
+  openPanel: (panelId: string) => Promise<boolean>
 }
 
 function normalizeMap(raw: unknown): TerminalMap {
@@ -189,12 +192,36 @@ const defaultDeps: RuntimeDeps = {
 
   socketExists(socketPath: string): boolean {
     return existsSync(socketPath)
+  },
+
+  async openPanel(panelId: string): Promise<boolean> {
+    try {
+      const orcaBin = resolveBin('orca', ORCA_BIN_FALLBACK)
+      let pluginKey = 'local.neovim'
+      try {
+        const listOut = await execFileAsync(orcaBin, ['plugin', 'list', '--json'], 2000)
+        const parsed = JSON.parse(listOut) as {
+          result?: { plugins?: { pluginKey?: string; enabled?: boolean }[] }
+        }
+        const match = parsed.result?.plugins?.find(
+          (p) => typeof p.pluginKey === 'string' && p.pluginKey.endsWith('.neovim') && p.enabled !== false
+        )
+        if (match?.pluginKey) pluginKey = match.pluginKey
+      } catch {
+        // Fallback to local.neovim
+      }
+      await execFileAsync(orcaBin, ['plugin', 'open', pluginKey, '--panel', panelId, '--json'], 2500)
+      return true
+    } catch {
+      return false
+    }
   }
 }
 
 export function createWorker(deps: RuntimeDeps = defaultDeps) {
   return function activate(orca: OrcaWorkerApi): void {
     const autoOpening = new Set<string>()
+    let panelSeen = false
 
     async function readConfig(): Promise<PluginConfig> {
       const [rawCommand, rawTitle, rawSinglePerTree, rawAutoOpen] = await Promise.all([
@@ -249,14 +276,14 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
 
     async function getWorkspaceTerminals(
       workspaceId: string,
-      fallbackContext: NonNullable<WorkspaceContext>
+      fallbackContext: WorkspaceContext
     ): Promise<readonly TerminalEntry[]> {
-      if (workspaceId === fallbackContext.workspaceId) {
+      if (fallbackContext && workspaceId === fallbackContext.workspaceId) {
         return fallbackContext.terminals
       }
       try {
         const res = await orca.host.call('terminal.list', { workspaceId })
-        return res.terminals
+        return res?.terminals ?? []
       } catch {
         return []
       }
@@ -295,23 +322,91 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
       return { terminalId: created.terminalId, created: true, socketPath }
     }
 
-    orca.commands.register('open', async () => {
-      const context = await orca.host.call('workspace.readContext')
-      if (!context?.workspaceId) return 'No active workspace'
+    async function collectNvimSessions(config: PluginConfig): Promise<NvimSessionsSnapshot> {
+      const [context, listRes, map] = await Promise.all([
+        orca.host.call('workspace.readContext').catch(() => null),
+        orca.host.call('workspace.list', { includeStatus: true }).catch(() => ({ workspaces: [], truncated: false })),
+        readMap()
+      ])
+      const activeId = context?.workspaceId ?? null
+      const workspaces = Array.isArray(listRes?.workspaces) ? listRes.workspaces : []
 
-      const config = await readConfig()
-      const activeId = context.workspaceId
+      const sessions: NvimSessionItem[] = await Promise.all(
+        workspaces.map(async (ws) => {
+          const remembered = map[ws.id]
+          const shouldCheckTerms =
+            ws.id === activeId ||
+            Boolean(remembered) ||
+            (ws.status?.terminalCount ?? 0) > 0 ||
+            deps.socketExists(socketPathFor(ws.id))
+          const terminals = shouldCheckTerms ? await getWorkspaceTerminals(ws.id, context) : []
+          const existing = findNvimTerminal(terminals, remembered, config.tabTitle)
+          return {
+            workspaceId: ws.id,
+            name: ws.name || ws.id,
+            project: ws.project || (ws.kind === 'folder' ? 'Bot / Folder' : 'Workspace'),
+            branch: ws.branch ? ws.branch.replace(/^refs\/heads\//, '') : '',
+            kind: ws.kind,
+            terminalId: existing?.id ?? null,
+            terminalTitle: existing?.title ?? null,
+            running: existing !== null,
+            socketActive: deps.socketExists(socketPathFor(ws.id)),
+            isCurrent: ws.id === activeId,
+            lastActivityAt: ws.status?.lastActivityAt ?? null
+          }
+        })
+      )
+
+      sessions.sort((a, b) => {
+        if (a.running !== b.running) return a.running ? -1 : 1
+        if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1
+        const actA = a.lastActivityAt ?? 0
+        const actB = b.lastActivityAt ?? 0
+        if (actA !== actB) return actB - actA
+        return a.name.localeCompare(b.name)
+      })
+
+      return { activeWorkspaceId: activeId, sessions }
+    }
+
+    async function broadcastSessions(config: PluginConfig): Promise<void> {
+      if (!panelSeen) return
+      try {
+        const snapshot = await collectNvimSessions(config)
+        orca.panels.post('nvim.changed', snapshot)
+      } catch {
+        // Ignore broadcast errors when no panel or host method unavailable
+      }
+    }
+
+    async function openForWorkspace(
+      targetWorkspaceId: string,
+      context: WorkspaceContext,
+      config: PluginConfig,
+      explicitTerminalId?: string | null
+    ): Promise<string> {
+      if (explicitTerminalId) {
+        await saveTerminalId(targetWorkspaceId, explicitTerminalId)
+        await orca.host.call('terminal.focus', { terminalId: explicitTerminalId })
+        if (context?.workspaceId === targetWorkspaceId) {
+          await syncStatusBar(context, true, config.tabTitle)
+        }
+        return `Focused ${config.tabTitle}`
+      }
+
       const resolved = config.singlePerTree
-        ? await deps.resolveTree(activeId)
-        : { rootId: activeId, targetPath: null }
+        ? await deps.resolveTree(targetWorkspaceId)
+        : { rootId: targetWorkspaceId, targetPath: null }
       const hostId = resolved.rootId
       const terminals = await getWorkspaceTerminals(hostId, context)
 
       const { terminalId, created, socketPath } = await ensureNvimTerminal(hostId, terminals, config)
       await orca.host.call('terminal.focus', { terminalId })
-      await syncStatusBar(context, true, config.tabTitle)
+      if (context && context.workspaceId === targetWorkspaceId) {
+        await syncStatusBar(context, true, config.tabTitle)
+      }
 
-      if (hostId !== activeId && resolved.targetPath) {
+      if (hostId !== targetWorkspaceId && resolved.targetPath) {
         if (created) {
           void waitAndRpcOpen(socketPath, resolved.targetPath)
         } else {
@@ -320,6 +415,75 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
       }
 
       return created ? `Opened ${config.tabTitle}` : `Focused ${config.tabTitle}`
+    }
+
+    async function restartForWorkspace(
+      targetWorkspaceId: string,
+      context: WorkspaceContext,
+      config: PluginConfig
+    ): Promise<string> {
+      const resolved = config.singlePerTree
+        ? await deps.resolveTree(targetWorkspaceId)
+        : { rootId: targetWorkspaceId, targetPath: null }
+      const hostId = resolved.rootId
+      const terminals = await getWorkspaceTerminals(hostId, context)
+
+      const map = await readMap()
+      const existing = findNvimTerminal(terminals, map[hostId], config.tabTitle)
+      if (existing) {
+        await orca.host.call('terminal.close', { terminalId: existing.id })
+      }
+      await clearTerminalId(hostId)
+
+      const socketPath = socketPathFor(hostId)
+      deps.cleanupStaleSocket(socketPath)
+      const created = await orca.host.call('terminal.create', {
+        workspaceId: hostId,
+        title: config.tabTitle,
+        command: buildLaunchCommand(config.command, socketPath)
+      })
+      await saveTerminalId(hostId, created.terminalId)
+      await orca.host.call('terminal.focus', { terminalId: created.terminalId })
+      if (context && context.workspaceId === targetWorkspaceId) {
+        await syncStatusBar(context, true, config.tabTitle)
+      }
+      return `Restarted ${config.tabTitle}`
+    }
+
+    // Panel request handlers
+    orca.panels.handle('nvim.list', async () => {
+      panelSeen = true
+      const config = await readConfig()
+      return collectNvimSessions(config)
+    })
+
+    orca.panels.handle('nvim.focus', async (input) => {
+      panelSeen = true
+      const config = await readConfig()
+      const context = await orca.host.call('workspace.readContext').catch(() => null)
+      const message = await openForWorkspace(input.workspaceId, context, config, input.terminalId)
+      await broadcastSessions(config)
+      return { ok: true, message }
+    })
+
+    orca.panels.handle('nvim.restart', async (input) => {
+      panelSeen = true
+      const config = await readConfig()
+      const context = await orca.host.call('workspace.readContext').catch(() => null)
+      const message = await restartForWorkspace(input.workspaceId, context, config)
+      await broadcastSessions(config)
+      return { ok: true, message }
+    })
+
+    // Commands
+    orca.commands.register('open', async () => {
+      const context = await orca.host.call('workspace.readContext')
+      if (!context?.workspaceId) return 'No active workspace'
+
+      const config = await readConfig()
+      const message = await openForWorkspace(context.workspaceId, context, config)
+      await broadcastSessions(config)
+      return message
     })
 
     orca.commands.register('focusOther', async () => {
@@ -341,37 +505,34 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
       if (!context?.workspaceId) return 'No active workspace'
 
       const config = await readConfig()
-      const activeId = context.workspaceId
-      const resolved = config.singlePerTree
-        ? await deps.resolveTree(activeId)
-        : { rootId: activeId, targetPath: null }
-      const hostId = resolved.rootId
-      const terminals = await getWorkspaceTerminals(hostId, context)
-
-      const map = await readMap()
-      const existing = findNvimTerminal(terminals, map[hostId], config.tabTitle)
-      if (existing) {
-        await orca.host.call('terminal.close', { terminalId: existing.id })
-      }
-      await clearTerminalId(hostId)
-
-      const socketPath = socketPathFor(hostId)
-      deps.cleanupStaleSocket(socketPath)
-      const created = await orca.host.call('terminal.create', {
-        workspaceId: hostId,
-        title: config.tabTitle,
-        command: buildLaunchCommand(config.command, socketPath)
-      })
-      await saveTerminalId(hostId, created.terminalId)
-      await orca.host.call('terminal.focus', { terminalId: created.terminalId })
-      await syncStatusBar(context, true, config.tabTitle)
-      return `Restarted ${config.tabTitle}`
+      const message = await restartForWorkspace(context.workspaceId, context, config)
+      await broadcastSessions(config)
+      return message
     })
 
+    orca.commands.register('openSwitcher', async () => {
+      const opened = await deps.openPanel(PANEL_ID)
+      return opened ? 'Opened Neovim switcher panel' : 'Open the Neovim panel in Orca right sidebar'
+    })
+
+    orca.commands.register('focusNextTree', async () => {
+      const config = await readConfig()
+      const snapshot = await collectNvimSessions(config)
+      const running = snapshot.sessions.filter((s) => s.running && s.terminalId)
+      if (running.length === 0) return 'No running Neovim instances across workspaces'
+      const next = running.find((s) => !s.isCurrent) ?? running[0]
+      if (!next?.terminalId) return 'No running Neovim instances across workspaces'
+      await orca.host.call('terminal.focus', { terminalId: next.terminalId })
+      await broadcastSessions(config)
+      return `Focused ${config.tabTitle} in ${next.name}`
+    })
+
+    // Events
     orca.events.on('workspace.changed', async ({ context }) => {
       const config = await readConfig()
       if (!context?.workspaceId) {
         await syncStatusBar(null, false, config.tabTitle)
+        await broadcastSessions(config)
         return
       }
       const workspaceId = context.workspaceId
@@ -381,6 +542,7 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
       if (existing) {
         await saveTerminalId(workspaceId, existing.id)
         await syncStatusBar(context, true, config.tabTitle)
+        await broadcastSessions(config)
         return
       }
 
@@ -400,6 +562,7 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
           })
           await saveTerminalId(workspaceId, created.terminalId)
           await syncStatusBar(context, true, config.tabTitle)
+          await broadcastSessions(config)
           return
         } catch (err) {
           orca.log(`autoOpen failed for ${workspaceId}: ${err instanceof Error ? err.message : String(err)}`)
@@ -409,6 +572,7 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
       }
 
       await syncStatusBar(context, false, config.tabTitle)
+      await broadcastSessions(config)
     })
 
     orca.events.on('workspace.removed', async ({ workspaceId, workspaceListId }) => {
@@ -418,6 +582,8 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
         await clearTerminalId(workspaceListId)
         deps.cleanupStaleSocket(socketPathFor(workspaceListId))
       }
+      const config = await readConfig()
+      await broadcastSessions(config)
     })
   }
 }

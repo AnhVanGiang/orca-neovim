@@ -3,8 +3,8 @@
   "manifestVersion": 2,
   "id": "neovim",
   "name": "Neovim",
-  "version": "0.2.0",
-  "description": "One-hotkey persistent Neovim per Orca program tree, with RPC socket worktree switching, status bar indicator, and fast switching back to agent terminals.",
+  "version": "0.3.0",
+  "description": "One-hotkey persistent Neovim per Orca program tree, with RPC socket worktree switching, cross-tree sidebar switcher, status bar indicator, and fast switching back to agent terminals.",
   "author": {
     "name": "AnhVanGiang"
   },
@@ -17,6 +17,15 @@
   "pluginApi": 1,
   "main": "src/worker.ts",
   "contributes": {
+    "panels": [
+      {
+        "id": "switcher",
+        "title": "Neovim",
+        "icon": "code",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
     "commands": [
       {
         "id": "open",
@@ -32,12 +41,27 @@
         "id": "restart",
         "title": "Neovim: Restart in workspace",
         "when": "workspace"
+      },
+      {
+        "id": "openSwitcher",
+        "title": "Neovim: Open cross-tree switcher panel",
+        "when": "workspace"
+      },
+      {
+        "id": "focusNextTree",
+        "title": "Neovim: Jump to next tree's Neovim",
+        "when": "workspace"
       }
     ],
     "keybindings": [
       {
         "command": "open",
         "key": "Mod+Alt+V",
+        "when": "workspace"
+      },
+      {
+        "command": "openSwitcher",
+        "key": "Mod+Alt+Shift+V",
         "when": "workspace"
       },
       {

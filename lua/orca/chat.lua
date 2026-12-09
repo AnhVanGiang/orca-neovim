@@ -715,5 +715,8 @@ function M.send_terminal_message(opts)
 end
 
 M.format_chat_entries = format_chat_entries
+M.list_agent_terminals = list_agent_terminals
+M.pick_terminal_target = pick_terminal_target
+M.pick_chat_target = pick_chat_target
 
 return M

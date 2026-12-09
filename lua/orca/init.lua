@@ -3,19 +3,51 @@ local chat = require("orca.chat")
 local items = require("orca.items")
 local mrs = require("orca.mrs")
 local files = require("orca.files")
+local comments = require("orca.comments")
 local hub = require("orca.hub")
 
-local M = {
-	config = {
-		hub = {
-			layout = "tab", -- "tab" | "float"
-		},
-		worktrees = {
-			open = "tab", -- "tab" (single nvim tab per worktree) | "orca_nvim" (separate nvim in Orca)
-			picker = "files", -- "files" | "explorer" | "none"
-		},
+local DEFAULT_CONFIG = {
+	hub = {
+		layout = "tab", -- "tab" | "float"
+	},
+	worktrees = {
+		open = "tab", -- "tab" (single nvim tab per worktree) | "orca_nvim" (separate nvim in Orca)
+		picker = "files", -- "files" | "explorer" | "none"
+	},
+	comments = {
+		sign_text = "◆",
+		max_snippet_lines = 3,
+		virt_max_len = 64,
+	},
+	keymaps = {
+		enabled = true,
+		prefix = "<leader>g", -- string | false (remap all bindings in one line; false disables)
+		hub = "O",
+		worktrees = "w",
+		worktrees_all = "W",
+		agents = "a",
+		items = "i",
+		message = "m",
+		message_pick = "M",
+		read = "r",
+		mrs = "p",
+		files = "c",
+		ref = "y",
+		paste = "Y",
+		open_file = "o",
+		diff_file = "D",
+		comment_add = "n",
+		comment_list = "N",
+		comment_send = "s",
 	},
 }
+
+local M = {
+	config = vim.deepcopy(DEFAULT_CONFIG),
+	comments = comments,
+}
+
+local registered_keymaps = {}
 
 local function is_nvim_terminal(term)
 	local title = type(term.title) == "string" and term.title:lower() or ""
@@ -593,6 +625,23 @@ function M.paste_to_terminal(opts)
 	chat.send_terminal_message(opts)
 end
 
+function M.add_comment(opts)
+	return comments.add(opts)
+end
+
+function M.list_comments()
+	comments.list()
+end
+
+function M.send_comments(opts)
+	comments.send(opts)
+end
+
+function M.clear_comments()
+	comments.clear()
+	cli.notify("Cleared review comment queue", vim.log.levels.INFO)
+end
+
 --- RPC entrypoint for orca-neovim plugin (`--remote-expr`): switch/open a worktree tab or file:line.
 function M.open_path(path, line, col)
 	if type(path) ~= "string" or path == "" then
@@ -663,9 +712,138 @@ function M.open_changed_files()
 	end)
 end
 
+local function clear_registered_keymaps()
+	for _, entry in ipairs(registered_keymaps) do
+		pcall(vim.keymap.del, entry.mode, entry.lhs)
+	end
+	registered_keymaps = {}
+end
+
+local function register_keymaps(km)
+	clear_registered_keymaps()
+	if type(km) ~= "table" or km.enabled == false then
+		return
+	end
+	local prefix = km.prefix
+	if type(prefix) ~= "string" or prefix == "" then
+		return
+	end
+
+	local function bind(mode, suffix, fn, desc)
+		if type(suffix) ~= "string" or suffix == "" then
+			return
+		end
+		local lhs = prefix .. suffix
+		vim.keymap.set(mode, lhs, fn, { silent = true, desc = desc })
+		if type(mode) == "table" then
+			for _, m in ipairs(mode) do
+				table.insert(registered_keymaps, { mode = m, lhs = lhs })
+			end
+		else
+			table.insert(registered_keymaps, { mode = mode, lhs = lhs })
+		end
+	end
+
+	bind("n", km.hub, function()
+		M.open_hub("items")
+	end, "Orca: Open tabbed hub (:Orca)")
+	bind("n", km.worktrees, function()
+		M.pick_worktrees({ scope = "tree" })
+	end, "Orca: Worktrees (this tree)")
+	bind("n", km.worktrees_all, function()
+		M.pick_worktrees({ scope = "all" })
+	end, "Orca: Worktrees (all)")
+	bind("n", km.agents, function()
+		M.pick_agents({ scope = "tree" })
+	end, "Orca: Agents (this tree)")
+	bind("n", km.items, function()
+		M.pick_items({ scope = "bot" })
+	end, "Orca: Bot items (needs-you & open)")
+	bind("n", km.message, function()
+		M.message_bot({ visual = false })
+	end, "Orca: Message tree bot (with file:line)")
+	bind("v", km.message, function()
+		M.message_bot({ visual = true })
+	end, "Orca: Message tree bot (with selection)")
+	bind("n", km.message_pick, function()
+		M.message_bot({ pick = true })
+	end, "Orca: Message any bot / chat")
+	bind("n", km.read, function()
+		M.read_bot()
+	end, "Orca: Read bot chat in float")
+	bind("n", km.mrs, function()
+		M.pick_mrs({ scope = "tree" })
+	end, "Orca: Open MRs/PRs (this tree)")
+	bind("n", km.files, function()
+		M.pick_touched_files({ scope = "current" })
+	end, "Orca: Touched/changed files (+N -M)")
+	bind("n", km.ref, function()
+		M.drop_reference({ visual = false })
+	end, "Orca: Drop file:line ref into terminal agent")
+	bind("v", km.ref, function()
+		M.drop_reference({ visual = true })
+	end, "Orca: Drop file:L1-L2 ref into terminal agent")
+	bind("n", km.paste, function()
+		M.paste_to_terminal({ visual = false, submit = false })
+	end, "Orca: Paste into terminal agent (no Enter)")
+	bind("v", km.paste, function()
+		M.paste_to_terminal({ visual = true, submit = false })
+	end, "Orca: Paste selection into terminal agent (no Enter)")
+	bind("n", km.open_file, function()
+		M.open_current_file()
+	end, "Orca: Open file at cursor in GUI")
+	bind("n", km.diff_file, function()
+		M.diff_current_file()
+	end, "Orca: Open file diff in GUI")
+	bind("n", km.comment_add, function()
+		M.add_comment({ visual = false })
+	end, "Orca: Add review comment on line")
+	bind("v", km.comment_add, function()
+		M.add_comment({ visual = true })
+	end, "Orca: Add review comment on selection")
+	bind("n", km.comment_list, function()
+		M.list_comments()
+	end, "Orca: List / edit / delete queued review comments")
+	bind("n", km.comment_send, function()
+		M.send_comments()
+	end, "Orca: Send batched review comments")
+end
+
 function M.setup(opts)
-	M.config = vim.tbl_deep_extend("force", M.config, opts or {})
-	local hub_subcommands = { "items", "worktrees", "mrs", "chat", "agents", "bot", "files", "message", "open", "diff" }
+	opts = opts or {}
+	local normalized = vim.deepcopy(opts)
+	if normalized.keymaps == false then
+		normalized.keymaps = { enabled = false, prefix = false }
+	end
+	if normalized.prefix ~= nil then
+		normalized.keymaps = type(normalized.keymaps) == "table" and normalized.keymaps or {}
+		if normalized.prefix == false or normalized.prefix == "" then
+			normalized.keymaps.enabled = false
+			normalized.keymaps.prefix = false
+		else
+			normalized.keymaps.enabled = true
+			normalized.keymaps.prefix = normalized.prefix
+		end
+		normalized.prefix = nil
+	end
+
+	M.config = vim.tbl_deep_extend("force", vim.deepcopy(DEFAULT_CONFIG), normalized)
+	comments.setup(M.config.comments)
+	register_keymaps(M.config.keymaps)
+
+	local hub_subcommands = {
+		"items",
+		"worktrees",
+		"mrs",
+		"chat",
+		"agents",
+		"bot",
+		"files",
+		"comments",
+		"message",
+		"open",
+		"diff",
+	}
 	vim.api.nvim_create_user_command("Orca", function(cmd_opts)
 		local sub = vim.trim(cmd_opts.args or ""):lower()
 		if sub == "" then
@@ -674,6 +852,8 @@ function M.setup(opts)
 			M.open_hub(sub)
 		elseif sub == "files" then
 			M.pick_touched_files({ scope = cmd_opts.bang and "tree" or "current" })
+		elseif sub == "comments" then
+			M.list_comments()
 		elseif sub == "message" then
 			M.message_bot({ pick = cmd_opts.bang })
 		elseif sub == "open" then
@@ -691,7 +871,7 @@ function M.setup(opts)
 				return vim.startswith(s, arg_lead)
 			end, hub_subcommands)
 		end,
-		desc = "Open unified Orca tabbed hub (:Orca [items|worktrees|mrs|chat|agents])",
+		desc = "Open unified Orca tabbed hub (:Orca [items|worktrees|mrs|chat|agents|bot|comments])",
 	})
 
 	vim.api.nvim_create_user_command("OrcaWorktrees", function(cmd_opts)
@@ -738,6 +918,40 @@ function M.setup(opts)
 	vim.api.nvim_create_user_command("OrcaFiles", function(cmd_opts)
 		M.pick_touched_files({ scope = cmd_opts.bang and "tree" or "current" })
 	end, { bang = true, desc = "Pick agent-touched/changed files with diff stats (! scans whole tree)" })
+
+	vim.api.nvim_create_user_command("OrcaComment", function(cmd_opts)
+		local add_opts = {}
+		if cmd_opts.range > 0 then
+			add_opts.start_line = cmd_opts.line1
+			add_opts.end_line = cmd_opts.line2
+		end
+		if type(cmd_opts.args) == "string" and vim.trim(cmd_opts.args) ~= "" then
+			add_opts.text = cmd_opts.args
+		end
+		M.add_comment(add_opts)
+	end, { range = true, nargs = "*", desc = "Add a queued code-review comment on line or visual range" })
+
+	vim.api.nvim_create_user_command("OrcaComments", function()
+		M.list_comments()
+	end, { desc = "List, jump to, edit, delete, or send queued review comments" })
+
+	local send_targets = { "bot", "paste", "submit", "clipboard" }
+	vim.api.nvim_create_user_command("OrcaCommentsSend", function(cmd_opts)
+		local target = vim.trim(cmd_opts.args or ""):lower()
+		M.send_comments({ target = target ~= "" and target or nil })
+	end, {
+		nargs = "?",
+		complete = function(arg_lead)
+			return vim.tbl_filter(function(s)
+				return vim.startswith(s, arg_lead)
+			end, send_targets)
+		end,
+		desc = "Send queued code-review comments (bot | paste | submit | clipboard)",
+	})
+
+	vim.api.nvim_create_user_command("OrcaCommentsClear", function()
+		M.clear_comments()
+	end, { desc = "Clear all queued code-review comments and extmarks" })
 
 	vim.api.nvim_create_user_command("OrcaRef", function()
 		M.drop_reference({ visual = false })
