@@ -16,6 +16,7 @@ local M = {}
 local NS = vim.api.nvim_create_namespace("orca_hub")
 local TREE_NS = vim.api.nvim_create_namespace("orca_hub_tree")
 local CHAT_ANIM_NS = vim.api.nvim_create_namespace("orca_hub_chat_anim")
+local CHAT_HL_NS = vim.api.nvim_create_namespace("orca_hub_chat_hl")
 
 -- Module-level live status store updated by real-time push events from Orca worker
 -- even before :Orca is opened (also powers require("orca").statusline()).
@@ -1442,15 +1443,7 @@ function M.open(opts)
 			else
 				local md = chat.format_chat_entries(state.chat_data, { session_id = target_sid })
 				for _, l in ipairs(md) do
-					local hl = nil
-					if vim.startswith(l, "## ❓") or vim.startswith(l, "## ⏳") or vim.startswith(l, "## ? ") then
-						hl = "DiagnosticWarn"
-					elseif vim.startswith(l, "## ") then
-						hl = "Title"
-					elseif vim.startswith(l, "> ") or l == "---" then
-						hl = "Comment"
-					end
-					add_line("  " .. l, hl and { { 0, -1, hl } } or nil)
+					add_line("  " .. l)
 				end
 			end
 		elseif active_id == "agents" then
@@ -1734,35 +1727,10 @@ function M.open(opts)
 					})
 				end
 			end
-			if active_id == "chat" then
-				for row_idx, line_text in ipairs(lines) do
-					local pos = 1
-					while true do
-						local s, e, label = line_text:find("%[([^%]]+)%]%(([^%)%s]+)%)", pos)
-						if not s then
-							break
-						end
-						local lb_start = s -- 0-based col of first char inside `[`
-						local lb_end = lb_start + #label
-						-- Conceal opening `[`, underline label, conceal `](uri)`
-						pcall(vim.api.nvim_buf_set_extmark, buf, NS, row_idx - 1, s - 1, {
-							end_row = row_idx - 1,
-							end_col = s,
-							conceal = "",
-						})
-						pcall(vim.api.nvim_buf_set_extmark, buf, NS, row_idx - 1, lb_start, {
-							end_row = row_idx - 1,
-							end_col = lb_end,
-							hl_group = "Underlined",
-						})
-						pcall(vim.api.nvim_buf_set_extmark, buf, NS, row_idx - 1, lb_end, {
-							end_row = row_idx - 1,
-							end_col = e,
-							conceal = "",
-						})
-						pos = e + 1
-					end
-				end
+			if active_id == "chat" and state.chat_data and not state.chat_err then
+				chat.apply_chat_highlights(buf, CHAT_HL_NS, lines, { start_row = 2, indent = 2 })
+			else
+				vim.api.nvim_buf_clear_namespace(buf, CHAT_HL_NS, 0, -1)
 			end
 
 		if active_id == "chat" then

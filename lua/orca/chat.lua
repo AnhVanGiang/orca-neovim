@@ -2,6 +2,325 @@ local cli = require("orca.cli")
 
 local M = {}
 
+local CHAT_HL_NS = vim.api.nvim_create_namespace("orca_chat_markdown_hl")
+local chat_hl_au_installed = false
+
+local function resolve_hl_fg(names)
+	for _, name in ipairs(names) do
+		local ok, hl = pcall(vim.api.nvim_get_hl, 0, { name = name, link = false })
+		if ok and type(hl) == "table" and hl.fg then
+			return hl.fg
+		end
+	end
+	return nil
+end
+
+local function resolve_hl_bg(names)
+	for _, name in ipairs(names) do
+		local ok, hl = pcall(vim.api.nvim_get_hl, 0, { name = name, link = false })
+		if ok and type(hl) == "table" and hl.bg then
+			return hl.bg
+		end
+	end
+	return nil
+end
+
+local function setup_chat_highlights()
+	local set = vim.api.nvim_set_hl
+	local you_fg = resolve_hl_fg({ "DiagnosticOk", "String", "Function" })
+	local agent_fg = resolve_hl_fg({ "Special", "@markup.heading.1", "Title", "Keyword" })
+	local prompt_fg = resolve_hl_fg({ "DiagnosticWarn", "WarningMsg" })
+	local link_fg = resolve_hl_fg({ "@markup.link.label", "DiagnosticInfo", "Function", "Underlined" })
+	local url_fg = resolve_hl_fg({ "@markup.link.url", "DiagnosticHint", "Type", "Underlined" })
+	local file_fg = resolve_hl_fg({ "Directory", "DiagnosticInfo", "Special" })
+	local bold_fg = resolve_hl_fg({ "@markup.strong", "Identifier", "Normal" })
+	local italic_fg = resolve_hl_fg({ "@markup.italic", "Type", "Statement" })
+	local code_fg = resolve_hl_fg({ "@markup.raw", "Constant", "String" })
+	local block_fg = resolve_hl_fg({ "@markup.raw.block", "@markup.raw", "String" })
+	local block_bg = resolve_hl_bg({ "ColorColumn", "NormalFloat", "CursorLine" })
+	local normal_bg = resolve_hl_bg({ "Normal" })
+	if block_bg and normal_bg and block_bg == normal_bg then
+		block_bg = nil
+	end
+
+	set(0, "OrcaChatYou", { fg = you_fg, bold = true })
+	set(0, "OrcaChatAgent", { fg = agent_fg, bold = true })
+	set(0, "OrcaChatPrompt", { fg = prompt_fg, bold = true })
+	set(0, "OrcaChatHeading", { link = "Title" })
+	set(0, "OrcaChatQuote", { link = "Comment" })
+	set(0, "OrcaChatRule", { link = "FloatBorder" })
+	set(0, "OrcaChatBullet", { link = "Operator" })
+	set(0, "OrcaChatCodeFence", { link = "Comment" })
+	set(0, "OrcaChatCodeLang", { link = "Type" })
+	set(0, "OrcaChatCodeInline", { fg = code_fg, bg = block_bg })
+	set(0, "OrcaChatCodeBlock", { fg = block_fg })
+	if block_bg then
+		set(0, "OrcaChatCodeBlockBg", { bg = block_bg })
+	else
+		set(0, "OrcaChatCodeBlockBg", {})
+	end
+	set(0, "OrcaChatLink", { fg = link_fg, underline = true })
+	set(0, "OrcaChatUrl", { fg = url_fg, underline = true })
+	set(0, "OrcaChatFileRef", { fg = file_fg, underline = true })
+	set(0, "OrcaChatBold", { fg = bold_fg, bold = true })
+	set(0, "OrcaChatItalic", { fg = italic_fg, italic = true })
+
+	if not chat_hl_au_installed then
+		chat_hl_au_installed = true
+		vim.api.nvim_create_autocmd("ColorScheme", {
+			group = vim.api.nvim_create_augroup("orca_chat_highlights", { clear = true }),
+			callback = function()
+				setup_chat_highlights()
+			end,
+		})
+	end
+end
+
+--- Apply rich, colorscheme-adaptive Markdown & chat syntax extmarks (code blocks, inline code,
+--- speaker headers, concealed links, bare URLs, file:line refs, bold/italic, bullets, diffs).
+---@param buf number
+---@param ns number|nil
+---@param lines string[]|nil
+---@param opts table|nil { start_row?: number (0-based), indent?: number }
+local function apply_chat_highlights(buf, ns, lines, opts)
+	if not (buf and vim.api.nvim_buf_is_valid(buf)) then
+		return
+	end
+	opts = opts or {}
+	setup_chat_highlights()
+	local target_ns = ns or CHAT_HL_NS
+	local all_lines = lines or vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+	local start_row = tonumber(opts.start_row) or 0
+	local indent = tonumber(opts.indent) or 0
+
+	vim.api.nvim_buf_clear_namespace(buf, target_ns, start_row, -1)
+
+	local has_block_bg = resolve_hl_bg({ "OrcaChatCodeBlockBg" }) ~= nil
+	local in_code = false
+	local code_lang = ""
+
+	local function set_hl(row, c0, c1, hl, prio)
+		if c1 > c0 then
+			pcall(vim.api.nvim_buf_set_extmark, buf, target_ns, row, c0, {
+				end_row = row,
+				end_col = c1,
+				hl_group = hl,
+				priority = prio or 120,
+			})
+		end
+	end
+
+	for i = start_row + 1, #all_lines do
+		local row = i - 1
+		local raw = all_lines[i] or ""
+		local base = (indent > 0 and #raw >= indent) and indent or 0
+		local text = base > 0 and raw:sub(base + 1) or raw
+
+		local fence_ws, fence_ticks, fence_rest = text:match("^(%s*)(```+)(.*)$")
+		if fence_ticks then
+			in_code = not in_code
+			if in_code then
+				code_lang = vim.trim(fence_rest or ""):match("^([%w%-%+%._#]+)") or ""
+				code_lang = code_lang:lower()
+			else
+				code_lang = ""
+			end
+			set_hl(row, base, #raw, "OrcaChatCodeFence", 115)
+			if in_code and code_lang ~= "" then
+				local lang_start = base + #fence_ws + #fence_ticks
+				local lang_s, lang_e = raw:find(code_lang, lang_start + 1, true)
+				if lang_s and lang_e then
+					set_hl(row, lang_s - 1, lang_e, "OrcaChatCodeLang", 125)
+				end
+			end
+			if has_block_bg then
+				pcall(vim.api.nvim_buf_set_extmark, buf, target_ns, row, 0, {
+					line_hl_group = "OrcaChatCodeBlockBg",
+					priority = 90,
+				})
+			end
+		elseif in_code then
+			local hl = "OrcaChatCodeBlock"
+			if code_lang == "diff" or code_lang == "patch" then
+				if text:match("^%+") and not text:match("^%+%+%+") then
+					hl = "DiffAdd"
+				elseif text:match("^%-") and not text:match("^%-%-%-") then
+					hl = "DiffDelete"
+				elseif text:match("^@@") then
+					hl = "DiagnosticInfo"
+				end
+			end
+			set_hl(row, base, #raw, hl, 110)
+			if has_block_bg then
+				pcall(vim.api.nvim_buf_set_extmark, buf, target_ns, row, 0, {
+					line_hl_group = "OrcaChatCodeBlockBg",
+					priority = 90,
+				})
+			end
+		else
+			-- Structural line-level elements
+			local handled_whole = false
+			if text:match("^##%s") then
+				local hdr_hl = "OrcaChatAgent"
+				if vim.startswith(text, "## 👤") then
+					hdr_hl = "OrcaChatYou"
+				elseif vim.startswith(text, "## ⏳") or vim.startswith(text, "## ❓") or vim.startswith(text, "## ? ") then
+					hdr_hl = "OrcaChatPrompt"
+				end
+				set_hl(row, base, #raw, hdr_hl, 115)
+				handled_whole = true
+			elseif text:match("^#+%s") then
+				set_hl(row, base, #raw, "OrcaChatHeading", 115)
+			elseif text:match("^%s*%-%-%-+%s*$") or text:match("^%s*%*%*%*+%s*$") then
+				set_hl(row, base, #raw, "OrcaChatRule", 115)
+				handled_whole = true
+			elseif text:match("^%s*>") then
+				set_hl(row, base, #raw, "OrcaChatQuote", 105)
+			else
+				local b_s, b_e = text:find("^%s*[-*+]%s")
+				if not b_s then
+					b_s, b_e = text:find("^%s*%d+%.%s")
+				end
+				if b_s and b_e then
+					set_hl(row, base + b_s - 1, base + b_e - 1, "OrcaChatBullet", 115)
+				end
+			end
+
+			if not handled_whole then
+				-- Track claimed 1-based byte ranges so code/links/URLs/bold never collide
+				local claimed = {}
+				local function is_claimed(s, e)
+					for _, r in ipairs(claimed) do
+						if s <= r[2] and e >= r[1] then
+							return true
+						end
+					end
+					return false
+				end
+				local function claim(s, e)
+					table.insert(claimed, { s, e })
+				end
+
+				-- 1. Markdown links: [label](uri) — conceal `[` and `](uri)`, color & underline label
+				local pos = base + 1
+				while true do
+					local s, e, label = raw:find("%[([^%]]+)%]%(([^%)%s]+)%)", pos)
+					if not s then
+						break
+					end
+					if not is_claimed(s, e) then
+						claim(s, e)
+						local lb_start = s -- 0-based col of first char inside `[`
+						local lb_end = lb_start + #label
+						pcall(vim.api.nvim_buf_set_extmark, buf, target_ns, row, s - 1, {
+							end_row = row,
+							end_col = s,
+							conceal = "",
+							priority = 130,
+						})
+						set_hl(row, lb_start, lb_end, "OrcaChatLink", 130)
+						pcall(vim.api.nvim_buf_set_extmark, buf, target_ns, row, lb_end, {
+							end_row = row,
+							end_col = e,
+							conceal = "",
+							priority = 130,
+						})
+					end
+					pos = e + 1
+				end
+
+				-- 2. Inline code: `...`
+				pos = base + 1
+				while true do
+					local s, e = raw:find("`[^`\n]+`", pos)
+					if not s then
+						break
+					end
+					if not is_claimed(s, e) then
+						claim(s, e)
+						set_hl(row, s - 1, s, "OrcaChatCodeFence", 125)
+						set_hl(row, s, e - 1, "OrcaChatCodeInline", 125)
+						set_hl(row, e - 1, e, "OrcaChatCodeFence", 125)
+					end
+					pos = e + 1
+				end
+
+				-- 3. Bare URLs: https://..., http://..., file://...
+				pos = base + 1
+				while true do
+					local s, e = raw:find("[hf][ti][tl][pe]s?://[^%s%)%]%>\"'`]+", pos)
+					if not s then
+						break
+					end
+					local url = raw:sub(s, e)
+					if (vim.startswith(url, "https://") or vim.startswith(url, "http://") or vim.startswith(url, "file://"))
+						and not is_claimed(s, e)
+					then
+						-- Trim trailing sentence punctuation
+						while e > s and raw:sub(e, e):match("[.,;:!?]") do
+							e = e - 1
+						end
+						claim(s, e)
+						set_hl(row, s - 1, e, "OrcaChatUrl", 122)
+					end
+					pos = e + 1
+				end
+
+				-- 4. Bold: **...**
+				pos = base + 1
+				while true do
+					local s, e, inner = raw:find("%*%*([^%*%s][^%*]*[^%*%s])%*%*", pos)
+					if not s then
+						s, e, inner = raw:find("%*%*([^%*%s])%*%*", pos)
+					end
+					if not s then
+						break
+					end
+					if inner and not is_claimed(s, e) then
+						claim(s, e)
+						set_hl(row, s - 1, s + 1, "OrcaChatCodeFence", 120)
+						set_hl(row, s + 1, e - 2, "OrcaChatBold", 120)
+						set_hl(row, e - 2, e, "OrcaChatCodeFence", 120)
+					end
+					pos = e + 1
+				end
+
+				-- 5. Italic: *...* (single asterisk)
+				pos = base + 1
+				while true do
+					local s, e, inner = raw:find("%*([^%*%s][^%*]-)%*", pos)
+					if not s then
+						break
+					end
+					local prev_ch = s > 1 and raw:sub(s - 1, s - 1) or ""
+					local next_ch = e < #raw and raw:sub(e + 1, e + 1) or ""
+					if inner and prev_ch ~= "*" and next_ch ~= "*" and not is_claimed(s, e) then
+						claim(s, e)
+						set_hl(row, s - 1, s, "OrcaChatCodeFence", 118)
+						set_hl(row, s, e - 1, "OrcaChatItalic", 118)
+						set_hl(row, e - 1, e, "OrcaChatCodeFence", 118)
+					end
+					pos = e + 1
+				end
+
+				-- 6. Bare file:line references (e.g. lua/orca/chat.lua:42 or src/worker.ts:10-20)
+				pos = base + 1
+				while true do
+					local s, e = raw:find("[%w%._%-/]+%.[%a][%w]*:L?%d+[%-L%d:]*", pos)
+					if not s then
+						break
+					end
+					if not is_claimed(s, e) then
+						claim(s, e)
+						set_hl(row, s - 1, e, "OrcaChatFileRef", 120)
+					end
+					pos = e + 1
+				end
+			end
+		end
+	end
+end
+
 local function capture_context(is_visual)
 	local path = vim.api.nvim_buf_get_name(0)
 	local cwd = vim.uv.cwd() or ""
@@ -1088,6 +1407,7 @@ function M.open_reader(session_id, label)
 					vim.bo[buf].modifiable = true
 					vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
 					vim.bo[buf].modifiable = false
+					apply_chat_highlights(buf, CHAT_HL_NS, lines)
 					if win and vim.api.nvim_win_is_valid(win) then
 						vim.api.nvim_win_set_config(win, { title = " " .. title .. " ", title_pos = "center" })
 						if at_bottom then
@@ -1103,6 +1423,9 @@ function M.open_reader(session_id, label)
 					footer = "m: reply · R: refresh · q: close (auto-streams while working)",
 					ft = "markdown",
 				})
+				vim.wo[win].conceallevel = 2
+				vim.wo[win].concealcursor = "nc"
+				apply_chat_highlights(buf, CHAT_HL_NS, lines)
 				vim.api.nvim_win_set_cursor(win, { math.max(1, #lines), 0 })
 
 				vim.api.nvim_create_autocmd("BufWipeout", {
@@ -1904,6 +2227,7 @@ function M.open_dock(opts)
 		vim.bo[buf].modifiable = true
 		vim.api.nvim_buf_set_lines(buf, 0, -1, false, safe)
 		vim.bo[buf].modifiable = false
+		apply_chat_highlights(buf, CHAT_HL_NS, safe)
 		if is_effectively_working() then
 			refresh_anim_frame()
 		else
@@ -2793,6 +3117,8 @@ M.collect_model_efforts = collect_model_efforts
 M.build_launch_args = build_launch_args
 M.extract_launched_session_id = extract_launched_session_id
 M.format_chat_entries = format_chat_entries
+M.apply_chat_highlights = apply_chat_highlights
+M.setup_chat_highlights = setup_chat_highlights
 M.has_pending_question = has_pending_question
 M.list_agent_terminals = list_agent_terminals
 M.pick_terminal_target = pick_terminal_target

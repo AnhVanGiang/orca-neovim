@@ -2137,6 +2137,55 @@ test("items caches MR view/diff and mrs.find_worktree_for_mr resolves exact bran
 	eq(exact2, false)
 end)
 
+test("chat.apply_chat_highlights colors code, links, URLs, file:line refs, headers, bold/italic, and diffs", function()
+	local buf = vim.api.nvim_create_buf(false, true)
+	local ns = vim.api.nvim_create_namespace("test_chat_hl")
+	local lines = {
+		"  ## 👤 You",
+		"  Check `lua/orca/chat.lua` and [hub.lua](file:///tmp/hub.lua#L10) or https://example.com/docs.",
+		"  ## ✨ Claude",
+		"  - **Fixed** *subtle* bug in src/worker.ts:42",
+		"  ```diff",
+		"  +local ok = true",
+		"  -local ok = false",
+		"  ```",
+		"  ## ⏳ You (queued)",
+	}
+	vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+	chat.apply_chat_highlights(buf, ns, lines, { start_row = 0, indent = 2 })
+
+	local marks = vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, { details = true })
+	local seen = {}
+	local conceal_count = 0
+	for _, m in ipairs(marks) do
+		local d = m[4] or {}
+		if d.hl_group then
+			seen[d.hl_group] = true
+		end
+		if d.conceal == "" then
+			conceal_count = conceal_count + 1
+		end
+	end
+
+	eq(seen.OrcaChatYou, true)
+	eq(seen.OrcaChatAgent, true)
+	eq(seen.OrcaChatPrompt, true)
+	eq(seen.OrcaChatCodeInline, true)
+	eq(seen.OrcaChatLink, true)
+	eq(seen.OrcaChatUrl, true)
+	eq(seen.OrcaChatBold, true)
+	eq(seen.OrcaChatItalic, true)
+	eq(seen.OrcaChatBullet, true)
+	eq(seen.OrcaChatFileRef, true)
+	eq(seen.OrcaChatCodeFence, true)
+	eq(seen.OrcaChatCodeLang, true)
+	eq(seen.DiffAdd, true)
+	eq(seen.DiffDelete, true)
+	eq(conceal_count, 2)
+
+	vim.api.nvim_buf_delete(buf, { force = true })
+end)
+
 -- Cleanup temp directories
 for _, d in ipairs(tmp_dirs) do
 	vim.fn.delete(d, "rf")
