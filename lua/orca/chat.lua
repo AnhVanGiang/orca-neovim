@@ -586,6 +586,293 @@ local function extract_visual_quote(buf, opts)
 	return format_quote_lines(raw, opts)
 end
 
+local function percent_decode(s)
+	return (tostring(s or ""):gsub("%%(%x%x)", function(hex)
+		return string.char(tonumber(hex, 16))
+	end))
+end
+
+--- Parse a `file://` URI (with optional `#L12`, `#L12-L34`, `:12`, `:12:5`) into `{ kind = "file", path, line, col }`.
+local function parse_file_uri(raw)
+	if type(raw) ~= "string" or not vim.startswith(raw, "file://") then
+		return nil
+	end
+	local body = raw:sub(8) -- strip "file://"
+	if vim.startswith(body, "localhost/") then
+		body = body:sub(10)
+	end
+	local line, col = nil, nil
+	local path_part, frag = body:match("^([^#]+)#(.*)$")
+	if path_part then
+		body = path_part
+		local l1, c1 = frag:match("^[Ll]?(%d+)%-[Ll]?%d+")
+		if not l1 then
+			l1, c1 = frag:match("^[Ll]?(%d+):(%d+)")
+		end
+		if not l1 then
+			l1 = frag:match("^[Ll]?(%d+)")
+		end
+		line = l1 and tonumber(l1) or nil
+		col = c1 and tonumber(c1) or nil
+	else
+		local p2, l2, c2 = body:match("^(.+):(%d+):(%d+)$")
+		if p2 then
+			body, line, col = p2, tonumber(l2), tonumber(c2)
+		else
+			local p1, l1 = body:match("^(.+):(%d+)$")
+			if p1 then
+				body, line = p1, tonumber(l1)
+			end
+		end
+	end
+	local decoded = percent_decode(body)
+	if decoded == "" then
+		return nil
+	end
+	return { kind = "file", path = decoded, line = line, col = col }
+end
+
+local function parse_path_token(tok, base_cwd)
+	if type(tok) ~= "string" or tok == "" then
+		return nil
+	end
+	-- Strip surrounding backticks, quotes, punctuation
+	local clean = tok:gsub("^[`\"'%(%[]+", ""):gsub("[`\"'%)%].,;:]+$", "")
+	if clean == "" or clean:match("^https?://") then
+		return nil
+	end
+	if vim.startswith(clean, "file://") then
+		return parse_file_uri(clean)
+	end
+	local line, col = nil, nil
+	local path_part, frag = clean:match("^([^#]+)#(.*)$")
+	if path_part then
+		clean = path_part
+		line = tonumber(frag:match("^[Ll]?(%d+)"))
+	else
+		local p2, l2, c2 = clean:match("^(.+):(%d+):(%d+)$")
+		if p2 then
+			clean, line, col = p2, tonumber(l2), tonumber(c2)
+		else
+			local p1, l1 = clean:match("^(.+):(%d+)$")
+			if p1 then
+				clean, line = p1, tonumber(l1)
+			end
+		end
+	end
+	if clean == "" then
+		return nil
+	end
+	-- Must look like a file path (has a slash or a dot extension)
+	if not clean:find("/", 1, true) and not clean:match("%.[%w]+$") then
+		return nil
+	end
+	local candidate = clean
+	if vim.startswith(candidate, "~/") then
+		candidate = (vim.uv.os_homedir() or "") .. candidate:sub(2)
+	elseif not vim.startswith(candidate, "/") then
+		local root = (type(base_cwd) == "string" and base_cwd ~= "") and base_cwd or (vim.uv.cwd() or "")
+		if root ~= "" then
+			candidate = root:gsub("/+$", "") .. "/" .. candidate
+		end
+	end
+	local stat = vim.uv.fs_stat(candidate)
+	if stat and stat.type == "file" then
+		return { kind = "file", path = candidate, line = line, col = col }
+	end
+	return nil
+end
+
+--- Resolve the best clickable link (file:// URI, https:// URL/MR, or local file path with :line)
+--- under `col` (1-based) on `line`, falling back to the first link on `line`.
+local function resolve_link_in_line(line, col, base_cwd)
+	if type(line) ~= "string" or line == "" then
+		return nil
+	end
+	local c = tonumber(col) or 1
+
+	-- 1. Markdown links: [label](target)
+	local md_matches = {}
+	local search_pos = 1
+	while true do
+		local s, e, label, target = line:find("%[([^%]]+)%]%(([^%)%s]+)%)", search_pos)
+		if not s then
+			break
+		end
+		table.insert(md_matches, { s = s, e = e, label = label, target = target })
+		search_pos = e + 1
+	end
+	if #md_matches > 0 then
+		local chosen = md_matches[1]
+		for _, m in ipairs(md_matches) do
+			if c >= m.s and c <= m.e then
+				chosen = m
+				break
+			end
+		end
+		if vim.startswith(chosen.target, "file://") then
+			return parse_file_uri(chosen.target)
+		elseif chosen.target:match("^https?://") then
+			return { kind = "url", url = chosen.target, label = chosen.label }
+		else
+			local resolved = parse_path_token(chosen.target, base_cwd)
+			if resolved then
+				return resolved
+			end
+		end
+	end
+
+	-- 2. Bare file:// or https:// URLs
+	local url_matches = {}
+	search_pos = 1
+	while true do
+		local s, e, raw = line:find("([fh][it][tl][pe]s?://[^%s%)%>\"'`]+)", search_pos)
+		if not s then
+			break
+		end
+		raw = raw:gsub("[.,;:]+$", "")
+		table.insert(url_matches, { s = s, e = e, raw = raw })
+		search_pos = e + 1
+	end
+	if #url_matches > 0 then
+		local chosen = url_matches[1]
+		for _, m in ipairs(url_matches) do
+			if c >= m.s and c <= m.e then
+				chosen = m
+				break
+			end
+		end
+		if vim.startswith(chosen.raw, "file://") then
+			return parse_file_uri(chosen.raw)
+		elseif chosen.raw:match("^https?://") then
+			return { kind = "url", url = chosen.raw }
+		end
+	end
+
+	-- 3. Backtick or bare file paths (`lua/orca/chat.lua:451` or `/abs/path.lua#L10`)
+	local path_matches = {}
+	search_pos = 1
+	while true do
+		local s, e, tok = line:find("(`[^`]+`)", search_pos)
+		if not s then
+			break
+		end
+		local parsed = parse_path_token(tok, base_cwd)
+		if parsed then
+			table.insert(path_matches, { s = s, e = e, parsed = parsed })
+		end
+		search_pos = e + 1
+	end
+	if #path_matches > 0 then
+		for _, m in ipairs(path_matches) do
+			if c >= m.s and c <= m.e then
+				return m.parsed
+			end
+		end
+		return path_matches[1].parsed
+	end
+
+	-- Fallback: whitespace-separated token under cursor or first existing path on line
+	local first_found = nil
+	search_pos = 1
+	while true do
+		local s, e, tok = line:find("(%S+)", search_pos)
+		if not s then
+			break
+		end
+		local parsed = parse_path_token(tok, base_cwd)
+		if parsed then
+			if c >= s and c <= e then
+				return parsed
+			end
+			first_found = first_found or parsed
+		end
+		search_pos = e + 1
+	end
+	return first_found
+end
+
+--- Open a resolved chat link (file in code pane or new tab at line/col, MR URL in MR tab, or external URL in browser).
+local function open_link(target, opts)
+	opts = opts or {}
+	if type(target) ~= "table" then
+		return false
+	end
+	if target.kind == "url" and type(target.url) == "string" then
+		local ok_items, items_mod = pcall(require, "orca.items")
+		local mr = ok_items and items_mod and items_mod.parse_mr_url and items_mod.parse_mr_url(target.url) or nil
+		if mr and not opts.browser then
+			items_mod.open_attachment({
+				kind = "mr",
+				icon = "🔀",
+				forge = mr.forge,
+				host = mr.host,
+				repo_path = mr.repo_path,
+				repo = mr.repo,
+				number = mr.number,
+				ref = mr.ref_label,
+				title = target.label or (mr.repo .. " " .. mr.ref_label),
+				url = mr.url,
+			})
+			return true
+		end
+		vim.ui.open(target.url)
+		return true
+	end
+
+	if target.kind == "file" and type(target.path) == "string" and target.path ~= "" then
+		if not vim.uv.fs_stat(target.path) then
+			cli.notify("File not found: " .. target.path, vim.log.levels.WARN)
+			return false
+		end
+		local ext = (target.path:match("%.([%w]+)$") or ""):lower()
+		if ext == "pdf" or ext == "png" or ext == "jpg" or ext == "jpeg" or ext == "gif" or ext == "webp" then
+			vim.ui.open(target.path)
+			return true
+		end
+		if opts.new_tab then
+			vim.cmd("tabedit " .. vim.fn.fnameescape(target.path))
+		elseif opts.prefer_split_left_of and vim.api.nvim_win_is_valid(opts.prefer_split_left_of) then
+			-- Reuse an existing code window in this tab, or split left of the chat dock cleanly
+			local code_win = nil
+			for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+				local b = vim.api.nvim_win_get_buf(w)
+				local ft = vim.bo[b].filetype or ""
+				local bname = vim.api.nvim_buf_get_name(b)
+				if not vim.startswith(ft, "snacks_") and not vim.startswith(bname, "orca://") and vim.bo[b].buftype == "" then
+					code_win = w
+					break
+				end
+			end
+			if not code_win then
+				local new_buf = vim.api.nvim_create_buf(true, false)
+				local ok_w, new_win = pcall(vim.api.nvim_open_win, new_buf, true, { split = "left", win = opts.prefer_split_left_of })
+				if ok_w and new_win then
+					code_win = new_win
+				end
+			end
+			if code_win and vim.api.nvim_win_is_valid(code_win) then
+				vim.api.nvim_set_current_win(code_win)
+				vim.cmd.edit(vim.fn.fnameescape(target.path))
+			else
+				vim.cmd("tabedit " .. vim.fn.fnameescape(target.path))
+			end
+		else
+			require("orca").open_path(target.path, target.line, target.col)
+			return true
+		end
+		if target.line and target.line > 0 then
+			local max_l = vim.api.nvim_buf_line_count(0)
+			local lnum = math.min(target.line, math.max(1, max_l))
+			local cnum = math.max(0, (target.col or 1) - 1)
+			pcall(vim.api.nvim_win_set_cursor, 0, { lnum, cnum })
+			pcall(vim.cmd, "normal! zz")
+		end
+		return true
+	end
+	return false
+end
+
 local function format_chat_entries(res, opts)
 	local lines = {}
 	local entries = res and res.entries or {}
@@ -1421,6 +1708,8 @@ function M.open_dock(opts)
 	vim.wo[win].cursorline = false
 	vim.wo[win].scrolloff = 0
 	vim.wo[win].fillchars = "eob: "
+	vim.wo[win].conceallevel = 2
+	vim.wo[win].concealcursor = "nc"
 	vim.wo[win].winfixwidth = true
 	pcall(function()
 		vim.wo[win].winfixbuf = true
@@ -1961,6 +2250,24 @@ function M.open_dock(opts)
 	vim.keymap.set("n", "<C-h>", function()
 		vim.cmd("wincmd h")
 	end, m)
+	local function open_link_under_cursor(new_tab)
+		local pos = vim.api.nvim_win_get_cursor(win)
+		local line = vim.api.nvim_buf_get_lines(buf, pos[1] - 1, pos[1], false)[1] or ""
+		local base = (type(state.wt) == "table" and state.wt.path) or vim.uv.cwd()
+		local target = resolve_link_in_line(line, pos[2] + 1, base)
+		if target then
+			open_link(target, { new_tab = new_tab == true, prefer_split_left_of = win })
+		end
+	end
+	vim.keymap.set("n", "<CR>", function()
+		open_link_under_cursor(false)
+	end, m)
+	vim.keymap.set("n", "gf", function()
+		open_link_under_cursor(false)
+	end, m)
+	vim.keymap.set("n", "gF", function()
+		open_link_under_cursor(true)
+	end, m)
 	for _, k in ipairs({ "zz", "zt" }) do
 		vim.keymap.set("n", k, function()
 			pcall(vim.cmd, "normal! " .. k)
@@ -2449,6 +2756,9 @@ function M.launch_agent(opts)
 end
 
 M.SPINNER_FRAMES = SPINNER_FRAMES
+M.parse_file_uri = parse_file_uri
+M.resolve_link_in_line = resolve_link_in_line
+M.open_link = open_link
 M.enqueue_local_message = enqueue_local_message
 M.clear_queued_message = clear_queued_message
 M.agent_icon = agent_icon

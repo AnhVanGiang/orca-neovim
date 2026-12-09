@@ -1833,6 +1833,44 @@ test("items extracts attached MRs, markdown docs, and worker reports and opens t
 	vim.cmd.tabclose()
 end)
 
+test("chat resolves file:// URIs, path:line refs, and MR URLs at cursor and opens them at exact line", function()
+	local dir = make_tmp_dir("chat_links")
+	local f1 = dir .. "/alpha file.lua"
+	local f2 = dir .. "/beta.lua"
+	vim.fn.writefile({ "one", "two", "three", "four" }, f1)
+	vim.fn.writefile({ "a", "b", "c", "d", "e" }, f2)
+
+	-- Percent-decoded file:// URI with #L3-L4
+	local parsed = chat.parse_file_uri("file://" .. dir .. "/alpha%20file.lua#L3-L4")
+	eq(parsed.kind, "file")
+	eq(parsed.path, f1)
+	eq(parsed.line, 3)
+
+	-- Two markdown links on one line: resolves whichever link cursor col is on
+	local line = string.format("See [alpha](file://%s/alpha%%20file.lua#L2) and [beta](file://%s/beta.lua#L4)", dir, dir)
+	local first = chat.resolve_link_in_line(line, 8, dir)
+	eq(first.path, f1)
+	eq(first.line, 2)
+	local beta_col = line:find("%[beta%]")
+	local second = chat.resolve_link_in_line(line, beta_col + 2, dir)
+	eq(second.path, f2)
+	eq(second.line, 4)
+
+	-- Backtick relative path:line resolved against worktree base_cwd
+	local rel = chat.resolve_link_in_line("Check `beta.lua:5` for details", 10, dir)
+	eq(rel.kind, "file")
+	eq(rel.path, f2)
+	eq(rel.line, 5)
+
+	-- Opening a file link in a new tab jumps straight to the target line
+	local before_tabs = #vim.api.nvim_list_tabpages()
+	eq(chat.open_link(second, { new_tab = true }), true)
+	eq(#vim.api.nvim_list_tabpages(), before_tabs + 1)
+	eq(cli.normalize_path(vim.api.nvim_buf_get_name(0)), cli.normalize_path(f2))
+	eq(vim.api.nvim_win_get_cursor(0)[1], 4)
+	vim.cmd.tabclose()
+end)
+
 -- Cleanup temp directories
 for _, d in ipairs(tmp_dirs) do
 	vim.fn.delete(d, "rf")

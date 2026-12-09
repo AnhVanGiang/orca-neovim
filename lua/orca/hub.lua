@@ -350,6 +350,7 @@ local function open_help_float(tab_id)
 		chat = {
 			"## Chat View",
 			"- `i` / `m` — Focus inline reply box (`<CR>` sends, `<C-j>` newline, `<C-k>` back to transcript)",
+			"- `<CR>` / `gf` — Open file (`file://` URI or `path:line`) or MR link under cursor (`gF` opens in new tab)",
 			"- `v` / `V` + `<CR>` (or `r`) — Quote selected response lines straight into the reply box",
 			"- `N` — Launch a new agent chat (pick agent, model, effort)",
 			"- `O` — Focus this chat session in Orca GUI",
@@ -564,6 +565,8 @@ function M.open(opts)
 	vim.wo[win].breakindent = true
 	vim.wo[win].scrolloff = 0
 	vim.wo[win].fillchars = "eob: "
+	vim.wo[win].conceallevel = 2
+	vim.wo[win].concealcursor = "nc"
 
 	local function stop_timer(t)
 		if t then
@@ -1596,17 +1599,47 @@ function M.open(opts)
 		vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
 		vim.bo[buf].modifiable = false
 		vim.api.nvim_buf_clear_namespace(buf, NS, 0, -1)
-		for _, h in ipairs(hls) do
-			local line_text = lines[h.row + 1] or ""
-			local end_col = (h.end_col == nil or h.end_col < 0) and #line_text or math.min(#line_text, h.end_col)
-			if end_col > h.col then
-				pcall(vim.api.nvim_buf_set_extmark, buf, NS, h.row, h.col, {
-					end_row = h.row,
-					end_col = end_col,
-					hl_group = h.hl,
-				})
+			for _, h in ipairs(hls) do
+				local line_text = lines[h.row + 1] or ""
+				local end_col = (h.end_col == nil or h.end_col < 0) and #line_text or math.min(#line_text, h.end_col)
+				if end_col > h.col then
+					pcall(vim.api.nvim_buf_set_extmark, buf, NS, h.row, h.col, {
+						end_row = h.row,
+						end_col = end_col,
+						hl_group = h.hl,
+					})
+				end
 			end
-		end
+			if active_id == "chat" then
+				for row_idx, line_text in ipairs(lines) do
+					local pos = 1
+					while true do
+						local s, e, label = line_text:find("%[([^%]]+)%]%(([^%)%s]+)%)", pos)
+						if not s then
+							break
+						end
+						local lb_start = s -- 0-based col of first char inside `[`
+						local lb_end = lb_start + #label
+						-- Conceal opening `[`, underline label, conceal `](uri)`
+						pcall(vim.api.nvim_buf_set_extmark, buf, NS, row_idx - 1, s - 1, {
+							end_row = row_idx - 1,
+							end_col = s,
+							conceal = "",
+						})
+						pcall(vim.api.nvim_buf_set_extmark, buf, NS, row_idx - 1, lb_start, {
+							end_row = row_idx - 1,
+							end_col = lb_end,
+							hl_group = "Underlined",
+						})
+						pcall(vim.api.nvim_buf_set_extmark, buf, NS, row_idx - 1, lb_end, {
+							end_row = row_idx - 1,
+							end_col = e,
+							conceal = "",
+						})
+						pos = e + 1
+					end
+				end
+			end
 
 		if active_id == "chat" then
 			if was_at_bottom then
@@ -2762,7 +2795,36 @@ function M.open(opts)
 		end
 	end, map_opts)
 
+	local function open_chat_link_under_cursor(new_tab)
+		if TABS[state.tab].id ~= "chat" or not is_alive() then
+			return false
+		end
+		local pos = vim.api.nvim_win_get_cursor(win)
+		local line = vim.api.nvim_buf_get_lines(buf, pos[1] - 1, pos[1], false)[1] or ""
+		local base = (state.selected_wt and state.selected_wt.path)
+			or (state.current_wt and state.current_wt.path)
+			or state.cwd
+		local target = chat.resolve_link_in_line(line, pos[2] + 1, base)
+		if target then
+			leave_for_action()
+			chat.open_link(target, { new_tab = new_tab == true })
+			return true
+		end
+		return false
+	end
+
+	vim.keymap.set("n", "gf", function()
+		open_chat_link_under_cursor(false)
+	end, map_opts)
+	vim.keymap.set("n", "gF", function()
+		open_chat_link_under_cursor(true)
+	end, map_opts)
+
 	vim.keymap.set("n", "<CR>", function()
+		if TABS[state.tab].id == "chat" then
+			open_chat_link_under_cursor(false)
+			return
+		end
 		local entry = current_row_entry()
 		if not entry then
 			return
