@@ -2217,6 +2217,53 @@ test("chat.merge_session_history retains older entries across sliding windows an
 	chat.clear_session_history(sid)
 end)
 
+test("chat resolves multi-root/bare filenames, :L10-L20, Item #N, and extracts chat references for o picker", function()
+	local bot_dir = make_tmp_dir("chat-bot")
+	local wt_dir = make_tmp_dir("chat-wt")
+	vim.fn.mkdir(wt_dir .. "/sub", "p")
+	local report = bot_dir .. "/REPORT.md"
+	local code = wt_dir .. "/sub/worker.lua"
+	vim.fn.writefile({ "# Report", "line 2", "line 3" }, report)
+	vim.fn.writefile({ "local a = 1", "local b = 2", "local c = 3" }, code)
+
+	local roots = { wt_dir, bot_dir }
+	-- Relative file inside bot folder resolved via multi-root list
+	local r_rep = chat.resolve_link_in_line("See `REPORT.md` for findings", 8, roots)
+	eq(r_rep.kind, "file")
+	eq(cli.normalize_path(r_rep.path), cli.normalize_path(report))
+
+	-- Bare filename found in subdirectory + :L2-L3 range parsed cleanly
+	local r_bare = chat.resolve_link_in_line("Updated `worker.lua:L2-L3`.", 12, roots)
+	eq(r_bare.kind, "file")
+	eq(cli.normalize_path(r_bare.path), cli.normalize_path(code))
+	eq(r_bare.line, 2)
+
+	-- Item #183 reference resolved
+	local r_item = chat.resolve_link_in_line("Ready for review on Item #183", 25, roots)
+	eq(r_item.kind, "item")
+	eq(r_item.number, 183)
+
+	-- extract_links_from_lines collects unique refs newest-first
+	local refs = chat.extract_links_from_lines({
+		"Check `REPORT.md` first",
+		"Opened https://gitlab.example.com/group/repo/-/merge_requests/99",
+		"Fixed `sub/worker.lua:L2-L3` for Item #183",
+	}, roots)
+	eq(#refs, 4)
+	eq(refs[1].target.kind, "file")
+	eq(refs[2].target.kind, "item")
+	eq(refs[3].icon, "🔀")
+	eq(refs[4].icon, "📝")
+
+	-- open_link opens file cleanly in a new tab at the exact line without hijacking through open_worktree_tab
+	local tabs_before = #vim.api.nvim_list_tabpages()
+	eq(chat.open_link(r_bare), true)
+	eq(#vim.api.nvim_list_tabpages(), tabs_before + 1)
+	eq(cli.normalize_path(vim.api.nvim_buf_get_name(0)), cli.normalize_path(code))
+	eq(vim.api.nvim_win_get_cursor(0)[1], 2)
+	vim.cmd.tabclose()
+end)
+
 -- Cleanup temp directories
 for _, d in ipairs(tmp_dirs) do
 	vim.fn.delete(d, "rf")

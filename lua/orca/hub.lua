@@ -936,6 +936,7 @@ function M.open(opts)
 			}
 		elseif id == "chat" then
 			return {
+				{ "<CR>/o", "open file" },
 				{ "m", "reply" },
 				{ "S", "tree" },
 				{ "R", "refresh" },
@@ -2934,21 +2935,41 @@ function M.open(opts)
 		end
 	end, map_opts)
 
+	local function hub_chat_search_roots()
+		local roots = {}
+		local function add_wt(wt)
+			if type(wt) == "table" and type(wt.path) == "string" and wt.path ~= "" then
+				table.insert(roots, wt.path)
+			end
+		end
+		add_wt(state.selected_wt)
+		add_wt(state.family_root)
+		for _, w in ipairs(state.family_wts or {}) do
+			add_wt(w)
+		end
+		for _, w in ipairs(state.selected_repo_wts or {}) do
+			add_wt(w)
+		end
+		add_wt(state.current_wt)
+		if type(state.cwd) == "string" and state.cwd ~= "" then
+			table.insert(roots, state.cwd)
+		end
+		return roots
+	end
+
 	local function open_chat_link_under_cursor(new_tab)
 		if TABS[state.tab].id ~= "chat" or not is_alive() then
 			return false
 		end
 		local pos = vim.api.nvim_win_get_cursor(win)
 		local line = vim.api.nvim_buf_get_lines(buf, pos[1] - 1, pos[1], false)[1] or ""
-		local base = (state.selected_wt and state.selected_wt.path)
-			or (state.current_wt and state.current_wt.path)
-			or state.cwd
-		local target = chat.resolve_link_in_line(line, pos[2] + 1, base)
+		local target = chat.resolve_link_in_line(line, pos[2] + 1, hub_chat_search_roots())
 		if target then
 			leave_for_action()
 			chat.open_link(target, { new_tab = new_tab == true })
 			return true
 		end
+		cli.notify("No file/link on this line — press o to pick any file, report, or MR in this chat", vim.log.levels.INFO)
 		return false
 	end
 
@@ -3129,6 +3150,11 @@ function M.open(opts)
 	vim.keymap.set("x", "r", quote_chat_selection, map_opts)
 
 	vim.keymap.set("n", "o", function()
+		if TABS[state.tab].id == "chat" and is_alive() then
+			local all_l = vim.api.nvim_buf_get_lines(buf, 2, -1, false)
+			chat.pick_chat_links(all_l, hub_chat_search_roots(), { new_tab = true })
+			return
+		end
 		local entry = current_row_entry()
 		if entry and entry.kind == "item" then
 			items_mod.pick_attachments(entry.item)
