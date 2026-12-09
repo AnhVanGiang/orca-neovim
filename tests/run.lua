@@ -2275,6 +2275,59 @@ test("chat resolves multi-root/bare filenames, :L10-L20, Item #N, and extracts c
 	vim.cmd.tabclose()
 end)
 
+test("mentions discovers skills & files, guards emails, and inserts @ mentions at cursor", function()
+	local mentions = require("orca.mentions")
+	local dir = make_tmp_dir("mentions-test")
+	vim.fn.mkdir(dir .. "/.claude/skills/code-review", "p")
+	vim.fn.mkdir(dir .. "/.claude/skills/debug-issue", "p")
+	vim.fn.mkdir(dir .. "/src", "p")
+	vim.fn.writefile({ "# Skill" }, dir .. "/.claude/skills/code-review/SKILL.md")
+	vim.fn.writefile({ "# Doc" }, dir .. "/README.md")
+	vim.fn.writefile({ "return 1" }, dir .. "/src/app.lua")
+
+	local skills = mentions.collect_skills(dir, { dir .. "/.claude/skills", dir .. "/.claude/skills" })
+	eq(#skills, 2)
+	eq(skills[1].name, "code-review")
+	eq(skills[1].insert_text, "@code-review")
+	eq(skills[1].slash_text, "/code-review")
+	eq(skills[2].name, "debug-issue")
+
+	local files = nil
+	mentions.collect_files(dir, function(res)
+		files = res
+	end, { force = true })
+	vim.wait(2000, function()
+		return files ~= nil
+	end)
+	eq(#files, 2)
+	eq(files[1].label, "README.md")
+	eq(files[1].icon, "📝")
+	eq(files[1].insert_text, "@README.md")
+	eq(files[2].label, "src/app.lua")
+	eq(files[2].insert_text, "@src/app.lua")
+
+	-- Smart trigger: start of line or after space triggers; mid-word (email) does not
+	eq(mentions.should_trigger_at("", 0), true)
+	eq(mentions.should_trigger_at("check ", 6), true)
+	eq(mentions.should_trigger_at("dev", 3), false)
+
+	-- Exact insertion at cursor
+	local buf = vim.api.nvim_create_buf(false, true)
+	local win = vim.api.nvim_get_current_win()
+	local prev_buf = vim.api.nvim_win_get_buf(win)
+	vim.api.nvim_win_set_buf(win, buf)
+	vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "please review now" })
+	mentions.insert_at_cursor(buf, win, "@src/app.lua", false, { pos = { 1, 14 } })
+	eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "please review @src/app.lua now" })
+
+	mentions.insert_at_cursor(buf, win, "@", false, { pos = { 1, 0 }, trailing_space = false })
+	eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "@please review @src/app.lua now" })
+
+	vim.api.nvim_win_set_buf(win, prev_buf)
+	vim.api.nvim_buf_delete(buf, { force = true })
+	cache.clear()
+end)
+
 -- Cleanup temp directories
 for _, d in ipairs(tmp_dirs) do
 	vim.fn.delete(d, "rf")

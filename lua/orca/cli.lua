@@ -564,8 +564,47 @@ function M.clamp_scroll_bottom(win, buf)
 	clamping_wins[win] = nil
 end
 
+local function bind_mention_keys(buf, win, opts, m)
+	local function open_mentions(from_insert, literal_on_cancel)
+		if not (vim.api.nvim_buf_is_valid(buf) and vim.api.nvim_win_is_valid(win)) then
+			return
+		end
+		local pos = vim.api.nvim_win_get_cursor(win)
+		if from_insert then
+			vim.cmd("stopinsert")
+		end
+		require("orca.mentions").open_picker(buf, win, {
+			cwd = opts.cwd,
+			get_cwd = opts.get_cwd,
+			pos = { pos[1], pos[2] },
+			fallback_literal = literal_on_cancel,
+			resume_insert = from_insert,
+		})
+	end
+
+	vim.keymap.set("i", "@", function()
+		if not (vim.api.nvim_buf_is_valid(buf) and vim.api.nvim_win_is_valid(win)) then
+			return
+		end
+		local pos = vim.api.nvim_win_get_cursor(win)
+		local line = vim.api.nvim_buf_get_lines(buf, pos[1] - 1, pos[1], false)[1] or ""
+		local mentions = require("orca.mentions")
+		if not mentions.should_trigger_at(line, pos[2]) then
+			mentions.insert_at_cursor(buf, win, "@", false, { pos = { pos[1], pos[2] }, trailing_space = false })
+			return
+		end
+		open_mentions(true, "@")
+	end, m)
+	vim.keymap.set("i", "<C-f>", function()
+		open_mentions(true, nil)
+	end, m)
+	vim.keymap.set("n", "@", function()
+		open_mentions(false, nil)
+	end, m)
+end
+
 --- Open a docked inline reply box directly below `parent_win` (no floating pane, zero autocomplete popups).
---- `<C-s>` (Insert & Normal) submits; `<CR>` / `<C-j>` / `<S-CR>` insert a newline; `<C-k>` focuses transcript.
+--- `<C-s>` (Insert & Normal) submits; `<CR>` / `<C-j>` / `<S-CR>` insert a newline; `@` picks files/skills/items; `<C-k>` focuses transcript.
 function M.open_inline_input(parent_win, opts)
 	opts = opts or {}
 	if not parent_win or not vim.api.nvim_win_is_valid(parent_win) then
@@ -639,7 +678,7 @@ function M.open_inline_input(parent_win, opts)
 		else
 			vim.wo[win].winbar = "%#OrcaBrand# ✏️ Reply %#WinBar# "
 				.. esc_wb(current_label)
-				.. "%<%#WinBar#%=%#Comment# <C-s>:send · <CR>:nl · <C-k>:chat "
+				.. "%<%#WinBar#%=%#Comment# @:mention · <C-s>:send · <CR>:nl · <C-k>:chat "
 		end
 	end
 
@@ -744,6 +783,7 @@ function M.open_inline_input(parent_win, opts)
 	vim.keymap.set("i", "<CR>", insert_newline, m)
 	vim.keymap.set("i", "<C-j>", insert_newline, m)
 	vim.keymap.set("i", "<S-CR>", insert_newline, m)
+	bind_mention_keys(buf, win, opts, m)
 	vim.keymap.set({ "n", "i" }, "<C-k>", focus_parent, m)
 	vim.keymap.set("n", "<C-h>", function()
 		if opts.on_focus_left then
@@ -840,6 +880,7 @@ function M.open_composer(opts)
 
 	local m = { buffer = buf, nowait = true, silent = true }
 	vim.keymap.set({ "n", "i" }, "<C-s>", submit, m)
+	bind_mention_keys(buf, win, opts, m)
 	vim.keymap.set("n", "q", cancel, m)
 	vim.keymap.set("n", "<Esc>", cancel, m)
 

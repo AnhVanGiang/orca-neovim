@@ -2982,6 +2982,11 @@ function M.open_dock(opts)
 			height = 4,
 			label = (state.target and state.target.label) or opts.label or "Agent",
 			focus = focus_insert == true,
+			get_cwd = function()
+				return (type(state.wt) == "table" and state.wt.path)
+					or (type(state.target) == "table" and type(state.target.wt) == "table" and state.target.wt.path)
+					or vim.uv.cwd()
+			end,
 			on_submit = submit_reply_text,
 			on_close = close,
 		})

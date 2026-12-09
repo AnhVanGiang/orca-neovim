@@ -260,6 +260,13 @@ function M.get_live_state()
 	return live_state
 end
 
+function M.get_cached_items()
+	if active_hub and active_hub.is_alive() and active_hub.get_items_data then
+		return active_hub.get_items_data()
+	end
+	return {}
+end
+
 function M.reset_live_state()
 	live_state = tree_mod.new_live_state()
 	saved_collapsed = {}
@@ -2182,6 +2189,12 @@ function M.open(opts)
 			label = target_label,
 			notice = pending_q and "Prompt pending in Orca" or nil,
 			focus = focus_insert == true,
+			get_cwd = function()
+				return (state.selected_wt and state.selected_wt.path)
+					or (state.family_root and state.family_root.path)
+					or (state.current_wt and state.current_wt.path)
+					or state.cwd
+			end,
 			on_submit = send_chat_reply_text,
 			on_close = close,
 			on_focus_left = function()
@@ -2717,6 +2730,9 @@ function M.open(opts)
 		tabpage = tabpage,
 		layout = layout,
 		is_alive = is_alive,
+		get_items_data = function()
+			return state.items_data
+		end,
 		close = close,
 		toggle_sidebar = toggle_sidebar,
 		handle_event = function(evt, res)
