@@ -565,7 +565,7 @@ function M.clamp_scroll_bottom(win, buf)
 end
 
 --- Open a docked inline reply box directly below `parent_win` (no floating pane, zero autocomplete popups).
---- `<CR>` (Insert & Normal) and `<C-s>` submit; `<C-j>` / `<S-CR>` insert a newline; `<C-k>` focuses transcript.
+--- `<C-s>` (Insert & Normal) submits; `<CR>` / `<C-j>` / `<S-CR>` insert a newline; `<C-k>` focuses transcript.
 function M.open_inline_input(parent_win, opts)
 	opts = opts or {}
 	if not parent_win or not vim.api.nvim_win_is_valid(parent_win) then
@@ -635,11 +635,11 @@ function M.open_inline_input(parent_win, opts)
 				.. esc_wb(current_notice)
 				.. " %#WinBar# "
 				.. esc_wb(current_label)
-				.. "%<%#WinBar#%=%#Comment# <C-k>+O:Orca · <CR>:queue "
+				.. "%<%#WinBar#%=%#Comment# <C-k>+O:Orca · <C-s>:queue "
 		else
 			vim.wo[win].winbar = "%#OrcaBrand# ✏️ Reply %#WinBar# "
 				.. esc_wb(current_label)
-				.. "%<%#WinBar#%=%#Comment# <CR>:send · <C-j>:nl · <C-k>:chat "
+				.. "%<%#WinBar#%=%#Comment# <C-s>:send · <CR>:nl · <C-k>:chat "
 		end
 	end
 
@@ -740,8 +740,8 @@ function M.open_inline_input(parent_win, opts)
 	end
 
 	local m = { buffer = buf, nowait = true, silent = true }
-	vim.keymap.set({ "n", "i" }, "<CR>", submit, m)
 	vim.keymap.set({ "n", "i" }, "<C-s>", submit, m)
+	vim.keymap.set("i", "<CR>", insert_newline, m)
 	vim.keymap.set("i", "<C-j>", insert_newline, m)
 	vim.keymap.set("i", "<S-CR>", insert_newline, m)
 	vim.keymap.set({ "n", "i" }, "<C-k>", focus_parent, m)

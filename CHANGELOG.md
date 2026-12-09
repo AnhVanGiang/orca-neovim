@@ -20,6 +20,7 @@
 - **Docs & Files tab, toasts & quick jump:** Added Tab `6 Files` (`lua/orca/files.lua`) with bot-folder doc scanner and Orca artifacts, in-editor `vim.notify` toasts (`lua/orca/notify.lua`), `:OrcaJump` (`<leader>oj`), and copy-pasteable agent install instructions in `README.md`.
 
 ### Improved & Fixed
+- **`<C-s>`-only submit across all agent/chat reply boxes:** Changed `<CR>` in inline reply boxes (docked Workspace Chat & `:Orca` Tab `3 💬 Chat`) to insert a newline instead of sending; `<C-s>` is now the unified send key across every chat and composer box.
 - **Fixed `:Orca` Tab `4 🤖 Agents` stuck on `Loading active Orca agents...`:** Fixed an argument-order bug in `cache.fetch("accounts", ...)` that threw before `cli.list_agents` could run, and ensured `reset_tab_caches()` clears all `*_loading` flags when switching sidebar context mid-flight.
 - **Exact wrap/conceal-aware bottom scroll clamping:** Switched `cli.clamp_scroll_bottom` to Neovim's `nvim_win_text_height` with a strict non-overshoot guard so scrolling up and back down past tall wrapped paragraphs never pushes the bottom line / working spinner off-screen.
 - **Explicit `<CR>` loading in `:Orca` sidebar:** Removed `CursorMoved` auto-preview in the left tree so scrolling with `j`/`k` or `]n`/`[n` is instant, never spawns wasted CLI fetches, and only loads a worktree's chat/items when you press `<CR>`.

@@ -1436,11 +1436,17 @@ test("open_worktree_tab opens :tcd tab with right-side docked workspace chat and
 	contains(chat_text, "Hello agent")
 	contains(chat_text, "All tests pass!")
 
-	-- Submitting directly in the inline reply box sends message and clears input (no floating window)
+	-- <CR> inserts a newline without sending; <C-s> submits and clears input (no floating window)
 	vim.api.nvim_set_current_win(input_win)
 	vim.api.nvim_buf_set_lines(input_buf, 0, -1, false, { "Please add a unit test" })
+	vim.api.nvim_win_set_cursor(input_win, { 1, #"Please add a unit test" })
 	vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "x", false)
-	contains(sent_messages[1], "Please add a unit test")
+	eq(#sent_messages, 0)
+	vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("a<CR>line 2<Esc>", true, false, true), "x", false)
+	eq(#sent_messages, 0)
+	eq(vim.api.nvim_buf_get_lines(input_buf, 0, -1, false), { "Please add a unit test", "line 2" })
+	vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-s>", true, false, true), "x", false)
+	contains(sent_messages[1], "Please add a unit test\nline 2")
 	eq(vim.api.nvim_buf_get_lines(input_buf, 0, -1, false), { "" })
 
 	-- Toggling sidebar hides and restores the left Orca sidebar cleanly
