@@ -326,6 +326,26 @@ local function rebalance_worktree_panes(sb_handle, side_w, picker, dock_handle, 
 	end
 end
 
+local function is_diffview_tab(tp)
+	local wins = vim.api.nvim_tabpage_list_wins(tp)
+	if #wins == 0 then
+		return false
+	end
+	local has_diffview = false
+	for _, w in ipairs(wins) do
+		local b = vim.api.nvim_win_get_buf(w)
+		local name = vim.api.nvim_buf_get_name(b)
+		local ft = vim.bo[b].filetype or ""
+		if vim.startswith(name, "orca://") then
+			return false
+		end
+		if vim.startswith(name, "diffview://") or vim.startswith(ft, "Diffview") then
+			has_diffview = true
+		end
+	end
+	return has_diffview
+end
+
 --- Open or reuse a Neovim tab :tcd'd to wt.path inside this single nvim instance,
 --- docking the far-left Orca Sidebar + 50:50 Dir Tree & Live Workspace Chat (Orca ADE layout).
 function M.open_worktree_tab(wt, display_name, opts)
@@ -354,7 +374,7 @@ function M.open_worktree_tab(wt, display_name, opts)
 	local picker_mode = opts.picker or (M.config.worktrees and M.config.worktrees.picker) or "explorer"
 
 	for idx, tp in ipairs(vim.api.nvim_list_tabpages()) do
-		if tp ~= hub_tab then
+		if tp ~= hub_tab and not is_diffview_tab(tp) then
 			local tab_cwd = cli.normalize_path(vim.fn.getcwd(-1, idx))
 			if tab_cwd == target then
 				vim.api.nvim_set_current_tabpage(tp)
@@ -366,30 +386,39 @@ function M.open_worktree_tab(wt, display_name, opts)
 						single_empty_win = existing_wins[1]
 					end
 				end
-				local dock_handle = nil
-				if want_dock then
-					dock_handle = chat.open_dock({
+				if single_empty_win then
+					-- Upgrade a brand-new blank tab (e.g. initial tab 1) into the full 3-pane layout
+					local dock_handle = nil
+					if want_dock then
+						dock_handle = chat.open_dock({
+							wt = wt,
+							label = display_name,
+							session_id = opts.session_id,
+							width = half_width,
+							focus = false,
+						})
+					end
+					local picker = nil
+					if picker_mode == "explorer" then
+						picker = open_worktree_dir_tree(path, single_empty_win, dock_handle, half_width)
+					end
+					local sb_handle = nil
+					if want_sidebar then
+						sb_handle = sidebar.open({
+							width = side_w,
+							current_wt = wt,
+							focus = false,
+						})
+					end
+					rebalance_worktree_panes(sb_handle, side_w, picker, dock_handle, half_width)
+				elseif opts.session_id and want_dock then
+					-- Explicit session deep-link: retarget or open dock without disturbing existing widths/sidebar
+					chat.open_dock({
 						wt = wt,
 						label = display_name,
 						session_id = opts.session_id,
-						width = half_width,
 						focus = false,
 					})
-				end
-				local picker = nil
-				if single_empty_win and picker_mode == "explorer" then
-					picker = open_worktree_dir_tree(path, single_empty_win, dock_handle, half_width)
-				end
-				local sb_handle = nil
-				if want_sidebar then
-					sb_handle = sidebar.open({
-						width = side_w,
-						current_wt = wt,
-						focus = false,
-					})
-				end
-				if single_empty_win or sb_handle then
-					rebalance_worktree_panes(sb_handle, side_w, picker, dock_handle, half_width)
 				end
 				cli.notify("Switched to workspace: " .. (display_name or vim.fs.basename(path)))
 				return

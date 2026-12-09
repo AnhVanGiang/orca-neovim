@@ -1436,6 +1436,18 @@ test("open_worktree_tab opens :tcd tab with right-side docked workspace chat and
 	eq(#vim.api.nvim_tabpage_list_wins(0), 4)
 	eq(orca.toggle_sidebar(), false)
 
+	-- Re-entering the same worktree redirects to this tab without reopening hidden panes or resetting widths
+	local wt_tp = vim.api.nvim_get_current_tabpage()
+	local tab_count = #vim.api.nvim_list_tabpages()
+	pcall(vim.api.nvim_win_set_width, dock_win, 30)
+	local custom_w = vim.api.nvim_win_get_width(dock_win)
+	vim.api.nvim_set_current_tabpage(vim.api.nvim_list_tabpages()[1])
+	orca.open_worktree_tab(wt, "demo-wt")
+	eq(vim.api.nvim_get_current_tabpage(), wt_tp)
+	eq(#vim.api.nvim_list_tabpages(), tab_count)
+	eq(#vim.api.nvim_tabpage_list_wins(0), 3)
+	eq(vim.api.nvim_win_get_width(dock_win), custom_w)
+
 	-- Toggling chat dock closes BOTH transcript and inline input box cleanly
 	eq(orca.toggle_chat_dock(), false)
 	eq(#vim.api.nvim_tabpage_list_wins(0), 1)
