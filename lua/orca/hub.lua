@@ -41,6 +41,7 @@ local STATUS_BADGE = {
 	["needs-you"] = { text = " ! NEEDS YOU ", hl = "OrcaNeedsYou" },
 	needs_you = { text = " ! NEEDS YOU ", hl = "OrcaNeedsYou" },
 	replied = { text = " ◷ replied   ", hl = "OrcaWorking" },
+	done = { text = " ✓ done      ", hl = "DiagnosticOk" },
 	in_progress = { text = " ● working   ", hl = "OrcaWorking" },
 	["in-progress"] = { text = " ● working   ", hl = "OrcaWorking" },
 	waiting = { text = " ◷ waiting   ", hl = "OrcaWaiting" },
@@ -3164,6 +3165,20 @@ function M.open(opts)
 	end
 	vim.keymap.set("x", "<CR>", quote_chat_selection, map_opts)
 	vim.keymap.set("x", "r", quote_chat_selection, map_opts)
+
+	vim.keymap.set("n", "s", function()
+		local entry = current_row_entry()
+		if entry and entry.kind == "item" then
+			items_mod.set_item_status(entry.item, {
+				on_sent = function()
+					if is_alive() then
+						load_items(true)
+						refresh_bot_needs_bg(true)
+					end
+				end,
+			})
+		end
+	end, map_opts)
 
 	vim.keymap.set("n", "o", function()
 		if TABS[state.tab].id == "chat" and is_alive() then

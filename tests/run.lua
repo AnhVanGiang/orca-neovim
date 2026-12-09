@@ -1961,14 +1961,26 @@ end)
 
 test("items marks replied needs-you items optimistically, nudges bot, and tree stores agent.usage.snapshot", function()
 	items_mod.reset_counts()
+	items_mod.configure({ reply_nudge = true })
 	local it = { number = 183, title = "Deploy", status = "needs-you", version = 4 }
 	local payload = items_mod.format_reply_payload(it, "Re: item #183\n\nGo ahead")
 	contains(payload, "Go ahead")
-	contains(payload, "please update item #183 status from needs-you to in-progress")
+	contains(payload, "please clear needs-you on item #183 and update its status accordingly")
 
-	-- Optimistic replied state flips needs-you -> replied until version or status advances
+	-- Explicit target status (e.g. done) and configurable reply_nudge (false / custom template)
+	local done_payload = items_mod.format_reply_payload(it, "Shipped", "done")
+	contains(done_payload, "please set item #183 status to done")
+	items_mod.configure({ reply_nudge = false })
+	eq(items_mod.format_reply_payload(it, "Plain reply"), "Plain reply")
+	items_mod.configure({ reply_nudge = "Custom #{number} ({status})" })
+	contains(items_mod.format_reply_payload(it, "Hi"), "Custom #183 (needs-you)")
+	items_mod.configure({ reply_nudge = true })
+
+	-- Optimistic replied / done state flips until version or status advances
 	items_mod.mark_replied(it)
 	eq(items_mod.effective_status(it), "replied")
+	items_mod.mark_replied(it, "done")
+	eq(items_mod.effective_status(it), "done")
 	-- Newer version or changed status clears optimistic override automatically
 	eq(items_mod.effective_status({ number = 183, status = "needs-you", version = 5 }), "needs-you")
 	eq(items_mod.effective_status(it), "needs-you")

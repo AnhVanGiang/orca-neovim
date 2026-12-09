@@ -64,6 +64,9 @@ local DEFAULT_CONFIG = {
 		virt_max_len = 64,
 		highlight_line = true,
 	},
+	items = {
+		reply_nudge = true, -- true (status-neutral nudge) | false (disable) | string template with {number}/{status}
+	},
 	keymaps = {
 		enabled = true,
 		prefix = "<leader>o", -- string | false (collision-free with LazyVim; remap in one line or set false)
@@ -1694,6 +1697,7 @@ function M.setup(opts)
 	M._setup_done = true
 	cache.configure(M.config.cache)
 	comments.setup(M.config.comments)
+	items.configure(M.config.items)
 	notify.setup(M.config.notifications)
 	register_keymaps(M.config.keymaps)
 	local km = M.config.keymaps

@@ -8,7 +8,17 @@ local M = {
 	bot_needs_counts = {},
 }
 
-local replied_items = {} -- [item_number] = { version = number|nil, replied_at = ms }
+local item_config = {
+	reply_nudge = true, -- true (status-neutral nudge) | false (disabled) | string template with {number}/{status}
+}
+
+function M.configure(cfg)
+	if type(cfg) == "table" and cfg.reply_nudge ~= nil then
+		item_config.reply_nudge = cfg.reply_nudge
+	end
+end
+
+local replied_items = {} -- [item_number] = { version = number|nil, replied_at = ms, status = string, raw_status = string }
 
 function M.reset_counts()
 	M.bot_needs_counts = {}
@@ -20,17 +30,21 @@ local function is_needs_you(status)
 	return status == "needs-you" or status == "needs_you"
 end
 
---- Mark a needs-you item as optimistically replied until Orca updates its version/status.
-local function mark_replied(item)
+--- Mark an item with an optimistic local status (`replied`, `done`, `in-progress`, `waiting`, `planned`)
+--- until Orca updates its version or real status.
+local function mark_replied(item, optimistic_status)
 	if type(item) ~= "table" or not item.number then
 		return
 	end
-	if not is_needs_you(item.status) then
+	local target = optimistic_status or (is_needs_you(item.status) and "replied" or nil)
+	if not target then
 		return
 	end
 	replied_items[item.number] = {
 		version = tonumber(item.version),
 		replied_at = vim.uv.now(),
+		status = target,
+		raw_status = item.status or "",
 	}
 end
 
@@ -40,7 +54,7 @@ local function clear_replied(item_number)
 	end
 end
 
---- Return effective display status (maps locally-replied needs-you items to `replied` until Orca catches up).
+--- Return effective display status (maps locally-updated items to their optimistic status until Orca catches up).
 local function effective_status(item)
 	if type(item) ~= "table" then
 		return ""
@@ -53,23 +67,45 @@ local function effective_status(item)
 	local expired = rec.replied_at and (vim.uv.now() - rec.replied_at) > 600000
 	local ver = tonumber(item.version)
 	local version_changed = rec.version ~= nil and ver ~= nil and ver > rec.version
-	if expired or version_changed or not is_needs_you(raw) then
+	local status_changed = rec.raw_status ~= "" and raw ~= rec.raw_status
+	if expired or version_changed or status_changed then
 		replied_items[item.number] = nil
 		return raw
 	end
-	return "replied"
+	return rec.status or "replied"
 end
 
-local function format_reply_payload(item, body_text)
+local function format_reply_payload(item, body_text, target_status)
 	local text = tostring(body_text or "")
-	if type(item) == "table" and is_needs_you(item.status) and item.number then
-		text = text
+	if type(item) ~= "table" or not item.number then
+		return text
+	end
+	if type(target_status) == "string" and target_status ~= "" then
+		return text
 			.. string.format(
-				"\n\n_Replied from Neovim — please update item #%d status from needs-you to in-progress._",
-				item.number
+				"\n\n_Updated from Neovim — please set item #%d status to %s._",
+				item.number,
+				target_status
 			)
 	end
+	if not is_needs_you(item.status) then
+		return text
+	end
+	local nudge = item_config.reply_nudge
+	if nudge == false or nudge == "" then
+		return text
+	end
+	if type(nudge) == "string" then
+		local rendered = nudge
+			:gsub("{number}", tostring(item.number))
+			:gsub("{status}", tostring(item.status or ""))
+		return text .. "\n\n" .. rendered
+	end
 	return text
+		.. string.format(
+			"\n\n_Replied from Neovim — please clear needs-you on item #%d and update its status accordingly._",
+			item.number
+		)
 end
 
 local function recompute_total_needs()
@@ -1005,6 +1041,63 @@ local function answer_item(item, ask, opts)
 	ask_next(1)
 end
 
+--- Quick 1-click status setter (`s` on Items tab / item detail): asks the bot to set the item's status
+--- (`done`, `in-progress`, `waiting`, `planned`) and updates the local optimistic badge immediately.
+local function set_item_status(item, opts)
+	opts = opts or {}
+	if type(item) ~= "table" or not item.number then
+		return
+	end
+	local chat_id = item.chat and item.chat.id
+	local bot_name = (item.owner and item.owner.name) or item._botName or "Bot"
+	if not chat_id then
+		cli.notify("Item #" .. tostring(item.number) .. " has no linked bot chat", vim.log.levels.WARN)
+		return
+	end
+
+	local choices = {
+		{ status = "done", label = "✓ done — mark item completed / closed" },
+		{ status = "in-progress", label = "● in-progress — continue working on item" },
+		{ status = "waiting", label = "◷ waiting — waiting on external input / CI" },
+		{ status = "planned", label = "○ planned — move back to planned backlog" },
+	}
+	vim.ui.select(choices, {
+		prompt = string.format("Set status for item #%d (%s):", item.number, item.title or ""),
+		format_item = function(c)
+			return c.label
+		end,
+	}, function(choice)
+		if not choice then
+			return
+		end
+		local msg = string.format(
+			"Re: item #%d (%s)\n\nPlease update item #%d status to `%s`.",
+			item.number,
+			item.title or "",
+			item.number,
+			choice.status
+		)
+		chat.send_to_session(chat_id, bot_name, msg, function(ok, req_id)
+			if ok then
+				mark_replied(item, choice.status)
+				cache.invalidate("items:")
+				if opts.on_sent then
+					opts.on_sent(item, choice.status)
+				end
+				if req_id then
+					chat.wait_request(req_id, function()
+						clear_replied(item.number)
+						cache.invalidate("items:")
+						if opts.on_sent then
+							opts.on_sent(item, choice.status)
+						end
+					end)
+				end
+			end
+		end)
+	end)
+end
+
 function M.open_item_detail(item_number, bot_name, opts)
 	opts = opts or {}
 	cli.run({ "bot", "item", "show", tostring(item_number), "--json" }, function(res, err)
@@ -1024,7 +1117,7 @@ function M.open_item_detail(item_number, bot_name, opts)
 		local buf, win, close = cli.open_float({
 			lines = lines,
 			title = string.format("📋 %s · Item #%d [%s]", item._botName or "Bot", item.number, item.status or ""),
-			footer = "a: answer · <CR>/o: open MR/doc · D: git diff · b: browser · r: chat · O: GUI · q: close",
+			footer = "a: answer · s: status · <CR>/o: open MR/doc · D: git diff · b: browser · r: chat · O: GUI · q: close",
 			ft = "markdown",
 		})
 
@@ -1076,6 +1169,17 @@ function M.open_item_detail(item_number, bot_name, opts)
 		-- Keep detail float open while answering so user can read context & option details
 		vim.keymap.set("n", "a", function()
 			answer_item(item, ask, {
+				on_sent = function(sent_item)
+					close()
+					if opts.on_sent then
+						opts.on_sent(sent_item)
+					end
+				end,
+			})
+		end, { buffer = buf, nowait = true, silent = true })
+
+		vim.keymap.set("n", "s", function()
+			set_item_status(item, {
 				on_sent = function(sent_item)
 					close()
 					if opts.on_sent then
@@ -1362,6 +1466,7 @@ M.mark_replied = mark_replied
 M.clear_replied = clear_replied
 M.effective_status = effective_status
 M.format_reply_payload = format_reply_payload
+M.set_item_status = set_item_status
 M.parse_mr_url = parse_mr_url
 M.extract_attachments = extract_attachments
 M.open_attachment = open_attachment
