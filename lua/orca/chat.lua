@@ -1431,7 +1431,7 @@ function M.open_dock(opts)
 			return
 		end
 		state.timer = vim.uv.new_timer()
-		state.timer:start(1200, 1200, function()
+		state.timer:start(450, 450, function()
 			vim.schedule(function()
 				if state.closed or not is_visible() then
 					stop_poll()

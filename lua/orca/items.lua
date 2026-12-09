@@ -213,11 +213,20 @@ local function answer_item(item, ask, opts)
 	end
 
 	local function deliver(body_text)
-		chat.send_to_session(chat_id, bot_name, body_text, function(ok)
+		chat.send_to_session(chat_id, bot_name, body_text, function(ok, req_id)
 			if ok then
 				cache.invalidate("items:")
 				if opts.on_sent then
 					opts.on_sent(item)
+				end
+				-- Re-sync items once the bot finishes processing the reply so `needs-you` clears automatically
+				if req_id then
+					chat.wait_request(req_id, function()
+						cache.invalidate("items:")
+						if opts.on_sent then
+							opts.on_sent(item)
+						end
+					end)
 				end
 			end
 		end)

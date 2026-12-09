@@ -17,7 +17,7 @@ local DEFAULT_CONFIG = {
 		sidebar = true, -- 2-pane Orca GUI layout with left bots/workspaces tree (toggle with S or <C-b>)
 		sidebar_width = 32, -- columns for left tree sidebar
 		collapse_workspaces = false, -- start with the WORKSPACES worktree section collapsed (toggle with W)
-		poll_interval_ms = 8000, -- background CLI status sync while :Orca is visible & focused
+		poll_interval_ms = 3000, -- background CLI status sync while :Orca is visible & focused (async, non-blocking)
 	},
 	worktrees = {
 		open = "tab", -- "tab" (single nvim tab per worktree) | "orca_nvim" (separate nvim in Orca)
@@ -1342,7 +1342,7 @@ function M.open_hub(tab, opts)
 		sidebar = opts.sidebar ~= nil and opts.sidebar or (hcfg.sidebar == false and false or nil),
 		sidebar_width = opts.sidebar_width or hcfg.sidebar_width or 32,
 		collapse_workspaces = opts.collapse_workspaces ~= nil and opts.collapse_workspaces or (hcfg.collapse_workspaces == true),
-		poll_interval_ms = opts.poll_interval_ms or hcfg.poll_interval_ms or 8000,
+		poll_interval_ms = opts.poll_interval_ms or hcfg.poll_interval_ms or 3000,
 		focus = opts.focus,
 		files_docs_only = opts.files_docs_only == true,
 		workspace_id = opts.workspace_id,

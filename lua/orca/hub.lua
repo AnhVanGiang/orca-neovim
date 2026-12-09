@@ -321,8 +321,8 @@ local function open_help_float(tab_id)
 		"## Left Sidebar Tree",
 		"- `j` / `k` — Move cursor (auto-updates right pane after 120ms)",
 		"- `]n` / `[n` — Jump to next / previous needs-you row",
-		"- `<CR>` — Enter workspace session (`:tcd` tab + right-side live agent Chat dock), or toggle fold on section/repo/bot",
-		"- `e` — Enter bot or worktree session (`:tcd` tab + right-side live Chat dock)",
+		"- `<CR>` — Open selected worktree / bot in Tab `3 Chat` + inline reply (stays in `:Orca`), or toggle fold on section/repo",
+		"- `e` — Open worktree in a full 3-pane code tab (`[Orca Sidebar | Dir Tree 50% | Live Chat 50%]`)",
 		"- `m` — Reply to selected bot / worktree's active agent (multi-line composer)",
 		"- `l` / `h` / `za` — Expand / collapse node (or jump to parent / detail pane)",
 		"- `W` — Collapse or expand the `WORKSPACES` section",
@@ -347,7 +347,9 @@ local function open_help_float(tab_id)
 		},
 		chat = {
 			"## Chat View",
-			"- `m` — Compose multi-line reply (`<C-s>` to send)",
+			"- `i` / `m` — Focus inline reply box (`<CR>` sends, `<C-j>` newline, `<C-k>` back to transcript)",
+			"- `N` — Launch a new agent chat (pick agent, model, effort)",
+			"- `O` — Focus this chat session in Orca GUI",
 			"- `R` — Refresh latest messages",
 			"- `/` — Pick another agent/bot chat",
 		},
@@ -1696,7 +1698,7 @@ function M.open(opts)
 			return
 		end
 		state.chat_timer = vim.uv.new_timer()
-		state.chat_timer:start(1200, 1200, function()
+		state.chat_timer:start(450, 450, function()
 			vim.schedule(function()
 				if not is_visible() or TABS[state.tab].id ~= "chat" then
 					stop_chat_poll()
@@ -3013,15 +3015,29 @@ function M.open(opts)
 			if row.kind == "section" or row.kind == "repo" then
 				toggle_fold(row)
 			elseif row.kind == "worktree" and row.wt then
-				require("orca").open_worktree(row.wt, row.label)
+				select_tree_node(row)
+				local best = tree_mod.pick_best_agent(row.wt, live_state.agents)
+				if best and best.session_id then
+					state.chat_session_id = best.session_id
+					state.chat_label = best.label or row.label
+				end
+				switch_tab(TAB_INDEX.chat)
+				if chat_input_box and chat_input_box.is_alive() then
+					chat_input_box.focus(false)
+				elseif vim.api.nvim_win_is_valid(win) then
+					vim.api.nvim_set_current_win(win)
+				end
 			elseif row.kind == "bot" then
 				select_tree_node(row)
 				if row.has_children then
 					toggle_fold(row)
-				elseif row.wt then
-					require("orca").open_worktree(row.wt, row.label)
-				elseif vim.api.nvim_win_is_valid(win) then
-					vim.api.nvim_set_current_win(win)
+				else
+					switch_tab(TAB_INDEX.chat)
+					if chat_input_box and chat_input_box.is_alive() then
+						chat_input_box.focus(false)
+					elseif vim.api.nvim_win_is_valid(win) then
+						vim.api.nvim_set_current_win(win)
+					end
 				end
 			elseif row.kind == "all" then
 				select_tree_node(row)
