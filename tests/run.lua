@@ -633,9 +633,9 @@ test("hub renders errors cleanly on CLI failure and avoids g vs g? conflict", fu
 	eq(g_map.buffer, nil)
 	local o_map = vim.fn.maparg("O", "n", false, true)
 	eq(o_map.buffer, 1)
-	-- Standalone TUI bot/tree switcher maps `B` and `s` exist
+	-- Standalone TUI bot/tree switcher map `B` exists, and winbar places %< after tabs
 	eq(vim.fn.maparg("B", "n", false, true).buffer, 1)
-	eq(vim.fn.maparg("s", "n", false, true).buffer, 1)
+	contains(vim.wo[vim.api.nvim_get_current_win()].winbar, "%<%=")
 
 	vim.api.nvim_feedkeys("q", "x", false)
 	cli.list_workspaces = orig_list
@@ -1143,6 +1143,120 @@ test("notify emits in-editor toasts on needs_you and working->done transitions w
 	contains(captured[2].msg, "acme-api/feat-auth")
 
 	vim.notify = orig_notify
+	hub.reset_live_state()
+	notify_mod.reset()
+	cache.clear()
+end)
+
+test("P0 regressions: best agent selection, poll reconciliation, per-bot statusline, preview keys, and OrcaJump", function()
+	cache.clear()
+	items_mod.reset_counts()
+	hub.reset_live_state()
+	notify_mod.reset()
+
+	-- 1) B1: pick_best_agent prefers blocked agent over earlier done agent and labels honestly
+	local wt = {
+		worktreeId = "wt-multi",
+		displayName = "feat-auth",
+		bot = "bot-alpha",
+		agents = {
+			{ paneKey = "p-old", orcaSessionId = "s-done", state = "done", updatedAt = 1000, taskTitle = "Old task" },
+			{ paneKey = "p-blk", orcaSessionId = "s-blocked", state = "blocked", updatedAt = 2000, taskTitle = "Need approval" },
+		},
+	}
+	local best = tree_mod.pick_best_agent(wt, {})
+	eq(best.session_id, "s-blocked")
+	contains(best.label, "feat-auth")
+	contains(best.label, "Need approval")
+
+	-- 2) B4: newer polled `done` overrides older live `blocked`, and reconcile_live_agents drops stale entries
+	local live = tree_mod.new_live_state()
+	tree_mod.apply_event(live, {
+		type = "agent.status.changed",
+		workspaceId = "wt-reconcile",
+		paneKey = "p-1",
+		state = "blocked",
+		receivedAt = 1000,
+	})
+	local polled_wt = {
+		worktreeId = "wt-reconcile",
+		displayName = "fix-bug",
+		agents = { { paneKey = "p-1", state = "done", updatedAt = 2000 } },
+	}
+	local st = tree_mod.evaluate_worktree_status(polled_wt, live.agents, 0)
+	eq(st.state, "idle")
+	tree_mod.reconcile_live_agents(live, { polled_wt })
+	eq(live.agents["wt-reconcile"], nil)
+
+	-- 3) B5: single-bot item fetch preserves other bots' needs-you counts in statusline
+	local orig_run = cli.run
+	cli.run = function(args, cb)
+		if args[1] == "bot" and args[2] == "item" and args[3] == "list" then
+			local b = args[5]
+			if b == "bot-a" then
+				cb({ botName = "bot-a", items = { { number = 1, status = "needs-you", title = "Review A" } } }, nil)
+			else
+				cb({ botName = "bot-b", items = { { number = 2, status = "planned", title = "Plan B" } } }, nil)
+			end
+			return
+		end
+		cb({}, nil)
+	end
+	items_mod.fetch_items_for_bots({ "bot-a", "bot-b" }, function() end, { force = true })
+	eq(items_mod.last_needs_you_count, 1)
+	items_mod.fetch_items_for_bots({ "bot-b" }, function() end, { force = true })
+	eq(items_mod.last_needs_you_count, 1)
+
+	-- 4) B6: files preview float maps e, b, O on the preview buffer
+	local dir = make_tmp_dir("preview_keys")
+	local md_path = dir .. "/report.md"
+	vim.fn.writefile({ "# Agent Report", "Looks good." }, md_path)
+	files.open_file({ path = "report.md", abs = md_path, ext = "md", badge = "MD", is_binary = false }, { mode = "preview" })
+	local pbuf = vim.api.nvim_get_current_buf()
+	eq(vim.fn.maparg("e", "n", false, true).buffer, 1)
+	eq(vim.fn.maparg("b", "n", false, true).buffer, 1)
+	eq(vim.fn.maparg("O", "n", false, true).buffer, 1)
+	vim.api.nvim_feedkeys("q", "x", false)
+
+	-- 5) P0-1: toast stores last_attention and jump_to_attention deep-links :Orca straight into Chat on that session
+	local orig_notify = vim.notify
+	local orig_list = cli.list_workspaces
+	local orig_bots = cli.list_bots
+	local read_addrs = {}
+	vim.notify = function() end
+	cli.list_workspaces = function(cb)
+		cb({ wt }, nil)
+	end
+	cli.list_bots = function(cb)
+		cb({}, nil)
+	end
+	cli.run = function(args, cb)
+		if args[1] == "agent" and args[2] == "read" then
+			table.insert(read_addrs, args[3])
+			cb({ state = "blocked", entries = { { role = "assistant", text = "Please approve" } } }, nil)
+			return
+		end
+		cb({}, nil)
+	end
+	orca.on_event({
+		type = "agent.status.changed",
+		workspaceId = "wt-multi",
+		paneKey = "p-blk",
+		sessionId = "s-blocked",
+		state = "blocked",
+		title = "Need approval",
+	})
+	ok(notify_mod.get_last_attention() ~= nil, "expected last_attention recorded")
+	eq(orca.jump_to_attention(), true)
+	eq(vim.bo[vim.api.nvim_get_current_buf()].filetype, "orca")
+	eq(read_addrs[1], "orca_session_id:s-blocked")
+
+	vim.api.nvim_feedkeys("q", "x", false)
+	vim.notify = orig_notify
+	cli.run = orig_run
+	cli.list_workspaces = orig_list
+	cli.list_bots = orig_bots
+	items_mod.reset_counts()
 	hub.reset_live_state()
 	notify_mod.reset()
 	cache.clear()

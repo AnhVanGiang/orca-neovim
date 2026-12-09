@@ -45,6 +45,7 @@ local DEFAULT_CONFIG = {
 		on_done = true, -- notify when a working agent finishes
 		only_outside_hub = false, -- set true to suppress toasts while viewing the :Orca tab
 		cooldown_ms = 3000, -- minimum interval per pane+state to avoid duplicate spam
+		item_poll_ms = 60000, -- slow background bot-item poll when focused (0 to disable)
 	},
 	comments = {
 		sign_text = "◆",
@@ -57,6 +58,7 @@ local DEFAULT_CONFIG = {
 		prefix = "<leader>o", -- string | false (collision-free with LazyVim; remap in one line or set false)
 		force = false, -- never overwrite existing user/LazyVim mappings unless explicitly true
 		hub = "O",
+		jump = "j",
 		worktrees = "w",
 		worktrees_all = "W",
 		agents = "a",
@@ -84,6 +86,9 @@ local M = {
 }
 
 local preload_scheduled = false
+local item_poll_started = false
+local item_poll_timer = nil
+local item_poll_seeded = false
 
 local registered_keymaps = {}
 
@@ -798,7 +803,35 @@ function M.open_hub(tab, opts)
 		poll_interval_ms = opts.poll_interval_ms or hcfg.poll_interval_ms or 8000,
 		focus = opts.focus,
 		files_docs_only = opts.files_docs_only == true,
+		workspace_id = opts.workspace_id,
+		bot_name = opts.bot_name,
+		node_id = opts.node_id,
+		session_id = opts.session_id,
+		chat_label = opts.chat_label,
 	})
+end
+
+--- Jump directly to the latest alerted agent or bot item (`:OrcaJump` / `<leader>oj`).
+function M.jump_to_attention()
+	local target = notify.get_last_attention()
+	if target then
+		if target.kind == "item" then
+			M.open_hub("items", {
+				bot_name = target.bot_name,
+				focus = "detail",
+			})
+			return true
+		end
+		M.open_hub("chat", {
+			workspace_id = target.workspaceId or target.workspaceListId,
+			session_id = target.sessionId,
+			chat_label = target.title,
+			focus = "detail",
+		})
+		return true
+	end
+	M.open_hub("items", { focus = "tree" })
+	return false
 end
 
 function M.open_current_file()
@@ -910,6 +943,9 @@ local function register_keymaps(km)
 	bind("n", km.hub, function()
 		M.open_hub()
 	end, "Orca: Open tabbed hub (:Orca)")
+	bind("n", km.jump, function()
+		M.jump_to_attention()
+	end, "Orca: Jump to latest needs-you agent or item (:OrcaJump)")
 	bind("n", km.worktrees, function()
 		M.pick_worktrees({ scope = "tree" })
 	end, "Orca: Worktrees (this tree)")
@@ -996,6 +1032,83 @@ function M.setup(opts)
 	comments.setup(M.config.comments)
 	notify.setup(M.config.notifications)
 	register_keymaps(M.config.keymaps)
+	local km = M.config.keymaps
+	if type(km) == "table" and km.enabled ~= false and type(km.prefix) == "string" and km.prefix ~= "" and type(km.jump) == "string" and km.jump ~= "" then
+		notify.set_jump_hint(km.prefix .. km.jump)
+	else
+		notify.set_jump_hint(":OrcaJump")
+	end
+
+	-- Slow FocusGained/FocusLost-gated background bot-item poll so bot `needs-you` items
+	-- update statusline and emit toasts even while :Orca is closed.
+	local item_poll_ms = M.config.notifications and tonumber(M.config.notifications.item_poll_ms) or 60000
+	if not item_poll_started and item_poll_ms > 0 and #vim.api.nvim_list_uis() > 0 then
+		item_poll_started = true
+		local bg_focused = true
+		local function poll_bot_items()
+			if not bg_focused or vim.v.exiting ~= 0 then
+				return
+			end
+			cli.list_bots(function(bots)
+				if not bots or #bots == 0 then
+					return
+				end
+				local names = {}
+				for _, b in ipairs(bots) do
+					if type(b.name) == "string" and b.name ~= "" then
+						table.insert(names, b.name)
+					end
+				end
+				if #names == 0 then
+					return
+				end
+				items.fetch_items_for_bots(names, function(list)
+					local hub_tp = hub.get_tabpage()
+					local hub_visible = hub_tp ~= nil and vim.api.nvim_get_current_tabpage() == hub_tp
+					local silent_seed = not item_poll_seeded
+					item_poll_seeded = true
+					notify.sync_items(list, { silent_seed = silent_seed, hub_visible = hub_visible })
+					pcall(vim.cmd.redrawstatus)
+				end, { force = true, silent = true })
+			end, { force = false, silent = true })
+		end
+		local function start_item_timer()
+			if item_poll_timer then
+				return
+			end
+			item_poll_timer = vim.uv.new_timer()
+			item_poll_timer:start(item_poll_ms, item_poll_ms, function()
+				vim.schedule(poll_bot_items)
+			end)
+		end
+		local function stop_item_timer()
+			if item_poll_timer then
+				pcall(item_poll_timer.stop, item_poll_timer)
+				pcall(item_poll_timer.close, item_poll_timer)
+				item_poll_timer = nil
+			end
+		end
+		local item_au = vim.api.nvim_create_augroup("orca_bg_item_poll", { clear = true })
+		vim.api.nvim_create_autocmd("FocusLost", {
+			group = item_au,
+			callback = function()
+				bg_focused = false
+				stop_item_timer()
+			end,
+		})
+		vim.api.nvim_create_autocmd("FocusGained", {
+			group = item_au,
+			callback = function()
+				bg_focused = true
+				start_item_timer()
+			end,
+		})
+		vim.api.nvim_create_autocmd("VimLeavePre", {
+			group = item_au,
+			callback = stop_item_timer,
+		})
+		start_item_timer()
+	end
 
 	-- Schedule non-blocking eager background preload once on interactive Neovim startup
 	if not preload_scheduled and M.config.preload and M.config.preload.enabled ~= false and #vim.api.nvim_list_uis() > 0 then
@@ -1018,6 +1131,7 @@ function M.setup(opts)
 
 	local hub_subcommands = {
 		"tree",
+		"jump",
 		"items",
 		"worktrees",
 		"mrs",
@@ -1037,6 +1151,8 @@ function M.setup(opts)
 			M.open_hub()
 		elseif sub == "tree" then
 			M.open_hub(nil, { focus = "tree" })
+		elseif sub == "jump" then
+			M.jump_to_attention()
 		elseif sub == "docs" then
 			M.open_hub("files", { files_docs_only = true })
 		elseif
@@ -1171,9 +1287,13 @@ function M.setup(opts)
 	end, { desc = "Open all changed files in Orca diff view" })
 
 	vim.api.nvim_create_user_command("OrcaPreload", function(cmd_opts)
-		M.preload({ force = cmd_opts.bang or true })
+		M.preload({ force = cmd_opts.bang == true })
 		cli.notify("Warming Orca caches in background...", vim.log.levels.INFO)
-	end, { bang = true, desc = "Warm Orca caches (workspaces, items, agents, MRs) in background" })
+	end, { bang = true, desc = "Warm Orca caches (workspaces, items, agents, MRs) in background (! forces bypass)" })
+
+	vim.api.nvim_create_user_command("OrcaJump", function()
+		M.jump_to_attention()
+	end, { desc = "Jump directly to the latest needs-you agent or bot item in :Orca" })
 
 	vim.api.nvim_create_user_command("OrcaCacheClear", function()
 		cache.clear()

@@ -18,7 +18,18 @@ M.STATUS_STYLE = {
 	idle = { glyph = "·", hl = "Comment" },
 }
 
-local function normalize_agent_state(state)
+local function to_epoch_ms(ts)
+	if type(ts) ~= "number" or ts <= 0 then
+		return 0
+	end
+	-- Only convert real Unix-second timestamps (~1e9..1e11) to ms; leave ms or small monotonic numbers untouched.
+	if ts >= 1e9 and ts < 1e11 then
+		return ts * 1000
+	end
+	return ts
+end
+
+function M.normalize_agent_state(state)
 	if type(state) ~= "string" then
 		return nil
 	end
@@ -29,13 +40,18 @@ local function normalize_agent_state(state)
 	if s == "working" or s == "running" or s == "in_progress" or s == "in-progress" then
 		return "working"
 	end
-	if s == "done" or s == "completed" or s == "idle" then
+	if s == "done" or s == "completed" then
 		return "done"
+	end
+	if s == "idle" then
+		return "idle"
 	end
 	return nil
 end
 
-local function make_status(needs, working, unread, has_active_or_done, active_tool)
+local normalize_agent_state = M.normalize_agent_state
+
+local function make_status(needs, working, unread, recently_done, active_tool)
 	local state = "idle"
 	if needs > 0 then
 		state = "needs_you"
@@ -43,7 +59,7 @@ local function make_status(needs, working, unread, has_active_or_done, active_to
 		state = "working"
 	elseif unread then
 		state = "unread"
-	elseif has_active_or_done then
+	elseif recently_done then
 		state = "done"
 	end
 	return {
@@ -74,16 +90,103 @@ local function live_agents_for_wt(wt, live_agents)
 	return nil
 end
 
---- Compute the direct status of a single workspace/worktree, overlaying real-time push state.
+--- Pick the most actionable agent session for a workspace (needs_you > working > most recent updatedAt > first).
+--- Returns { session_id, label, state, pane_key } or nil.
+function M.pick_best_agent(wt, live_agents)
+	if type(wt) ~= "table" then
+		return nil
+	end
+	local live = live_agents_for_wt(wt, live_agents)
+	local candidates = {}
+	local seen_sid = {}
+
+	local ws_name = wt.displayName or cli.short_branch(wt.branch) or cli.repo_label(wt) or ""
+
+	if type(wt.agents) == "table" then
+		for idx, ag in ipairs(wt.agents) do
+			local sid = type(ag.orcaSessionId) == "string" and ag.orcaSessionId ~= "" and ag.orcaSessionId or nil
+			if sid then
+				seen_sid[sid] = true
+				local pane_key = ag.paneKey or sid or ("idx:" .. tostring(idx))
+				local live_entry = live and (live[pane_key] or live[sid]) or nil
+				local raw_state = (live_entry and live_entry.state) or ag.state
+				local norm = normalize_agent_state(raw_state) or "idle"
+				local rank = norm == "needs_you" and 4 or (norm == "working" and 3 or (norm == "done" and 1 or 0))
+				local updated = math.max(to_epoch_ms(ag.updatedAt), live_entry and to_epoch_ms(live_entry.updatedAt) or 0)
+				local ag_title = (live_entry and type(live_entry.title) == "string" and live_entry.title ~= "" and live_entry.title)
+					or (type(ag.taskTitle) == "string" and ag.taskTitle ~= "" and ag.taskTitle)
+					or (type(ag.conversationName) == "string" and ag.conversationName ~= "" and ag.conversationName)
+					or (type(ag.displayName) == "string" and ag.displayName ~= "" and ag.displayName)
+					or (type(ag.agentType) == "string" and ag.agentType ~= "" and ag.agentType)
+					or nil
+				local label = ws_name
+				if ag_title and ag_title ~= "" and ag_title ~= ws_name then
+					label = ws_name ~= "" and (ws_name .. " · " .. ag_title) or ag_title
+				elseif label == "" then
+					label = "Agent"
+				end
+				table.insert(candidates, {
+					session_id = sid,
+					label = label,
+					state = norm,
+					pane_key = pane_key,
+					rank = rank,
+					updated = updated,
+					order = idx,
+				})
+			end
+		end
+	end
+
+	-- Also include any live-pushed agent carrying a sessionId not yet in wt.agents
+	if live then
+		for pane_key, info in pairs(live) do
+			if type(info) == "table" and type(info.sessionId) == "string" and info.sessionId ~= "" and not seen_sid[info.sessionId] then
+				local norm = normalize_agent_state(info.state) or "idle"
+				local rank = norm == "needs_you" and 4 or (norm == "working" and 3 or 1)
+				local title = (type(info.title) == "string" and info.title ~= "") and info.title or nil
+				local label = (ws_name ~= "" and title and title ~= ws_name) and (ws_name .. " · " .. title)
+					or (ws_name ~= "" and ws_name or title or "Agent")
+				table.insert(candidates, {
+					session_id = info.sessionId,
+					label = label,
+					state = norm,
+					pane_key = pane_key,
+					rank = rank,
+					updated = to_epoch_ms(info.updatedAt),
+					order = 999,
+				})
+			end
+		end
+	end
+
+	if #candidates == 0 then
+		return nil
+	end
+	table.sort(candidates, function(a, b)
+		if a.rank ~= b.rank then
+			return a.rank > b.rank
+		end
+		if a.updated ~= b.updated then
+			return a.updated > b.updated
+		end
+		return a.order < b.order
+	end)
+	return candidates[1]
+end
+
+--- Compute the direct status of a single workspace/worktree, overlaying live push state
+--- (only when live entry is at least as recent as the polled agent timestamp).
 function M.evaluate_worktree_status(wt, live_agents, bot_needs_count)
-	local agent_map = {}
+	local agent_map = {} -- [pane_key] = { state, updated_ms, from_live }
 	local active_tool = nil
 
 	if type(wt.agents) == "table" then
 		for idx, ag in ipairs(wt.agents) do
 			local key = ag.paneKey or ag.orcaSessionId or ("idx:" .. tostring(idx))
 			local st = normalize_agent_state(ag.state)
-			agent_map[key] = st
+			local poll_ms = to_epoch_ms(ag.updatedAt)
+			agent_map[key] = { state = st, updated_ms = poll_ms, from_live = false }
 			if st == "working" and not active_tool and type(ag.toolName) == "string" and ag.toolName ~= "" then
 				active_tool = ag.toolName
 			end
@@ -91,30 +194,38 @@ function M.evaluate_worktree_status(wt, live_agents, bot_needs_count)
 	end
 
 	local live = live_agents_for_wt(wt, live_agents)
+	local has_live_override = false
 	if live then
 		for pane_key, info in pairs(live) do
-			local st = normalize_agent_state(type(info) == "table" and info.state or info)
+			local raw_st = type(info) == "table" and info.state or info
+			local st = normalize_agent_state(raw_st)
 			if st then
-				agent_map[pane_key] = st
+				local live_ms = type(info) == "table" and to_epoch_ms(info.updatedAt) or 0
+				local existing = agent_map[pane_key]
+				-- Respect newer polled state so a missed push never pins stale needs-you forever
+				if not existing or live_ms == 0 or existing.updated_ms == 0 or live_ms >= existing.updated_ms then
+					agent_map[pane_key] = { state = st, updated_ms = live_ms, from_live = true }
+					has_live_override = true
+				end
 			end
 		end
 	end
 
 	local needs_agents = 0
 	local working = 0
-	local done = 0
-	for _, st in pairs(agent_map) do
-		if st == "needs_you" then
+	local recently_done = false
+	for _, entry in pairs(agent_map) do
+		if entry.state == "needs_you" then
 			needs_agents = needs_agents + 1
-		elseif st == "working" then
+		elseif entry.state == "working" then
 			working = working + 1
-		elseif st == "done" then
-			done = done + 1
+		elseif entry.state == "done" and entry.from_live then
+			-- Only show ✓ for agents that finished during this session (avoids 100+ stale ✓ rows)
+			recently_done = true
 		end
 	end
 
-	-- Only fall back to sidebarStatus=="working" when no live override contradicts all agents
-	if working == 0 and needs_agents == 0 and not live then
+	if working == 0 and needs_agents == 0 and not has_live_override then
 		if wt.sidebarStatus == "working" or wt.status == "working" then
 			working = 1
 		end
@@ -122,8 +233,7 @@ function M.evaluate_worktree_status(wt, live_agents, bot_needs_count)
 
 	local needs = needs_agents + (tonumber(bot_needs_count) or 0)
 	local unread = wt.unread == true
-	local has_done = done > 0 or wt.sidebarStatus == "active" or wt.status == "active"
-	return make_status(needs, working, unread, has_done, active_tool)
+	return make_status(needs, working, unread, recently_done, active_tool)
 end
 
 --- Roll up status from a node's own status and its child statuses (highest priority wins).
@@ -131,7 +241,7 @@ function M.rollup_status(own, child_statuses)
 	local needs = own and own.needs or 0
 	local working = own and own.working or 0
 	local unread = own and own.unread == true or false
-	local has_done = own and (own.state == "done" or own.rank >= M.STATUS_RANK.done) or false
+	local recently_done = own and own.state == "done" or false
 	local active_tool = own and own.active_tool or nil
 
 	for _, cs in ipairs(child_statuses or {}) do
@@ -140,15 +250,15 @@ function M.rollup_status(own, child_statuses)
 		if cs.unread then
 			unread = true
 		end
-		if cs.state == "done" or (cs.rank or 0) >= M.STATUS_RANK.done then
-			has_done = true
+		if cs.state == "done" then
+			recently_done = true
 		end
 		if not active_tool and cs.active_tool then
 			active_tool = cs.active_tool
 		end
 	end
 
-	return make_status(needs, working, unread, has_done, active_tool)
+	return make_status(needs, working, unread, recently_done, active_tool)
 end
 
 function M.status_style(status)
@@ -181,6 +291,17 @@ local function wt_display_name(wt)
 		return vim.fs.basename(wt.path)
 	end
 	return cli.wt_id(wt)
+end
+
+local function pinned_display_name(wt)
+	local name = wt_display_name(wt)
+	if not is_bot_root(wt) then
+		local repo = cli.repo_label(wt)
+		if repo ~= "" and repo ~= name then
+			return repo .. "/" .. name
+		end
+	end
+	return name
 end
 
 local function sort_by_priority(a, b, status_of)
@@ -281,7 +402,6 @@ function M.build_rows(all_wts, opts)
 	local pinned = {}
 	local repo_groups = {}
 	local repo_order = {}
-	local under_repo_root = {}
 
 	for _, wt in ipairs(wts) do
 		if wt.isPinned == true then
@@ -300,12 +420,10 @@ function M.build_rows(all_wts, opts)
 					table.insert(repo_order, rname)
 				end
 				table.insert(repo_groups[rname], wt)
-				under_repo_root[id] = true
 			end
 		end
 	end
 
-	-- Helper: does subtree rooted at wt_id contain current_wt_id?
 	local function subtree_contains(wt_id, target_id, seen)
 		if not target_id or target_id == "" then
 			return false
@@ -333,17 +451,27 @@ function M.build_rows(all_wts, opts)
 		return default_collapsed == true
 	end
 
-	-- Aggregate global totals for the top "All" node
-	local all_child_stats = {}
+	-- Aggregate section + global statuses
+	local bot_stats = {}
 	for _, bwt in ipairs(bot_roots) do
-		table.insert(all_child_stats, get_rolled(bwt))
+		table.insert(bot_stats, get_rolled(bwt))
 	end
+	local bots_section_status = M.rollup_status(nil, bot_stats)
+
+	local pinned_stats = {}
+	for _, pwt in ipairs(pinned) do
+		table.insert(pinned_stats, get_rolled(pwt))
+	end
+	local pinned_section_status = M.rollup_status(nil, pinned_stats)
+
+	local ws_stats = {}
 	for _, rname in ipairs(repo_order) do
 		for _, rwt in ipairs(repo_groups[rname]) do
-			table.insert(all_child_stats, get_rolled(rwt))
+			table.insert(ws_stats, get_rolled(rwt))
 		end
 	end
-	-- Include needs-you counts for any bots that didn't have a workspace row in wts
+	local ws_section_status = M.rollup_status(nil, ws_stats)
+
 	local counted_bots = {}
 	for _, bwt in ipairs(bot_roots) do
 		if type(bwt.bot) == "string" then
@@ -356,7 +484,10 @@ function M.build_rows(all_wts, opts)
 			extra_needs = extra_needs + tonumber(cnt)
 		end
 	end
-	local global_status = M.rollup_status(make_status(extra_needs, 0, false, false, nil), all_child_stats)
+	local global_status = M.rollup_status(
+		make_status(extra_needs, 0, false, false, nil),
+		{ bots_section_status, ws_section_status }
+	)
 
 	local rows = {}
 
@@ -388,7 +519,7 @@ function M.build_rows(all_wts, opts)
 				seen[cid] = true
 				local is_last = i == #kids
 				local connector = is_last and "└─ " or "├─ "
-				local next_guide = guide_prefix .. (is_last and "   " or "│  ")
+				local next_guide = guide_prefix .. (is_last and "  " or "│ ")
 				local grandkids = children[cid] or {}
 				local row_id = "wt:" .. cid
 				local st = get_rolled(child)
@@ -430,7 +561,7 @@ function M.build_rows(all_wts, opts)
 			prefix = "",
 			has_children = true,
 			collapsed = sec_col,
-			status = make_status(0, 0, false, false, nil),
+			status = pinned_section_status,
 		})
 		if not sec_col then
 			for _, pwt in ipairs(pinned) do
@@ -439,7 +570,7 @@ function M.build_rows(all_wts, opts)
 				table.insert(rows, {
 					id = "pin:" .. pid,
 					kind = is_bot and "bot" or "worktree",
-					label = wt_display_name(pwt),
+					label = pinned_display_name(pwt),
 					depth = 1,
 					prefix = "  ",
 					has_children = false,
@@ -470,7 +601,7 @@ function M.build_rows(all_wts, opts)
 			prefix = "",
 			has_children = true,
 			collapsed = sec_col,
-			status = make_status(0, 0, false, false, nil),
+			status = bots_section_status,
 		})
 		if not sec_col then
 			for _, bwt in ipairs(bot_roots) do
@@ -487,7 +618,7 @@ function M.build_rows(all_wts, opts)
 					kind = "bot",
 					label = wt_display_name(bwt),
 					depth = 1,
-					prefix = "",
+					prefix = " ",
 					has_children = #kids > 0,
 					collapsed = col,
 					status = st,
@@ -510,6 +641,7 @@ function M.build_rows(all_wts, opts)
 		local repo_status = {}
 		local repo_has_current = {}
 		local repo_all_wts = {}
+		local total_standalone_wts = 0
 
 		local function collect_subtree_wts(wt, out, seen)
 			local id = cli.wt_id(wt)
@@ -538,6 +670,7 @@ function M.build_rows(all_wts, opts)
 			repo_status[rname] = M.rollup_status(nil, stats)
 			repo_has_current[rname] = has_cur
 			repo_all_wts[rname] = flat
+			total_standalone_wts = total_standalone_wts + #flat
 		end
 
 		table.sort(repo_order, function(a, b)
@@ -563,12 +696,12 @@ function M.build_rows(all_wts, opts)
 		table.insert(rows, {
 			id = sec_id,
 			kind = "section",
-			label = string.format("WORKSPACES (%d)", #repo_order),
+			label = string.format("WORKSPACES (%d)", total_standalone_wts),
 			depth = 0,
 			prefix = "",
 			has_children = true,
 			collapsed = sec_col,
-			status = make_status(0, 0, false, false, nil),
+			status = ws_section_status,
 		})
 		if not sec_col then
 			for _, rname in ipairs(repo_order) do
@@ -587,7 +720,7 @@ function M.build_rows(all_wts, opts)
 					kind = "repo",
 					label = rname,
 					depth = 1,
-					prefix = "",
+					prefix = " ",
 					has_children = #rwts > 0,
 					collapsed = col,
 					status = rst,
@@ -609,7 +742,7 @@ function M.build_rows(all_wts, opts)
 							seen[rid] = true
 							local is_last = i == #sorted_roots
 							local connector = is_last and "└─ " or "├─ "
-							local next_guide = "  " .. (is_last and "   " or "│  ")
+							local next_guide = "  " .. (is_last and "  " or "│ ")
 							local kids = children[rid] or {}
 							local wt_row_id = "wt:" .. rid
 							local wt_col = #kids > 0 and is_collapsed(wt_row_id, false) or false
@@ -644,11 +777,72 @@ end
 --- Create a fresh live-event state container (shared across hub + statusline).
 function M.new_live_state()
 	return {
-		agents = {}, -- [workspace_id] = { [paneKey] = { state, title, sessionId, updatedAt } }
+		agents = {}, -- [workspace_id] = { [paneKey] = { state, title, sessionId, updatedAt, monotonicAt } }
 		active_gui_ws_id = nil,
 		push_connected = false,
 		last_event_at = nil,
 	}
+end
+
+--- Reconcile live push entries against a fresh polled workspace list so missed "done" pushes
+--- never pin stale needs-you or working badges forever.
+function M.reconcile_live_agents(live, all_wts)
+	if type(live) ~= "table" or type(live.agents) ~= "table" or type(all_wts) ~= "table" then
+		return
+	end
+	local wt_by_id = {}
+	for _, wt in ipairs(all_wts) do
+		local id = cli.wt_id(wt)
+		if id ~= "" then
+			wt_by_id[id] = wt
+		end
+		if type(wt.worktreeInstanceId) == "string" and wt.worktreeInstanceId ~= "" then
+			wt_by_id[wt.worktreeInstanceId] = wt
+		end
+	end
+
+	local now_mono = vim.uv.now()
+	for ws_id, panes in pairs(live.agents) do
+		local wt = wt_by_id[ws_id]
+		if wt then
+			local poll_panes = {}
+			for _, ag in ipairs(wt.agents or {}) do
+				local k = ag.paneKey or ag.orcaSessionId
+				if k then
+					poll_panes[k] = ag
+				end
+				if ag.orcaSessionId then
+					poll_panes[ag.orcaSessionId] = ag
+				end
+			end
+			for pane_key, info in pairs(panes) do
+				local poll_ag = poll_panes[pane_key] or (info.sessionId and poll_panes[info.sessionId]) or nil
+				if poll_ag then
+					local poll_ms = to_epoch_ms(poll_ag.updatedAt)
+					local live_ms = to_epoch_ms(info.updatedAt)
+					-- If poll is strictly newer (or same state), drop the live override
+					if (poll_ms > 0 and live_ms > 0 and poll_ms > live_ms)
+						or (normalize_agent_state(poll_ag.state) == normalize_agent_state(info.state) and poll_ms >= live_ms)
+					then
+						panes[pane_key] = nil
+					end
+				elseif info.monotonicAt and (now_mono - info.monotonicAt) > 15000 then
+					-- Pane disappeared from polled workspace after grace window
+					panes[pane_key] = nil
+				end
+			end
+			if next(panes) == nil then
+				live.agents[ws_id] = nil
+			end
+		end
+	end
+end
+
+function M.push_age_sec(live)
+	if type(live) ~= "table" or not live.last_event_at then
+		return nil
+	end
+	return math.max(0, math.floor((vim.uv.now() - live.last_event_at) / 1000))
 end
 
 --- Apply an incoming real-time event pushed from Orca desktop worker (via msgpack-RPC).
@@ -679,7 +873,8 @@ function M.apply_event(live, evt)
 			state = state,
 			title = evt.title,
 			sessionId = evt.sessionId,
-			updatedAt = evt.receivedAt or vim.uv.now(),
+			updatedAt = to_epoch_ms(evt.receivedAt or (os.time() * 1000)),
+			monotonicAt = vim.uv.now(),
 		}
 		for _, ws_id in ipairs(ws_ids) do
 			live.agents[ws_id] = live.agents[ws_id] or {}

@@ -433,6 +433,25 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
         })
       )
 
+      if (config.externalSocket && deps.socketExists(config.externalSocket)) {
+        const extAlive = await deps.rpcPing(config.externalSocket)
+        if (extAlive) {
+          sessions.unshift({
+            workspaceId: activeId || 'external-nvim',
+            name: config.externalApp ? `External (${config.externalApp})` : 'External Neovim',
+            project: 'Standalone TUI',
+            branch: config.externalSocket,
+            kind: 'folder',
+            terminalId: null,
+            terminalTitle: config.tabTitle,
+            running: true,
+            socketActive: true,
+            isCurrent: true,
+            lastActivityAt: Date.now()
+          })
+        }
+      }
+
       sessions.sort((a, b) => {
         if (a.running !== b.running) return a.running ? -1 : 1
         if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1
@@ -471,9 +490,12 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
       await Promise.all(
         [...targets].map(async (sock) => {
           try {
-            await deps.rpcPushEvent(sock, event)
-          } catch {
-            // Never let push errors disrupt worker event handling
+            const res = await deps.rpcPushEvent(sock, event)
+            if (!res.ok && res.status !== 'refused') {
+              orca.log(`RPC push ${event.type} to ${sock} ${res.status}: ${res.error ?? 'unknown'}`)
+            }
+          } catch (err) {
+            orca.log(`RPC push ${event.type} to ${sock} failed: ${err instanceof Error ? err.message : String(err)}`)
           }
         })
       )

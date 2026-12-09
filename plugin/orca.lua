@@ -23,6 +23,8 @@ local commands = {
 				orca.open_hub()
 			elseif sub == "tree" then
 				orca.open_hub(nil, { focus = "tree" })
+			elseif sub == "jump" then
+				orca.jump_to_attention()
 			elseif sub == "docs" then
 				orca.open_hub("files", { files_docs_only = true })
 			elseif
@@ -195,7 +197,14 @@ local commands = {
 		name = "OrcaPreload",
 		opts = { bang = true, desc = "Warm Orca caches in background" },
 		run = function(cmd_opts)
-			ensure_setup().preload({ force = cmd_opts.bang or true })
+			ensure_setup().preload({ force = cmd_opts.bang == true })
+		end,
+	},
+	{
+		name = "OrcaJump",
+		opts = { desc = "Jump to latest needs-you agent or bot item in :Orca" },
+		run = function()
+			ensure_setup().jump_to_attention()
 		end,
 	},
 	{

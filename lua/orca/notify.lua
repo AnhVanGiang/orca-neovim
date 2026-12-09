@@ -9,10 +9,13 @@ local DEFAULT_OPTS = {
 	on_done = true,
 	only_outside_hub = false,
 	cooldown_ms = 3000,
+	jump_hint = ":OrcaJump",
 }
 
 local cfg = vim.deepcopy(DEFAULT_OPTS)
-local last_sent = {} -- [pane_key .. ":" .. state] = timestamp_ms
+local last_sent = {} -- [dedup_key] = timestamp_ms
+local last_attention = nil -- latest needs-you/actionable target for :OrcaJump
+local seen_needs_items = {} -- [bot_name .. "#" .. number] = true
 
 function M.setup(opts)
 	cfg = vim.tbl_deep_extend("force", vim.deepcopy(DEFAULT_OPTS), opts or {})
@@ -20,6 +23,18 @@ end
 
 function M.reset()
 	last_sent = {}
+	last_attention = nil
+	seen_needs_items = {}
+end
+
+function M.get_last_attention()
+	return last_attention
+end
+
+function M.set_jump_hint(hint)
+	if type(hint) == "string" and hint ~= "" then
+		cfg.jump_hint = hint
+	end
 end
 
 local function normalize(state)
@@ -30,10 +45,10 @@ local function normalize(state)
 	if s == "blocked" or s == "waiting" or s == "needs-you" or s == "needs_you" then
 		return "needs_you"
 	end
-	if s == "working" or s == "running" then
+	if s == "working" or s == "running" or s == "in_progress" or s == "in-progress" then
 		return "working"
 	end
-	if s == "done" or s == "completed" then
+	if s == "done" or s == "completed" or s == "idle" then
 		return "done"
 	end
 	return nil
@@ -65,19 +80,37 @@ local function resolve_workspace_label(evt)
 end
 
 --- Emit an in-editor Neovim notification toast on meaningful agent state transitions.
---- Returns true when a notification was emitted, false when suppressed.
+--- Also records `last_attention` so `:OrcaJump` / `<leader>oj` jumps straight to it.
 function M.on_agent_event(evt, prev_state, ctx)
-	if not cfg.enabled or type(evt) ~= "table" or evt.type ~= "agent.status.changed" then
+	if type(evt) ~= "table" or evt.type ~= "agent.status.changed" then
 		return false
 	end
 	ctx = ctx or {}
-	if cfg.only_outside_hub and ctx.hub_visible then
-		return false
-	end
 
 	local next_st = normalize(evt.state)
 	local prev_st = normalize(prev_state)
 	if not next_st or next_st == prev_st then
+		return false
+	end
+
+	-- Remember latest needs-you target even if toasts are muted, so :OrcaJump still works
+	if next_st == "needs_you" then
+		last_attention = {
+			kind = "agent",
+			workspaceId = evt.workspaceId or evt.workspaceListId,
+			workspaceListId = evt.workspaceListId,
+			paneKey = evt.paneKey,
+			sessionId = evt.sessionId,
+			title = evt.title,
+			state = evt.state,
+			time = vim.uv.now(),
+		}
+	end
+
+	if not cfg.enabled then
+		return false
+	end
+	if cfg.only_outside_hub and ctx.hub_visible then
 		return false
 	end
 
@@ -115,9 +148,60 @@ function M.on_agent_event(evt, prev_state, ctx)
 		table.insert(detail_parts, title)
 	end
 	local msg = #detail_parts > 0 and (prefix .. " · " .. table.concat(detail_parts, " — ")) or prefix
+	if next_st == "needs_you" and type(cfg.jump_hint) == "string" and cfg.jump_hint ~= "" then
+		msg = msg .. "  (" .. cfg.jump_hint .. ")"
+	end
 
 	vim.notify(msg, level, { title = "Orca" })
 	return true
+end
+
+--- Check freshly fetched bot items and toast any newly arrived `needs-you` items.
+--- Pass `silent_seed = true` on initial preload so existing backlog items don't spam startup.
+function M.sync_items(items_list, opts)
+	opts = opts or {}
+	if type(items_list) ~= "table" then
+		return 0
+	end
+	local current_keys = {}
+	local emitted = 0
+	for _, it in ipairs(items_list) do
+		local is_ny = it.status == "needs-you" or it.status == "needs_you"
+		if is_ny then
+			local bname = it._botName or (it.owner and it.owner.name) or "Bot"
+			local key = bname .. "#" .. tostring(it.number or 0)
+			current_keys[key] = true
+			if not seen_needs_items[key] then
+				seen_needs_items[key] = true
+				if not opts.silent_seed then
+					last_attention = {
+						kind = "item",
+						bot_name = bname,
+						item_number = it.number,
+						sessionId = it.chat and it.chat.id or nil,
+						title = it.title,
+						state = "needs-you",
+						time = vim.uv.now(),
+					}
+					if cfg.enabled and cfg.on_needs_you ~= false and not (cfg.only_outside_hub and opts.hub_visible) then
+						local hint = (type(cfg.jump_hint) == "string" and cfg.jump_hint ~= "")
+								and ("  (" .. cfg.jump_hint .. ")")
+							or ""
+						local msg = string.format("! Needs you · [%s] #%s %s%s", bname, tostring(it.number or 0), it.title or "", hint)
+						vim.notify(msg, vim.log.levels.WARN, { title = "Orca" })
+						emitted = emitted + 1
+					end
+				end
+			end
+		end
+	end
+	-- Clear items that are no longer needs-you so if they re-enter needs-you later they notify again
+	for k in pairs(seen_needs_items) do
+		if not current_keys[k] then
+			seen_needs_items[k] = nil
+		end
+	end
+	return emitted
 end
 
 --- Fire a sample in-editor toast to preview notifications immediately (`:OrcaNotifyTest [needs_you|done]`).

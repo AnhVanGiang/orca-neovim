@@ -181,7 +181,20 @@ local function enrich_entry(rec)
 	return rec
 end
 
+local function is_bot_system_file(rel)
+	if type(rel) ~= "string" then
+		return false
+	end
+	local lower = rel:lower()
+	return lower == "soul.md"
+		or lower == "memory.md"
+		or lower == "identity.md"
+		or lower == "tools.md"
+		or vim.startswith(lower, "memory/")
+end
+
 --- Walk a bot/folder workspace (non-git) to discover agent-created docs and files, newest first.
+--- Sorts all discovered files by mtime BEFORE applying `max_files` so newest reports are never dropped.
 function M.scan_folder_files(wt, opts)
 	opts = opts or {}
 	local root = wt and wt.path
@@ -195,6 +208,7 @@ function M.scan_folder_files(wt, opts)
 
 	local max_depth = opts.max_depth or 3
 	local max_files = opts.max_files or 250
+	local hard_walk_cap = math.max(max_files * 8, 2000)
 	local norm_root = cli.normalize_path(root)
 	local label = wt.displayName or wt.bot or cli.repo_label(wt)
 	local out = {}
@@ -214,14 +228,14 @@ function M.scan_folder_files(wt, opts)
 	end
 
 	local function walk(dir, rel_prefix, depth)
-		if depth > max_depth or #out >= max_files then
+		if depth > max_depth or #out >= hard_walk_cap then
 			return
 		end
 		local req = vim.uv.fs_scandir(dir)
 		if not req then
 			return
 		end
-		while #out < max_files do
+		while #out < hard_walk_cap do
 			local name, ftype = vim.uv.fs_scandir_next(req)
 			if not name then
 				break
@@ -250,6 +264,7 @@ function M.scan_folder_files(wt, opts)
 							wt = wt,
 							repo = label,
 							source = "folder",
+							is_bot_system = is_bot_system_file(rel),
 							add = 0,
 							del = 0,
 							is_new = false,
@@ -268,6 +283,13 @@ function M.scan_folder_files(wt, opts)
 		end
 		return a.path < b.path
 	end)
+	if #out > max_files then
+		local trimmed = {}
+		for i = 1, max_files do
+			trimmed[i] = out[i]
+		end
+		return trimmed
+	end
 	return out
 end
 
@@ -592,7 +614,8 @@ function M.open_file(entry, opts)
 			return
 		end
 		local ft = vim.filetype.match({ filename = entry.abs }) or (entry.ext == "md" and "markdown" or "")
-		local float_win, float_buf = cli.open_float({
+		-- Fix B6: cli.open_float returns (buf, win, close)
+		local float_buf, float_win, close_float = cli.open_float({
 			lines = lines,
 			title = string.format(" %s · %s ", entry.badge or "FILE", entry.path or vim.fs.basename(entry.abs)),
 			footer = " e: edit in tab · b: browser · O: Orca GUI · q/<Esc>: close ",
@@ -602,9 +625,7 @@ function M.open_file(entry, opts)
 		if float_buf and vim.api.nvim_buf_is_valid(float_buf) then
 			local m = { buffer = float_buf, nowait = true, silent = true }
 			vim.keymap.set("n", "e", function()
-				if float_win and vim.api.nvim_win_is_valid(float_win) then
-					vim.api.nvim_win_close(float_win, true)
-				end
+				close_float()
 				M.open_file(entry, { mode = "nvim" })
 			end, m)
 			vim.keymap.set("n", "b", function()
@@ -651,7 +672,7 @@ local function open_files_picker(entries, opts)
 
 	local filtered = {}
 	for _, e in ipairs(entries or {}) do
-		if not docs_only or e.is_doc then
+		if not docs_only or (e.is_doc and not e.is_bot_system) then
 			table.insert(filtered, e)
 		end
 	end

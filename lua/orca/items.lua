@@ -4,7 +4,22 @@ local cache = require("orca.cache")
 
 local M = {
 	last_needs_you_count = 0,
+	bot_needs_counts = {},
 }
+
+function M.reset_counts()
+	M.bot_needs_counts = {}
+	M.last_needs_you_count = 0
+end
+
+local function recompute_total_needs()
+	local total = 0
+	for _, n in pairs(M.bot_needs_counts) do
+		total = total + (tonumber(n) or 0)
+	end
+	M.last_needs_you_count = total
+	return total
+end
 
 local STATUS_RANK = {
 	["needs-you"] = 1,
@@ -115,7 +130,8 @@ local function format_item_detail(item, events)
 	return lines, ask
 end
 
-local function answer_item(item, ask)
+local function answer_item(item, ask, opts)
+	opts = opts or {}
 	local chat_id = item.chat and item.chat.id
 	local bot_name = (item.owner and item.owner.name) or item._botName or "Bot"
 	if not chat_id then
@@ -123,19 +139,26 @@ local function answer_item(item, ask)
 		return
 	end
 
+	local function deliver(body_text)
+		chat.send_to_session(chat_id, bot_name, body_text, function(ok)
+			if ok then
+				cache.invalidate("items:")
+				if opts.on_sent then
+					opts.on_sent(item)
+				end
+			end
+		end)
+	end
+
 	local questions = (ask and type(ask.questions) == "table") and ask.questions or {}
 	if #questions == 0 then
-		vim.ui.input({ prompt = string.format("Reply on #%d (%s): ", item.number, bot_name) }, function(input)
-			if not input or vim.trim(input) == "" then
-				return
-			end
-			local msg = string.format("Re: item #%d (%s)\n\n%s", item.number, item.title or "", vim.trim(input))
-			chat.send_to_session(chat_id, bot_name, msg, function(ok)
-				if ok then
-					cache.invalidate("items:")
-				end
-			end)
-		end)
+		cli.open_composer({
+			title = string.format("Reply on #%d (%s)", item.number, bot_name),
+			footer = "<C-s>: send · <Esc>/q: cancel",
+			on_submit = function(input)
+				deliver(string.format("Re: item #%d (%s)\n\n%s", item.number, item.title or "", input))
+			end,
+		})
 		return
 	end
 
@@ -146,11 +169,7 @@ local function answer_item(item, ask)
 			for _, ans in ipairs(answers) do
 				table.insert(body, ans)
 			end
-			chat.send_to_session(chat_id, bot_name, table.concat(body, "\n"), function(ok)
-				if ok then
-					cache.invalidate("items:")
-				end
-			end)
+			deliver(table.concat(body, "\n"))
 			return
 		end
 
@@ -162,7 +181,7 @@ local function answer_item(item, ask)
 			local rec = q.recommended == oi and " (Recommended)" or ""
 			table.insert(choices, { label = label, display = label .. detail .. rec })
 		end
-		table.insert(choices, { label = "__custom__", display = "Custom reply..." })
+		table.insert(choices, { label = "__custom__", display = "Custom multi-line reply..." })
 
 		vim.ui.select(choices, {
 			prompt = string.format("Q%d/%d: %s", idx, #questions, q.prompt or ""),
@@ -174,13 +193,14 @@ local function answer_item(item, ask)
 				return
 			end
 			if choice.label == "__custom__" then
-				vim.ui.input({ prompt = "Your answer: " }, function(custom)
-					if not custom or vim.trim(custom) == "" then
-						return
-					end
-					table.insert(answers, string.format("%d. %s -> %s", idx, q.prompt or "", vim.trim(custom)))
-					ask_next(idx + 1)
-				end)
+				cli.open_composer({
+					title = string.format("Q%d/%d: %s", idx, #questions, (q.prompt or "Answer"):sub(1, 50)),
+					footer = "<C-s>: confirm · <Esc>/q: cancel",
+					on_submit = function(custom)
+						table.insert(answers, string.format("%d. %s -> %s", idx, q.prompt or "", custom))
+						ask_next(idx + 1)
+					end,
+				})
 			else
 				table.insert(answers, string.format("%d. %s -> %s", idx, q.prompt or "", choice.label))
 				ask_next(idx + 1)
@@ -191,7 +211,8 @@ local function answer_item(item, ask)
 	ask_next(1)
 end
 
-function M.open_item_detail(item_number, bot_name)
+function M.open_item_detail(item_number, bot_name, opts)
+	opts = opts or {}
 	cli.run({ "bot", "item", "show", tostring(item_number), "--json" }, function(res, err)
 		if err then
 			cli.notify("Failed to load item #" .. tostring(item_number) .. ": " .. err, vim.log.levels.ERROR)
@@ -209,26 +230,39 @@ function M.open_item_detail(item_number, bot_name)
 		local buf, _, close = cli.open_float({
 			lines = lines,
 			title = string.format("%s · Item #%d [%s]", item._botName or "Bot", item.number, item.status or ""),
-			footer = "a: answer via bot chat · r: chat in nvim · g: Orca GUI · q: close",
+			footer = "a: answer · r: open chat · O: Orca GUI · q: close",
 			ft = "markdown",
 		})
 
+		-- Keep detail float open while answering so user can read context & option details
 		vim.keymap.set("n", "a", function()
-			close()
-			answer_item(item, ask)
+			answer_item(item, ask, {
+				on_sent = function(sent_item)
+					close()
+					if opts.on_sent then
+						opts.on_sent(sent_item)
+					end
+				end,
+			})
 		end, { buffer = buf, nowait = true, silent = true })
 
 		vim.keymap.set("n", "r", function()
 			close()
 			if item.chat and item.chat.id then
-				chat.open_reader(item.chat.id, item._botName or "Bot")
+				if opts.on_open_chat then
+					opts.on_open_chat(item.chat.id, item._botName or "Bot")
+				else
+					chat.open_reader(item.chat.id, item._botName or "Bot")
+				end
 			end
 		end, { buffer = buf, nowait = true, silent = true })
 
-		vim.keymap.set("n", "g", function()
+		local function open_gui()
 			close()
 			chat.focus_bot_chat_gui(item._botName or (item.owner and item.owner.name), item.chat and item.chat.id)
-		end, { buffer = buf, nowait = true, silent = true })
+		end
+		vim.keymap.set("n", "O", open_gui, { buffer = buf, nowait = true, silent = true })
+		vim.keymap.set("n", "g", open_gui, { buffer = buf, nowait = true, silent = true })
 	end)
 end
 
@@ -263,9 +297,15 @@ local function fetch_items_for_bots(bot_names, cb, opts)
 			end, { silent = opts.silent })
 		end, function(list, _, info)
 			if type(list) == "table" then
+				local bot_ny = 0
 				for _, it in ipairs(list) do
 					table.insert(all_items, it)
+					if is_needs_you(it.status) then
+						bot_ny = bot_ny + 1
+					end
 				end
+				-- Update only this bot's slice so single-bot fetches never wipe other bots' counts
+				M.bot_needs_counts[bname] = bot_ny
 			end
 			if info and info.stale then
 				any_stale = true
@@ -280,13 +320,7 @@ local function fetch_items_for_bots(bot_names, cb, opts)
 					end
 					return (a.lastActivityAt or 0) > (b.lastActivityAt or 0)
 				end)
-				local ny = 0
-				for _, it in ipairs(all_items) do
-					if is_needs_you(it.status) then
-						ny = ny + 1
-					end
-				end
-				M.last_needs_you_count = ny
+				recompute_total_needs()
 				cb(all_items)
 				if any_stale and opts.on_refresh then
 					vim.defer_fn(function()

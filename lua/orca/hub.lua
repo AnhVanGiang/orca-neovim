@@ -17,14 +17,14 @@ local TREE_NS = vim.api.nvim_create_namespace("orca_hub_tree")
 -- even before :Orca is opened (also powers require("orca").statusline()).
 local live_state = tree_mod.new_live_state()
 
+-- 6 crisp tabs: the left Orca sidebar tree replaces the redundant Worktrees tab.
 local TABS = {
 	{ id = "items", label = "1 Items" },
-	{ id = "worktrees", label = "2 Worktrees" },
-	{ id = "mrs", label = "3 MRs" },
-	{ id = "chat", label = "4 Chat" },
-	{ id = "agents", label = "5 Agents" },
-	{ id = "bot", label = "6 Bot" },
-	{ id = "files", label = "7 Files" },
+	{ id = "mrs", label = "2 MRs" },
+	{ id = "chat", label = "3 Chat" },
+	{ id = "agents", label = "4 Agents" },
+	{ id = "bot", label = "5 Bot" },
+	{ id = "files", label = "6 Files" },
 }
 
 local TAB_INDEX = {}
@@ -41,11 +41,12 @@ local STATUS_BADGE = {
 	planned = { text = " ○ planned   ", hl = "OrcaPlanned" },
 }
 
-local AGENT_HL = {
-	working = "DiagnosticInfo",
-	waiting = "DiagnosticWarn",
-	blocked = "DiagnosticError",
-	done = "DiagnosticOk",
+local AGENT_DISPLAY = {
+	working = { text = "working", hl = "DiagnosticInfo" },
+	waiting = { text = "needs-you", hl = "DiagnosticError" },
+	blocked = { text = "needs-you", hl = "DiagnosticError" },
+	needs_you = { text = "needs-you", hl = "DiagnosticError" },
+	done = { text = "done", hl = "DiagnosticOk" },
 }
 
 local function get_hl(name)
@@ -156,7 +157,7 @@ local function setup_highlights()
 	})
 	vim.api.nvim_set_hl(0, "OrcaTreeSelected", {
 		fg = accent_fg,
-		bg = blend_color(accent_fg, base_bg, 0.16) or pill_bg,
+		bg = blend_color(accent_fg, base_bg, 0.22) or pill_bg,
 		bold = true,
 	})
 	vim.api.nvim_set_hl(0, "OrcaTreeSection", {
@@ -192,7 +193,9 @@ local function trunc_display(str, max_w)
 	return pad_display(chars, max_w)
 end
 
-local function fit_display(str, max_w)
+--- Middle-truncate long branch/workspace names (`feat/AP-370/find-skills` -> `feat/…find-skills`)
+--- so sibling branches sharing a prefix remain distinguishable at 32 columns.
+local function fit_tree_name(str, max_w)
 	local s = tostring(str or "")
 	if max_w <= 0 then
 		return ""
@@ -200,7 +203,15 @@ local function fit_display(str, max_w)
 	if vim.fn.strdisplaywidth(s) <= max_w then
 		return s
 	end
-	return vim.fn.strcharpart(s, 0, math.max(1, max_w - 1)) .. "…"
+	if max_w <= 6 then
+		return vim.fn.strcharpart(s, 0, math.max(1, max_w - 1)) .. "…"
+	end
+	local total_chars = vim.fn.strchars(s)
+	local keep_tail = math.floor((max_w - 1) * 0.65)
+	local keep_head = math.max(1, (max_w - 1) - keep_tail)
+	local head = vim.fn.strcharpart(s, 0, keep_head)
+	local tail = vim.fn.strcharpart(s, math.max(0, total_chars - keep_tail), keep_tail)
+	return head .. "…" .. tail
 end
 
 -- Track active singleton hub instance so :Orca reuses the sticky tab instead of duplicating it.
@@ -215,6 +226,10 @@ end
 
 function M.get_live_summary()
 	return tree_mod.live_summary(live_state)
+end
+
+function M.get_live_state()
+	return live_state
 end
 
 function M.reset_live_state()
@@ -240,19 +255,29 @@ local function prev_agent_state_for(evt)
 end
 
 --- Receive real-time push events from the Orca desktop plugin worker over msgpack-RPC.
+--- State mutation is synchronous; UI rendering & notifications are scheduled safely outside RPC textlock.
 function M.on_event(evt)
 	local prev_state = prev_agent_state_for(evt)
 	local res = tree_mod.apply_event(live_state, evt)
-	if res.changed then
-		pcall(vim.cmd.redrawstatus)
+
+	local function apply_ui()
+		if res.changed then
+			pcall(vim.cmd.redrawstatus)
+		end
+		local hub_visible = active_hub ~= nil
+			and active_hub.is_alive()
+			and active_hub.tabpage ~= nil
+			and vim.api.nvim_get_current_tabpage() == active_hub.tabpage
+		pcall(notify_mod.on_agent_event, evt, prev_state, { hub_visible = hub_visible })
+		if active_hub and active_hub.is_alive() and active_hub.handle_event then
+			pcall(active_hub.handle_event, evt, res)
+		end
 	end
-	local hub_visible = active_hub ~= nil
-		and active_hub.is_alive()
-		and active_hub.tabpage ~= nil
-		and vim.api.nvim_get_current_tabpage() == active_hub.tabpage
-	notify_mod.on_agent_event(evt, prev_state, { hub_visible = hub_visible })
-	if active_hub and active_hub.is_alive() and active_hub.handle_event then
-		active_hub.handle_event(evt, res)
+
+	if vim.in_fast_event() then
+		vim.schedule(apply_ui)
+	else
+		apply_ui()
 	end
 	return "ok"
 end
@@ -261,8 +286,6 @@ local function esc_statusline(s)
 	return (tostring(s or ""):gsub("%%", "%%%%"))
 end
 
-local order_worktrees = cli.order_worktrees
-
 local function open_help_float(tab_id)
 	local common = {
 		"# Orca Hub Keymaps",
@@ -270,20 +293,23 @@ local function open_help_float(tab_id)
 		"## Layout & Navigation",
 		"- `<C-b>` — Toggle left Orca sidebar tree",
 		"- `<C-h>` / `<C-l>` — Focus left tree / right detail pane",
-		"- `1`..`7` / `<Tab>` / `<S-Tab>` — Switch detail views (Items, Worktrees, MRs, Chat, Agents, Bot, Files)",
+		"- `1`..`6` / `<Tab>` / `<S-Tab>` — Switch views (Items, MRs, Chat, Agents, Bot, Files)",
 		"- `B` — Fuzzy-switch active bot / program tree (or All Workspaces)",
 		"- `/` — Open full fuzzy `Snacks.picker` for current view",
 		"- `A` — Toggle scope (current bot/tree <-> all)",
 		"- `R` — Refresh workspaces, statuses & current view",
+		"- `:OrcaJump` (`<leader>oj`) — Jump straight to the latest needs-you agent or item",
 		"- `q` — Close Orca hub",
 		"- `g?` — Show this help",
 		"",
 		"## Left Sidebar Tree",
 		"- `j` / `k` — Move cursor (auto-updates right pane after 120ms)",
-		"- `<CR>` — Open worktree in Neovim tab (or toggle fold on bot/repo)",
+		"- `]n` / `[n` — Jump to next / previous needs-you row",
+		"- `<CR>` — Select & focus right pane (or toggle fold on section/repo/bot)",
+		"- `e` — Open worktree or bot folder in a Neovim code tab",
+		"- `m` — Reply to selected bot / worktree's active agent (multi-line composer)",
 		"- `l` / `h` / `za` — Expand / collapse node (or jump to parent / detail pane)",
 		"- `zR` / `zM` — Expand all / collapse all bots & repos",
-		"- `e` — Open worktree or bot folder in a Neovim code tab",
 		"- `O` — Focus bot or worktree in Orca GUI",
 		"- `d` / `L` — Open `DiffviewOpen` / floating `lazygit` for worktree",
 		"",
@@ -291,36 +317,27 @@ local function open_help_float(tab_id)
 	local per_tab = {
 		items = {
 			"## Items View",
-			"- `<CR>` — Inspect item detail, questions & linked reports",
+			"- `<CR>` — Inspect item detail, questions & linked reports (`a` answers while keeping context open)",
 			"- `O` — Focus this item's bot chat in Orca GUI",
-			"- `n` — Toggle `needs-you` filter (press `n` / `N` / `<BS>` to show all open again)",
-		},
-		worktrees = {
-			"## Worktrees View",
-			"- `<CR>` — Open/reuse Neovim tab `:tcd`'d to this worktree (single `nvim`, configurable)",
-			"- `s` — Scope `:Orca` hub to this bot / program tree",
-			"- `o` — Open/focus a separate `nvim` terminal inside that Orca workspace",
-			"- `O` — Focus worktree/bot Home chat in Orca GUI",
-			"- `c` — Run `:tcd` in current tab without opening a new tab",
-			"- `l` — Open floating `lazygit -p <path>`",
-			"- `d` — Open `DiffviewOpen origin/main...HEAD`",
+			"- `n` — Toggle `needs-you` filter",
 		},
 		mrs = {
 			"## MRs View",
 			"- `<CR>` / `d` — Open `DiffviewOpen origin/<target>...HEAD`",
-			"- `l` — Open floating `lazygit -p <path>`",
+			"- `L` / `l` — Open floating `lazygit -p <path>`",
 			"- `b` — Open MR/PR URL in browser",
 			"- `m` — Message tree bot about this MR",
 		},
 		chat = {
 			"## Chat View",
-			"- `m` — Send a follow-up message to bot chat",
+			"- `m` — Compose multi-line reply (`<C-s>` to send)",
 			"- `R` — Refresh latest messages",
+			"- `/` — Pick another agent/bot chat",
 		},
 		agents = {
 			"## Agents View",
-			"- `<CR>` — Open agent's chat inside Tab 4 (`Chat`) with live streaming",
-			"- `r` — Focus out to this agent/bot's Home chat in Orca GUI",
+			"- `<CR>` — Open agent's chat inside Tab 3 (`Chat`) with live streaming",
+			"- `O` — Focus this agent/bot in Orca GUI",
 		},
 		bot = {
 			"## Bot View (Soul, Memory, Automations, Tools)",
@@ -335,11 +352,11 @@ local function open_help_float(tab_id)
 		files = {
 			"## Files & Agent Docs View (Markdown, HTML, PDF, CSV, Git Changes, Artifacts)",
 			"- `<CR>` — Smart open (`.md`/`.csv`/code in Neovim tab; `.html`/`.pdf`/images/artifacts in browser/viewer)",
-			"- `p` — Quick read-only floating preview",
+			"- `p` — Quick read-only floating preview (`e` edit, `b` browser, `O` Orca GUI)",
 			"- `e` — Force open/edit raw file in Neovim tab",
 			"- `b` — Open rendered in browser / system viewer",
 			"- `O` — Open file inside Orca GUI",
-			"- `f` — Toggle Docs only (`.md`, `.html`, `.pdf`, `.csv`, images) <-> All files",
+			"- `f` — Toggle Docs only (agent reports; hides `SOUL.md`/`MEMORY.md`) <-> All files",
 			"- `A` — Toggle scope (current bot/tree <-> all workspaces)",
 		},
 	}
@@ -355,20 +372,26 @@ local function open_help_float(tab_id)
 	})
 end
 
---- Open or reuse the unified tabbed Orca hub (`:Orca [items|worktrees|mrs|chat|agents|bot|tree]`).
+--- Open or reuse the unified tabbed Orca hub (`:Orca [items|mrs|chat|agents|bot|files|docs|tree]`).
+--- Supports deep-linking via `opts.workspace_id`, `opts.bot_name`, `opts.node_id`, `opts.session_id`, `opts.chat_label`.
 function M.open(opts)
 	opts = opts or {}
 	local layout = opts.layout or "tab" -- "tab" | "float"
-	local initial_tab = TAB_INDEX[opts.tab] or 1
+	local requested_tab = opts.tab == "worktrees" and nil or opts.tab
+	local initial_tab = TAB_INDEX[requested_tab] or 1
 	local sidebar_enabled = layout == "tab" and opts.sidebar ~= false
 	local sidebar_width = math.max(24, math.min(52, tonumber(opts.sidebar_width) or 32))
 	local poll_interval_ms = math.max(2000, tonumber(opts.poll_interval_ms) or 8000)
-	local initial_focus = opts.focus or (sidebar_enabled and not opts.tab and "tree" or "detail")
+	local has_deep_link = opts.workspace_id ~= nil or opts.bot_name ~= nil or opts.node_id ~= nil or opts.session_id ~= nil
+	local initial_focus = opts.focus
+		or (opts.tab == "worktrees" and "tree")
+		or (has_deep_link and "detail")
+		or (sidebar_enabled and not requested_tab and "tree" or "detail")
 	local cwd = vim.uv.cwd() or ""
 
 	-- Reuse existing live hub if already open (sticky tab behavior)
 	if active_hub and active_hub.is_alive() and active_hub.layout == layout then
-		active_hub.focus(opts.tab and initial_tab or nil, cwd, opts.focus)
+		active_hub.focus(requested_tab and initial_tab or nil, cwd, opts.focus, opts)
 		return
 	end
 	if active_hub and active_hub.is_alive() then
@@ -378,18 +401,22 @@ function M.open(opts)
 	local state = {
 		tab = initial_tab,
 		layout = layout,
+		cwd = cwd,
 		sidebar_width = sidebar_width,
 		bot_name = nil,
 		session_id = nil,
+		session_label = nil,
 		chat_session_id = nil,
 		chat_label = nil,
 		chat_sig = "",
 		chat_in_flight = false,
+		chat_just_entered = true,
 		chat_grace_polls = 0,
 		chat_timer = nil,
 		bg_timer = nil,
 		bg_tick = 0,
 		bg_in_flight = false,
+		bg_err = nil,
 		refresh_debounce = nil,
 		tree_move_timer = nil,
 		has_focus = true,
@@ -407,13 +434,20 @@ function M.open(opts)
 		tree_rows = {},
 		tree_row_map = {},
 		tree_global_status = nil,
+		pending_link = has_deep_link and {
+			workspace_id = opts.workspace_id,
+			bot_name = opts.bot_name,
+			node_id = opts.node_id,
+			session_id = opts.session_id,
+			chat_label = opts.chat_label,
+			tab = requested_tab and initial_tab or nil,
+		} or nil,
 		items_scope = "bot",
 		items_only_needs = false,
 		items_data = nil,
 		items_err = nil,
 		items_loading = true,
 		ws_err = nil,
-		wt_scope = "tree",
 		mrs_scope = "tree",
 		mrs_data = nil,
 		mrs_warn = nil,
@@ -493,6 +527,7 @@ function M.open(opts)
 	vim.wo[win].foldcolumn = "0"
 	vim.wo[win].wrap = true
 	vim.wo[win].linebreak = true
+	vim.wo[win].breakindent = true
 
 	local function stop_timer(t)
 		if t then
@@ -502,7 +537,9 @@ function M.open(opts)
 	end
 
 	local function is_alive()
-		return vim.api.nvim_buf_is_valid(buf) and vim.api.nvim_win_is_valid(win)
+		return vim.api.nvim_buf_is_valid(buf)
+			and vim.api.nvim_win_is_valid(win)
+			and vim.api.nvim_win_get_buf(win) == buf
 	end
 
 	local function is_tree_open()
@@ -510,6 +547,7 @@ function M.open(opts)
 			and tree_win ~= nil
 			and vim.api.nvim_buf_is_valid(tree_buf)
 			and vim.api.nvim_win_is_valid(tree_win)
+			and vim.api.nvim_win_get_buf(tree_win) == tree_buf
 	end
 
 	local function is_visible()
@@ -540,7 +578,7 @@ function M.open(opts)
 		if active_hub and active_hub.buf == buf then
 			active_hub = nil
 		end
-		if is_tree_open() then
+		if tree_win and vim.api.nvim_win_is_valid(tree_win) and vim.api.nvim_win_get_buf(tree_win) == tree_buf then
 			pcall(vim.api.nvim_win_close, tree_win, true)
 			tree_win = nil
 		end
@@ -573,12 +611,17 @@ function M.open(opts)
 		vim.wo[w].foldcolumn = "0"
 		vim.wo[w].wrap = false
 		vim.wo[w].winfixwidth = true
+		-- Prevent files opened while tree is focused from replacing orca://tree inside the sidebar
+		pcall(function()
+			vim.wo[w].winfixbuf = true
+		end)
 		pcall(function()
 			vim.wo[w].statuscolumn = ""
 		end)
 	end
 
 	local render_tree
+	local render
 
 	local function open_sidebar(focus_tree)
 		if layout ~= "tab" or not is_alive() or not tree_buf or not vim.api.nvim_buf_is_valid(tree_buf) then
@@ -603,6 +646,9 @@ function M.open(opts)
 		if render_tree then
 			render_tree()
 		end
+		if render then
+			render()
+		end
 		return true
 	end
 
@@ -615,6 +661,9 @@ function M.open(opts)
 		end
 		pcall(vim.api.nvim_win_close, tree_win, true)
 		tree_win = nil
+		if render then
+			render()
+		end
 	end
 
 	local function toggle_sidebar()
@@ -674,7 +723,7 @@ function M.open(opts)
 		return "All"
 	end
 
-	local function tab_badge(id)
+	local function tab_badge(id, is_active)
 		if id == "items" and state.items_data then
 			local needs = 0
 			for _, it in ipairs(state.items_data) do
@@ -682,17 +731,22 @@ function M.open(opts)
 					needs = needs + 1
 				end
 			end
-			return needs > 0 and string.format("(%d!)", needs) or string.format("(%d)", #state.items_data)
-		elseif id == "worktrees" and #state.all_wts > 0 then
-			return string.format("(%d)", #scoped_wts(state.wt_scope))
-		elseif id == "mrs" and state.mrs_data then
+			if needs > 0 then
+				return string.format("(%d!)", needs)
+			end
+			return is_active and string.format("(%d)", #state.items_data) or ""
+		end
+		if not is_active then
+			return ""
+		end
+		if id == "mrs" and state.mrs_data then
 			return string.format("(%d)", #state.mrs_data)
 		elseif id == "chat" and state.chat_data and state.chat_data.state then
-			return state.chat_data.state == "working" and "[working ⟳]" or ("[" .. state.chat_data.state .. "]")
+			return state.chat_data.state == "working" and "[⟳]" or ("[" .. state.chat_data.state .. "]")
 		elseif id == "agents" and state.agents_data then
 			return string.format("(%d)", #state.agents_data)
 		elseif id == "bot" and state.bot_data then
-			return string.format("(%d auto)", #state.bot_data.automations)
+			return string.format("(%d)", #state.bot_data.automations)
 		elseif id == "files" and state.files_data then
 			local n = 0
 			for _, f in ipairs(state.files_data) do
@@ -717,21 +771,10 @@ function M.open(opts)
 				{ "R", "refresh" },
 				{ "g?", "help" },
 			}
-		elseif id == "worktrees" then
-			return {
-				{ "<CR>", "tab" },
-				{ "s", "scope" },
-				{ "<C-b>", "tree" },
-				{ "d", "diff" },
-				{ "l", "lazygit" },
-				{ "O", "GUI" },
-				{ "A", state.wt_scope == "tree" and "all" or "tree" },
-				{ "g?", "help" },
-			}
 		elseif id == "mrs" then
 			return {
 				{ "<CR>", "diff" },
-				{ "l", "lazygit" },
+				{ "L", "lazygit" },
 				{ "b", "browser" },
 				{ "m", "ask bot" },
 				{ "<C-b>", "tree" },
@@ -750,7 +793,7 @@ function M.open(opts)
 		elseif id == "agents" then
 			return {
 				{ "<CR>", "open chat" },
-				{ "r", "Orca GUI" },
+				{ "O", "Orca GUI" },
 				{ "<C-b>", "tree" },
 				{ "A", state.agents_scope == "tree" and "all" or "tree" },
 				{ "/", "picker" },
@@ -797,14 +840,19 @@ function M.open(opts)
 		end
 		local gs = state.tree_global_status
 		local status_pill = ""
-		if gs and (gs.needs or 0) > 0 then
-			status_pill = string.format(" %%#OrcaTreeNeedsYou#!%d%%#Normal#", gs.needs)
+		if state.bg_err then
+			status_pill = " %#DiagnosticWarn#stale%#WinBar#"
+		elseif gs and (gs.needs or 0) > 0 then
+			status_pill = string.format(" %%#OrcaTreeNeedsYou#!%d%%#WinBar#", gs.needs)
 		elseif gs and (gs.working or 0) > 0 then
-			status_pill = string.format(" %%#OrcaTreeWorking#●%d%%#Normal#", gs.working)
-		elseif live_state.push_connected then
-			status_pill = " %#OrcaTreeDone#●%#Normal#"
+			status_pill = string.format(" %%#OrcaTreeWorking#●%d%%#WinBar#", gs.working)
+		else
+			local age = tree_mod.push_age_sec(live_state)
+			if age ~= nil and age < 120 then
+				status_pill = " %#OrcaTreeDone#●%#WinBar#"
+			end
 		end
-		vim.wo[tree_win].winbar = "%#OrcaBrand# ◆ Orca %#Normal#" .. status_pill .. "%=%#Comment# <C-b> "
+		vim.wo[tree_win].winbar = "%#OrcaBrand# ◆ Orca %#WinBar#" .. status_pill .. "%=%#Comment# <C-b> "
 	end
 
 	local function update_sticky_winbar()
@@ -813,21 +861,22 @@ function M.open(opts)
 		end
 		local parts = {}
 		if not is_tree_open() then
-			table.insert(parts, "%#OrcaBrand# ◆ Orca %#OrcaDivider# ")
+			table.insert(parts, "%#OrcaBrand# ◆ Orca %#WinBar# ")
 		else
 			table.insert(parts, " ")
 		end
 		for i, t in ipairs(TABS) do
-			local badge = tab_badge(t.id)
-			local label = badge ~= "" and (t.label .. " " .. badge) or t.label
 			local is_active = i == state.tab
+			local badge = tab_badge(t.id, is_active)
+			local label = badge ~= "" and (t.label .. " " .. badge) or t.label
 			local is_alert = t.id == "items" and badge:find("!", 1, true) ~= nil
 			local hl = is_active and "%#OrcaTabActive#" or (is_alert and "%#OrcaTabAlert#" or "%#OrcaTabInactive#")
-			table.insert(parts, hl .. " " .. esc_statusline(label) .. " %#Normal# ")
+			table.insert(parts, hl .. " " .. esc_statusline(label) .. " %#WinBar#")
 		end
 		local ctx = active_context_label()
 		local active_id = TABS[state.tab].id
-		table.insert(parts, string.format("%%=%%#OrcaCtx# %s %%#Normal# ", esc_statusline(ctx)))
+		-- Place %< after all tabs so narrow terminals truncate the right-side context pill, NEVER the 1 Items (!) alert tab.
+		table.insert(parts, string.format("%%<%%=%%#OrcaCtx# %s %%#WinBar#", esc_statusline(ctx)))
 		vim.wo[win].winbar = table.concat(parts, "")
 
 		if layout == "float" then
@@ -856,7 +905,6 @@ function M.open(opts)
 		state.tree_rows = rows
 		state.tree_global_status = global_status
 
-		-- Remember hovered node id so background re-sorts don't steal cursor focus
 		local hovered_id = nil
 		if is_tree_open() then
 			local cur_line = vim.api.nvim_win_get_cursor(tree_win)[1]
@@ -885,7 +933,8 @@ function M.open(opts)
 		end
 
 		if state.ws_err then
-			push_line(" Error loading tree", { { 0, -1, "DiagnosticError" } })
+			push_line(" Error loading tree:", { { 0, -1, "DiagnosticError" } })
+			push_line(" " .. fit_tree_name(state.ws_err, win_w - 2), { { 0, -1, "Comment" } })
 		elseif #state.all_wts == 0 then
 			push_line(" Loading Orca tree...", { { 0, -1, "Comment" } })
 		else
@@ -896,7 +945,27 @@ function M.open(opts)
 					end
 					local chev = row.collapsed and "▸ " or "▾ "
 					local text = " " .. chev .. row.label
-					push_line(text, { { 0, -1, "OrcaTreeSection" } }, row)
+					local segs = { { 0, #text, "OrcaTreeSection" } }
+					local st = row.status
+					-- Show rolled-up alert/working badge on collapsed sections so alerts never vanish
+					if row.collapsed and st then
+						local sbadge, shl = "", nil
+						if (st.needs or 0) > 0 then
+							sbadge = string.format("[%d!]", st.needs)
+							shl = "OrcaTreeNeedsYou"
+						elseif (st.working or 0) > 0 then
+							sbadge = string.format("●%d", st.working)
+							shl = "OrcaTreeWorking"
+						end
+						if sbadge ~= "" then
+							local gap = math.max(1, win_w - vim.fn.strdisplaywidth(text) - vim.fn.strdisplaywidth(sbadge) - 1)
+							text = text .. string.rep(" ", gap)
+							local bs = #text
+							text = text .. sbadge
+							table.insert(segs, { bs, #text, shl })
+						end
+					end
+					push_line(text, segs, row)
 				else
 					local is_selected = state.selected_node_id ~= nil and row.id == state.selected_node_id
 					local st = row.status or { state = "idle", needs = 0, working = 0, unread = false }
@@ -905,30 +974,38 @@ function M.open(opts)
 					local lead = " "
 					local segs = {}
 					local prefix_str = ""
+					local chev_str = ""
+
 					if row.kind == "all" then
 						prefix_str = "★ "
 						table.insert(segs, { #lead, #lead + #prefix_str, "Special" })
-					elseif row.prefix ~= "" then
-						prefix_str = row.prefix
-						table.insert(segs, { #lead, #lead + #prefix_str, "OrcaTreeGuide" })
-					elseif row.has_children then
-						prefix_str = row.collapsed and "▸ " or "▾ "
-						table.insert(segs, { #lead, #lead + #prefix_str, "Comment" })
 					else
-						prefix_str = "  "
+						if row.prefix ~= "" then
+							prefix_str = row.prefix
+							table.insert(segs, { #lead, #lead + #prefix_str, "OrcaTreeGuide" })
+						end
+						-- Render fold chevron on EVERY collapsible node (including nested worktrees!)
+						if row.has_children then
+							chev_str = row.collapsed and "▸ " or "▾ "
+							local cs = #lead + #prefix_str
+							table.insert(segs, { cs, cs + #chev_str, "Comment" })
+						elseif row.prefix == " " then
+							chev_str = "  "
+						end
 					end
 
 					local glyph_str = ""
-					local glyph_s = #lead + #prefix_str
+					local glyph_s = #lead + #prefix_str + #chev_str
 					if row.kind ~= "all" then
 						glyph_str = style.glyph .. " "
 						table.insert(segs, { glyph_s, glyph_s + #glyph_str, style.hl })
 					end
 
-					-- Right-side status badge
+					-- Compact right-side badge: show [N!] on aggregates/multi-needs, avoid redundant [1!] on leaf worktrees
 					local badge = ""
 					local badge_hl = nil
-					if (st.needs or 0) > 0 then
+					local is_agg = row.kind == "all" or row.kind == "bot" or row.kind == "repo"
+					if (st.needs or 0) > 1 or ((st.needs or 0) > 0 and is_agg) then
 						badge = string.format("[%d!]", st.needs)
 						badge_hl = "OrcaTreeNeedsYou"
 					elseif (st.working or 0) > 1 then
@@ -942,10 +1019,10 @@ function M.open(opts)
 						badge_hl = "Special"
 					end
 
-					local left_base = lead .. prefix_str .. glyph_str
+					local left_base = lead .. prefix_str .. chev_str .. glyph_str
 					local badge_w = badge ~= "" and (vim.fn.strdisplaywidth(badge) + 1) or 0
 					local avail_w = math.max(6, win_w - vim.fn.strdisplaywidth(left_base) - badge_w - 1)
-					local name_str = fit_display(row.label, avail_w)
+					local name_str = fit_tree_name(row.label, avail_w)
 					local name_s = #left_base
 					local name_e = name_s + #name_str
 
@@ -953,7 +1030,7 @@ function M.open(opts)
 					if is_selected then
 						name_hl = "OrcaTreeSelected"
 					elseif row.is_current then
-						name_hl = "Title"
+						name_hl = "DiagnosticOk"
 					elseif row.kind == "bot" then
 						name_hl = "Special"
 					elseif row.kind == "repo" then
@@ -1016,7 +1093,7 @@ function M.open(opts)
 		update_tree_winbar()
 	end
 
-	local function render()
+	render = function()
 		if not is_alive() then
 			return
 		end
@@ -1039,11 +1116,11 @@ function M.open(opts)
 			end
 		end
 
-		local win_w = math.max(48, vim.api.nvim_win_get_width(win) - 4)
+		local win_w = math.max(40, vim.api.nvim_win_get_width(win) - 4)
 		local active_id = TABS[state.tab].id
 		local context_name = active_context_label()
 
-		-- Top keycap hint ribbon (always visible even if another plugin touches winbar/statusline)
+		-- Top keycap hint ribbon
 		local ribbon = "  "
 		local ribbon_segs = {}
 		for _, pair in ipairs(tab_hints(active_id)) do
@@ -1105,59 +1182,10 @@ function M.open(opts)
 				end
 				if shown == 0 then
 					add_line(
-						state.items_only_needs and "  No items currently need you. (press n or <BS> to show all open)"
+						state.items_only_needs and "  No items currently need you. (press n to show all open)"
 							or "  No open items found.",
 						{ { 0, -1, "Comment" } }
 					)
-				end
-			end
-		elseif active_id == "worktrees" then
-			local wts = scoped_wts(state.wt_scope)
-			local scope_lbl = (state.wt_scope == "tree" and (state.selected_repo or #state.family_wts > 1 or state.selected_wt))
-					and ("Scope: " .. context_name)
-				or "All Workspaces"
-			add_line(string.format("  WORKSPACES · %s (%d)", scope_lbl, #wts), { { 0, -1, "OrcaHeader" } })
-			add_line("  " .. string.rep("─", win_w), { { 0, -1, "OrcaDivider" } })
-			if state.ws_err then
-				add_line("  Error loading workspaces: " .. state.ws_err, { { 0, -1, "DiagnosticError" } })
-			elseif #wts == 0 then
-				add_line("  Loading workspaces...", { { 0, -1, "Comment" } })
-			else
-				for _, entry in ipairs(order_worktrees(wts)) do
-					local wt = entry.wt
-					local repo = cli.repo_label(wt)
-					local name = wt.displayName or vim.fs.basename(wt.path or "")
-					local branch = cli.short_branch(wt.branch)
-					local is_cur = state.current_wt ~= nil and cli.wt_id(wt) == cli.wt_id(state.current_wt)
-					local is_sel = state.selected_wt ~= nil and cli.wt_id(wt) == cli.wt_id(state.selected_wt)
-					local bneeds = (wt.botHome and type(wt.bot) == "string") and (state.bot_needs[wt.bot] or 0) or 0
-					local st = tree_mod.evaluate_worktree_status(wt, live_state.agents, bneeds)
-					local style = tree_mod.status_style(st)
-					local marker = style.glyph .. " "
-					local indent = entry.depth > 0 and (string.rep("  ", entry.depth - 1) .. "↳ ") or ""
-					local head = "  " .. marker .. indent
-					local br = (branch ~= "" and branch ~= name) and ("  (" .. branch .. ")") or ""
-					local ws_tag = (type(wt.workspaceStatus) == "string" and wt.workspaceStatus ~= "")
-							and ("  [" .. wt.workspaceStatus .. "]")
-						or ""
-					local text = head .. repo .. " / " .. name .. br .. ws_tag
-					local segs = {
-						{ 2, 2 + #marker, style.hl },
-						{ 2 + #marker, #head, "OrcaDivider" },
-						{ #head, #head + #repo, cli.is_folder_workspace(wt) and "Special" or "Directory" },
-					}
-					if is_cur or is_sel then
-						local name_s = #head + #repo + 3
-						table.insert(segs, { name_s, name_s + #name, "Title" })
-					end
-					if br ~= "" then
-						local br_s = #head + #repo + 3 + #name
-						table.insert(segs, { br_s, br_s + #br, "DiagnosticInfo" })
-					end
-					if ws_tag ~= "" then
-						table.insert(segs, { #text - #ws_tag, #text, "Comment" })
-					end
-					add_line(text, segs, { kind = "worktree", wt = wt, name = name })
 				end
 			end
 		elseif active_id == "mrs" then
@@ -1195,7 +1223,7 @@ function M.open(opts)
 			end
 		elseif active_id == "chat" then
 			local target_sid = state.chat_session_id or state.session_id
-			local target_label = state.chat_label or state.bot_name or context_name
+			local target_label = state.chat_label or state.session_label or state.bot_name or context_name
 			local st = state.chat_data and state.chat_data.state or ""
 			local st_str = st == "working" and "working ⟳ (live)" or (st ~= "" and st or "idle")
 			add_line(
@@ -1206,7 +1234,7 @@ function M.open(opts)
 			if state.chat_err then
 				add_line("  Error reading chat: " .. state.chat_err, { { 0, -1, "DiagnosticError" } })
 			elseif not target_sid then
-				add_line("  No chat selected. Pick a bot/worktree on the left, press 5 (Agents) + <CR>, or /.", { { 0, -1, "Comment" } })
+				add_line("  No chat selected. Pick a bot/worktree on the left, press 4 (Agents) + <CR>, or /.", { { 0, -1, "Comment" } })
 			elseif state.chat_loading and not state.chat_data then
 				add_line("  Loading chat for " .. target_label .. "...", { { 0, -1, "Comment" } })
 			else
@@ -1227,9 +1255,9 @@ function M.open(opts)
 				or "All Agents"
 			add_line(
 				"  "
-					.. pad_display("STATE", 10)
+					.. pad_display("STATE", 11)
 					.. pad_display("AGENT", 11)
-					.. pad_display("WORKSPACE", 30)
+					.. pad_display("WORKSPACE", 28)
 					.. "TITLE  ("
 					.. scope_lbl
 					.. ")",
@@ -1244,23 +1272,24 @@ function M.open(opts)
 				add_line("  No active agents found in this scope.", { { 0, -1, "Comment" } })
 			else
 				for _, ag in ipairs(state.agents_data) do
-					local st_val = ag.state or ""
+					local raw_st = ag.state or ""
 					local live_for_ws = ag.worktreeId and live_state.agents[ag.worktreeId] or nil
 					if live_for_ws then
 						local live_entry = (ag.paneKey and live_for_ws[ag.paneKey])
 							or (ag.orcaSessionId and live_for_ws[ag.orcaSessionId])
 						if live_entry and live_entry.state then
-							st_val = live_entry.state
+							raw_st = live_entry.state
 						end
 					end
-					local st = "  " .. pad_display(st_val, 10)
+					local disp = AGENT_DISPLAY[raw_st] or { text = raw_st, hl = "Comment" }
+					local st = "  " .. pad_display(disp.text, 11)
 					local kind = trunc_display(ag.agent or "agent", 10) .. " "
 					local ws_raw = (ag.repo or "Bots") .. "/" .. (ag.workspace or "")
-					local ws = trunc_display(ws_raw, 29) .. " "
+					local ws = trunc_display(ws_raw, 27) .. " "
 					local title = (type(ag.title) == "string" and ag.title ~= "") and ag.title or (ag.kind or "")
 					local text = st .. kind .. ws .. title
 					add_line(text, {
-						{ 2, #st, AGENT_HL[st_val] or "Comment" },
+						{ 2, #st, disp.hl },
 						{ #st, #st + #kind, "Function" },
 						{ #st + #kind, #st + #kind + #ws, "Directory" },
 					}, { kind = "agent", ag = ag, title = title })
@@ -1376,7 +1405,8 @@ function M.open(opts)
 			else
 				local shown = 0
 				for _, f in ipairs(state.files_data) do
-					if not state.files_docs_only or f.is_doc then
+					local show = (not state.files_docs_only) or (f.is_doc and not f.is_bot_system)
+					if show then
 						shown = shown + 1
 						local badge_txt = pad_display(f.badge or "FILE", 7)
 						local age_txt = pad_display(files_mod.format_age(f.mtime), 6)
@@ -1410,7 +1440,7 @@ function M.open(opts)
 				if shown == 0 then
 					add_line(
 						state.files_docs_only
-								and "  No docs (.md/.html/.pdf/.csv/images) in this scope. Press f for all files or A for all workspaces."
+								and "  No agent docs (.md/.html/.pdf/.csv/images) in this scope. Press f for all files or A for all workspaces."
 							or "  No agent docs or changed files found in this scope.",
 						{ { 0, -1, "Comment" } }
 					)
@@ -1420,7 +1450,7 @@ function M.open(opts)
 
 		local prev_count = vim.api.nvim_buf_line_count(buf)
 		local cur_line = vim.api.nvim_win_get_cursor(win)[1]
-		local was_at_bottom = cur_line >= math.max(1, prev_count - 3) or prev_count <= 3
+		local was_at_bottom = state.chat_just_entered or cur_line >= math.max(1, prev_count - 3) or prev_count <= 3
 
 		vim.bo[buf].modifiable = true
 		vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
@@ -1442,6 +1472,9 @@ function M.open(opts)
 			if was_at_bottom then
 				vim.api.nvim_win_set_cursor(win, { math.max(1, #lines), 0 })
 			end
+			if state.chat_data then
+				state.chat_just_entered = false
+			end
 		elseif cur_line < first_data_row or cur_line > #lines then
 			vim.api.nvim_win_set_cursor(win, { math.min(first_data_row, #lines), 0 })
 		end
@@ -1455,10 +1488,8 @@ function M.open(opts)
 		if not is_all_bots and state.bot_name then
 			counts[state.bot_name] = 0
 		end
-		local total_ny = 0
 		for _, it in ipairs(list) do
 			if it.status == "needs-you" or it.status == "needs_you" then
-				total_ny = total_ny + 1
 				local bname = it._botName or (it.owner and it.owner.name) or state.bot_name
 				if type(bname) == "string" and bname ~= "" then
 					counts[bname] = (counts[bname] or 0) + 1
@@ -1466,9 +1497,6 @@ function M.open(opts)
 			end
 		end
 		state.bot_needs = counts
-		if is_all_bots then
-			items_mod.last_needs_you_count = total_ny
-		end
 		render_tree()
 	end
 
@@ -1576,6 +1604,7 @@ function M.open(opts)
 		local target_sid = state.chat_session_id or state.session_id
 		if not target_sid then
 			stop_chat_poll()
+			state.chat_loading = false
 			render()
 			return
 		end
@@ -1590,11 +1619,19 @@ function M.open(opts)
 		end
 		cli.run({ "agent", "read", cli.session_address(target_sid), "--limit", "12", "--json" }, function(res, err)
 			state.chat_in_flight = false
-			state.chat_loading = false
-			if not is_alive() or state.ctx_seq ~= seq then
+			if not is_alive() then
+				state.chat_loading = false
 				stop_chat_poll()
 				return
 			end
+			-- Fix B2: if context switched while read was in flight, immediately load the NEW context's chat!
+			if state.ctx_seq ~= seq then
+				if TABS[state.tab].id == "chat" then
+					load_chat(false)
+				end
+				return
+			end
+			state.chat_loading = false
 			if err then
 				if not is_poll then
 					state.chat_err = err
@@ -1753,6 +1790,8 @@ function M.open(opts)
 		local next_tab = ((idx - 1) % #TABS) + 1
 		if TABS[next_tab].id ~= "chat" then
 			stop_chat_poll()
+		else
+			state.chat_just_entered = true
 		end
 		state.tab = next_tab
 		render()
@@ -1776,9 +1815,10 @@ function M.open(opts)
 			items_mod.fetch_items_for_bots(names, function(list)
 				if is_alive() then
 					update_bot_needs_from_items(list, true)
+					notify_mod.sync_items(list, { hub_visible = is_visible() })
 				end
-			end, { force = force == true })
-		end, { force = force == true })
+			end, { force = force == true, silent = true })
+		end, { force = force == true, silent = true })
 	end
 
 	local function refresh_workspaces_bg(force, on_done)
@@ -1792,17 +1832,22 @@ function M.open(opts)
 				return
 			end
 			if err or not raw then
+				state.bg_err = err or "refresh failed"
+				update_tree_winbar()
 				if on_done then
 					on_done(false)
 				end
 				return
 			end
+			state.bg_err = nil
 			state.ws_err = nil
 			state.all_wts = vim.tbl_filter(function(w)
 				return not w.isArchived
 			end, raw)
-			state.current_wt = cli.find_current_worktree(state.all_wts, cwd)
-			-- Re-bind selected_wt / family_root to fresh tables from latest snapshot
+			-- Fix B4: let fresh poll reconcile & expire stale live push overrides
+			tree_mod.reconcile_live_agents(live_state, state.all_wts)
+			-- Fix B8: use updated state.cwd instead of stale open-time cwd
+			state.current_wt = cli.find_current_worktree(state.all_wts, state.cwd)
 			if state.selected_wt then
 				local sel_id = cli.wt_id(state.selected_wt)
 				for _, w in ipairs(state.all_wts) do
@@ -1812,22 +1857,29 @@ function M.open(opts)
 					end
 				end
 			end
-			local anchor = state.selected_wt or state.family_root or state.current_wt
-			if anchor and not state.selected_repo and state.selected_node_id ~= "all" then
-				local fam, root = cli.get_family_subtree(state.all_wts, anchor)
-				state.family_wts = fam or {}
-				state.family_root = root
+			-- Fix B10: rebind selected_repo_wts when a repo group is selected
+			if state.selected_repo then
+				local refreshed_repo = {}
+				for _, w in ipairs(state.all_wts) do
+					if cli.repo_label(w) == state.selected_repo then
+						table.insert(refreshed_repo, w)
+					end
+				end
+				state.selected_repo_wts = refreshed_repo
+			else
+				local anchor = state.selected_wt or state.family_root or state.current_wt
+				if anchor and state.selected_node_id ~= "all" then
+					local fam, root = cli.get_family_subtree(state.all_wts, anchor)
+					state.family_wts = fam or {}
+					state.family_root = root
+				end
 			end
 			render_tree()
-			if TABS[state.tab].id == "worktrees" then
-				render()
-			else
-				update_sticky_winbar()
-			end
+			update_sticky_winbar()
 			if on_done then
 				on_done(true)
 			end
-		end, { force = force == true })
+		end, { force = force == true, silent = true })
 	end
 
 	local function schedule_workspaces_refresh()
@@ -1891,20 +1943,46 @@ function M.open(opts)
 		state.chat_sig = ""
 		state.chat_session_id = nil
 		state.chat_label = nil
+		state.chat_just_entered = true
 		state.agents_data = nil
 		state.bot_data = nil
 		state.files_data = nil
 	end
 
-	local function first_session_of(wt)
-		if wt and type(wt.agents) == "table" then
-			for _, ag in ipairs(wt.agents) do
-				if type(ag.orcaSessionId) == "string" and ag.orcaSessionId ~= "" then
-					return ag.orcaSessionId
-				end
-			end
+	local function compose_reply(target_sid, target_label, switch_to_chat)
+		if not target_sid then
+			cli.notify("No active agent chat for " .. tostring(target_label or "selection"), vim.log.levels.WARN)
+			return
 		end
-		return nil
+		cli.open_composer({
+			title = "Reply to " .. (target_label or "Agent"),
+			footer = "<C-s>: send · <Esc>/q: cancel",
+			on_submit = function(input)
+				chat.send_to_session(target_sid, target_label or "Agent", input, function(ok, req_id)
+					if ok then
+						if switch_to_chat and is_alive() then
+							state.chat_session_id = target_sid
+							state.chat_label = target_label
+							state.chat_data = nil
+							state.chat_sig = ""
+							state.chat_just_entered = true
+							switch_tab(TAB_INDEX.chat)
+						end
+						state.chat_grace_polls = 8
+						start_chat_poll()
+						if is_alive() and TABS[state.tab].id == "chat" then
+							load_chat(false)
+						end
+						chat.wait_request(req_id, function()
+							state.chat_grace_polls = 0
+							if is_alive() and TABS[state.tab].id == "chat" then
+								load_chat(false)
+							end
+						end)
+					end
+				end)
+			end,
+		})
 	end
 
 	--- Scope the right detail pane to a repo group node selected from the left tree.
@@ -1920,19 +1998,20 @@ function M.open(opts)
 		state.selected_wt = nil
 		state.bot_name = nil
 		state.session_id = nil
+		state.session_label = nil
 		state.family_root = nil
 		state.family_wts = {}
 
 		for _, w in ipairs(state.selected_repo_wts) do
-			local sid = first_session_of(w)
-			if sid then
-				state.session_id = sid
+			local best = tree_mod.pick_best_agent(w, live_state.agents)
+			if best then
+				state.session_id = best.session_id
+				state.session_label = best.label
 				break
 			end
 		end
 
 		state.items_scope = "all"
-		state.wt_scope = "tree"
 		state.mrs_scope = "tree"
 		state.agents_scope = "tree"
 		state.files_scope = "tree"
@@ -1946,7 +2025,7 @@ function M.open(opts)
 		end
 	end
 
-	--- Scope the entire :Orca TUI hub to a specific bot/worktree tree, or nil for All Bots/Workspaces.
+	--- Scope the entire :Orca TUI hub to a specific bot/worktree tree, or nil for All Workspaces.
 	local function set_hub_context(target_wt, target_bot_name, pinned, extra)
 		extra = extra or {}
 		state.ctx_seq = state.ctx_seq + 1
@@ -1962,10 +2041,10 @@ function M.open(opts)
 			state.selected_node_id = extra.node_id or "all"
 			state.bot_name = nil
 			state.session_id = nil
+			state.session_label = nil
 			state.family_root = nil
 			state.family_wts = {}
 			state.items_scope = "all"
-			state.wt_scope = "all"
 			state.mrs_scope = "all"
 			state.agents_scope = "all"
 			state.files_scope = "all"
@@ -1993,12 +2072,19 @@ function M.open(opts)
 			or (target_wt and ("wt:" .. cli.wt_id(target_wt)))
 			or "all"
 
-		-- Prefer focused worktree's own agent session first, then root bot session
-		state.session_id = first_session_of(extra.focused_wt) or first_session_of(root) or first_session_of(target_wt)
+		-- Fix B1: pick needs-you > working > most recent agent and label honestly!
+		local best = tree_mod.pick_best_agent(extra.focused_wt, live_state.agents)
+			or tree_mod.pick_best_agent(target_wt, live_state.agents)
+			or tree_mod.pick_best_agent(root, live_state.agents)
+		state.session_id = extra.session_id or (best and best.session_id) or nil
+		state.session_label = extra.chat_label or (best and best.label) or state.bot_name or active_context_label()
+		if extra.session_id then
+			state.chat_session_id = extra.session_id
+			state.chat_label = state.session_label
+		end
 
 		state.items_scope = state.bot_name and "bot" or "all"
 		local has_scope = extra.focused_wt ~= nil or #state.family_wts > 1
-		state.wt_scope = has_scope and "tree" or "all"
 		state.mrs_scope = has_scope and "tree" or "all"
 		state.agents_scope = has_scope and "tree" or "all"
 		state.files_scope = (has_scope or state.family_root ~= nil) and "tree" or "all"
@@ -2025,17 +2111,85 @@ function M.open(opts)
 				for _, c in ipairs(chats) do
 					if c.home and c.id then
 						state.session_id = c.id
+						state.session_label = state.bot_name .. " (Home)"
 						break
 					end
 				end
 				if not state.session_id and chats[1] then
 					state.session_id = chats[1].id
+					state.session_label = chats[1].title or state.bot_name
 				end
 				finish_switch()
 			end, { silent = true })
 		else
 			finish_switch()
 		end
+	end
+
+	--- Deep-link the hub to a specific workspace, bot, or session (used by :OrcaJump and hub.open).
+	local function apply_deep_link(link)
+		if type(link) ~= "table" then
+			return false
+		end
+		local target_wt = nil
+		if type(link.workspace_id) == "string" and link.workspace_id ~= "" then
+			for _, w in ipairs(state.all_wts) do
+				if cli.wt_id(w) == link.workspace_id or w.worktreeInstanceId == link.workspace_id then
+					target_wt = w
+					break
+				end
+			end
+		end
+		if not target_wt and type(link.bot_name) == "string" and link.bot_name ~= "" then
+			for _, w in ipairs(state.all_wts) do
+				if (w.botHome or cli.is_folder_workspace(w)) and w.bot == link.bot_name then
+					target_wt = w
+					break
+				end
+			end
+		end
+
+		-- Expand parent bot/repo in the tree so the deep-linked node is visible
+		if target_wt then
+			local pid = cli.parent_id_of(target_wt)
+			if pid then
+				for _, w in ipairs(state.all_wts) do
+					if cli.wt_id(w) == pid and type(w.bot) == "string" and w.bot ~= "" then
+						state.collapsed["bot:" .. w.bot] = false
+					end
+				end
+				state.collapsed["wt:" .. pid] = false
+			end
+			local rname = cli.repo_label(target_wt)
+			if rname ~= "" then
+				state.collapsed["repo:" .. rname] = false
+			end
+		end
+
+		if target_wt or link.bot_name then
+			local is_leaf_wt = target_wt ~= nil and not target_wt.botHome and not cli.is_folder_workspace(target_wt)
+			set_hub_context(target_wt, link.bot_name, true, {
+				focused_wt = is_leaf_wt and target_wt or nil,
+				node_id = link.node_id,
+				session_id = link.session_id,
+				chat_label = link.chat_label,
+			})
+		elseif link.session_id then
+			state.chat_session_id = link.session_id
+			state.chat_label = link.chat_label or "Agent"
+			state.chat_data = nil
+			state.chat_sig = ""
+		end
+
+		if link.tab then
+			switch_tab(link.tab)
+		elseif link.session_id then
+			switch_tab(TAB_INDEX.chat)
+		end
+		if vim.api.nvim_win_is_valid(win) then
+			vim.api.nvim_set_current_win(win)
+		end
+		return true
 	end
 
 	local function select_tree_node(row)
@@ -2064,7 +2218,8 @@ function M.open(opts)
 					label = "All Bots & Workspaces",
 					detail = string.format("%d workspaces", #state.all_wts),
 					is_all = true,
-					is_active = state.selected_node_id == "all" or (state.bot_name == nil and state.family_root == nil and state.selected_repo == nil),
+					is_active = state.selected_node_id == "all"
+						or (state.bot_name == nil and state.family_root == nil and state.selected_repo == nil),
 				},
 			}
 			local bot_wts = {}
@@ -2166,7 +2321,7 @@ function M.open(opts)
 			if res.changed then
 				render_tree()
 				local active_id = TABS[state.tab].id
-				if active_id == "worktrees" or active_id == "agents" then
+				if active_id == "agents" then
 					render()
 				else
 					update_sticky_winbar()
@@ -2177,17 +2332,49 @@ function M.open(opts)
 				end
 			end
 		end,
-		focus = function(tab_idx, caller_cwd, focus_pane)
+		focus = function(tab_idx, caller_cwd, focus_pane, focus_opts)
+			focus_opts = focus_opts or {}
 			if tabpage and vim.api.nvim_tabpage_is_valid(tabpage) then
 				vim.api.nvim_set_current_tabpage(tabpage)
 			end
+			if type(caller_cwd) == "string" and caller_cwd ~= "" then
+				state.cwd = caller_cwd
+			end
+			if focus_opts.files_docs_only ~= nil then
+				state.files_docs_only = focus_opts.files_docs_only == true
+			end
+
+			local link_req = (focus_opts.workspace_id or focus_opts.bot_name or focus_opts.node_id or focus_opts.session_id)
+					and {
+						workspace_id = focus_opts.workspace_id,
+						bot_name = focus_opts.bot_name,
+						node_id = focus_opts.node_id,
+						session_id = focus_opts.session_id,
+						chat_label = focus_opts.chat_label,
+						tab = tab_idx,
+					}
+				or nil
+			if link_req then
+				if #state.all_wts > 0 then
+					apply_deep_link(link_req)
+				else
+					state.pending_link = link_req
+				end
+				return
+			end
+
 			if focus_pane == "tree" and layout == "tab" then
 				open_sidebar(true)
+			elseif focus_pane == "detail" and vim.api.nvim_win_is_valid(win) then
+				vim.api.nvim_set_current_win(win)
+			elseif not tab_idx and is_tree_open() then
+				vim.api.nvim_set_current_win(tree_win)
 			elseif vim.api.nvim_win_is_valid(win) then
 				vim.api.nvim_set_current_win(win)
 			end
-			if type(caller_cwd) == "string" and caller_cwd ~= "" and #state.all_wts > 0 then
-				local next_wt = cli.find_current_worktree(state.all_wts, caller_cwd)
+
+			if #state.all_wts > 0 and state.cwd ~= "" then
+				local next_wt = cli.find_current_worktree(state.all_wts, state.cwd)
 				local cur_id = state.current_wt and cli.wt_id(state.current_wt) or ""
 				local next_id = next_wt and cli.wt_id(next_wt) or ""
 				if next_wt and next_id ~= cur_id then
@@ -2200,6 +2387,7 @@ function M.open(opts)
 							set_hub_context(next_wt, nil, false)
 						end
 					end
+					render_tree()
 				end
 			end
 			if tab_idx then
@@ -2239,14 +2427,6 @@ function M.open(opts)
 	vim.keymap.set("n", "R", refresh_current, map_opts)
 	vim.keymap.set("n", "B", pick_bot_context, map_opts)
 
-	vim.keymap.set("n", "s", function()
-		local entry = current_row_entry()
-		if entry and entry.kind == "worktree" then
-			set_hub_context(entry.wt, entry.wt.bot, true, { focused_wt = entry.wt })
-			cli.notify("Scoped :Orca to " .. (entry.wt.bot or entry.name))
-		end
-	end, map_opts)
-
 	vim.keymap.set("n", "/", function()
 		local id = TABS[state.tab].id
 		if id == "bot" then
@@ -2261,11 +2441,6 @@ function M.open(opts)
 				only_needs_you = state.items_only_needs,
 				bot_name = state.bot_name,
 				preloaded = state.items_data,
-			})
-		elseif id == "worktrees" then
-			orca.pick_worktrees({
-				scope = state.wt_scope,
-				preloaded = #state.all_wts > 0 and state.all_wts or nil,
 			})
 		elseif id == "mrs" then
 			local scope_name = state.mrs_scope == "tree" and active_context_label() or "All"
@@ -2301,23 +2476,11 @@ function M.open(opts)
 		end
 	end, map_opts)
 
-	for _, reset_key in ipairs({ "N", "<BS>" }) do
-		vim.keymap.set("n", reset_key, function()
-			if TABS[state.tab].id == "items" and state.items_only_needs then
-				state.items_only_needs = false
-				render()
-			end
-		end, map_opts)
-	end
-
 	vim.keymap.set("n", "A", function()
 		local id = TABS[state.tab].id
 		if id == "items" then
 			state.items_scope = state.items_scope == "bot" and "all" or "bot"
 			load_items()
-		elseif id == "worktrees" then
-			state.wt_scope = state.wt_scope == "tree" and "all" or "tree"
-			render()
 		elseif id == "mrs" then
 			state.mrs_scope = state.mrs_scope == "tree" and "all" or "tree"
 			load_mrs()
@@ -2355,10 +2518,24 @@ function M.open(opts)
 		end
 		if entry.kind == "item" then
 			leave_for_action()
-			items_mod.open_item_detail(entry.item.number, entry.bot_name)
-		elseif entry.kind == "worktree" then
-			leave_for_action()
-			require("orca").open_worktree(entry.wt, entry.name)
+			items_mod.open_item_detail(entry.item.number, entry.bot_name, {
+				on_sent = function()
+					if is_alive() then
+						load_items(true)
+						refresh_bot_needs_bg(true)
+					end
+				end,
+				on_open_chat = function(sid, label)
+					if is_alive() then
+						state.chat_session_id = sid
+						state.chat_label = label
+						state.chat_data = nil
+						state.chat_sig = ""
+						state.chat_just_entered = true
+						switch_tab(TAB_INDEX.chat)
+					end
+				end,
+			})
 		elseif entry.kind == "mr" then
 			leave_for_action()
 			mrs_mod.open_diffview(entry.mr.wt.path, entry.mr.target_branch)
@@ -2367,6 +2544,7 @@ function M.open(opts)
 			state.chat_label = entry.ag.workspace or entry.title or entry.ag.agent or "Agent"
 			state.chat_data = nil
 			state.chat_sig = ""
+			state.chat_just_entered = true
 			switch_tab(TAB_INDEX.chat)
 		elseif entry.kind == "bot_file" then
 			leave_for_action()
@@ -2383,23 +2561,19 @@ function M.open(opts)
 		end
 	end, map_opts)
 
-	vim.keymap.set("n", "l", function()
-		local entry = current_row_entry()
-		if entry and entry.kind == "worktree" then
-			leave_for_action()
-			mrs_mod.open_lazygit(entry.wt.path)
-		elseif entry and entry.kind == "mr" then
-			leave_for_action()
-			mrs_mod.open_lazygit(entry.mr.wt.path)
-		end
-	end, map_opts)
+	for _, lg_key in ipairs({ "L", "l" }) do
+		vim.keymap.set("n", lg_key, function()
+			local entry = current_row_entry()
+			if entry and entry.kind == "mr" then
+				leave_for_action()
+				mrs_mod.open_lazygit(entry.mr.wt.path)
+			end
+		end, map_opts)
+	end
 
 	vim.keymap.set("n", "d", function()
 		local entry = current_row_entry()
-		if entry and entry.kind == "worktree" then
-			leave_for_action()
-			mrs_mod.open_diffview(entry.wt.path, "main")
-		elseif entry and entry.kind == "mr" then
+		if entry and entry.kind == "mr" then
 			leave_for_action()
 			mrs_mod.open_diffview(entry.mr.wt.path, entry.mr.target_branch)
 		end
@@ -2407,32 +2581,15 @@ function M.open(opts)
 
 	vim.keymap.set("n", "O", function()
 		local entry = current_row_entry()
-		if entry and entry.kind == "worktree" then
-			leave_for_action()
-			require("orca").activate_worktree_gui(entry.wt, entry.name)
-		elseif entry and entry.kind == "item" then
+		if entry and entry.kind == "item" then
 			leave_for_action()
 			chat.focus_bot_chat_gui(entry.bot_name, entry.item.chat and entry.item.chat.id)
+		elseif entry and entry.kind == "agent" then
+			leave_for_action()
+			chat.focus_agent_gui(entry.ag)
 		elseif entry and entry.kind == "file" then
 			leave_for_action()
 			files_mod.open_file(entry.file, { mode = "orca_gui" })
-		end
-	end, map_opts)
-
-	vim.keymap.set("n", "o", function()
-		local entry = current_row_entry()
-		if entry and entry.kind == "worktree" then
-			leave_for_action()
-			require("orca").focus_worktree_nvim(entry.wt, entry.name)
-		end
-	end, map_opts)
-
-	vim.keymap.set("n", "c", function()
-		local entry = current_row_entry()
-		if entry and entry.kind == "worktree" and entry.wt.path then
-			leave_for_action()
-			vim.cmd.tcd(vim.fn.fnameescape(entry.wt.path))
-			cli.notify("tcd -> " .. entry.wt.path)
 		end
 	end, map_opts)
 
@@ -2445,6 +2602,7 @@ function M.open(opts)
 		end
 	end, map_opts)
 
+	-- Backwards-compatible alias for Agents GUI jump
 	vim.keymap.set("n", "r", function()
 		local entry = current_row_entry()
 		if entry and entry.kind == "agent" then
@@ -2488,27 +2646,17 @@ function M.open(opts)
 			end
 			return
 		end
+		if id == "agents" then
+			local entry = current_row_entry()
+			if entry and entry.kind == "agent" and entry.ag.orcaSessionId then
+				compose_reply(entry.ag.orcaSessionId, entry.ag.workspace or entry.title or entry.ag.agent, true)
+			end
+			return
+		end
 		local target_sid = state.chat_session_id or state.session_id
-		local target_label = state.chat_label or state.bot_name or active_context_label()
+		local target_label = state.chat_label or state.session_label or state.bot_name or active_context_label()
 		if id == "chat" and target_sid then
-			vim.ui.input({ prompt = "Reply to " .. target_label .. ": " }, function(input)
-				if not input or vim.trim(input) == "" then
-					return
-				end
-				chat.send_to_session(target_sid, target_label, vim.trim(input), function(ok, req_id)
-					if ok then
-						state.chat_grace_polls = 8
-						start_chat_poll()
-						load_chat(false)
-						chat.wait_request(req_id, function()
-							state.chat_grace_polls = 0
-							if is_alive() and TABS[state.tab].id == "chat" then
-								load_chat(false)
-							end
-						end)
-					end
-				end)
-			end)
+			compose_reply(target_sid, target_label, false)
 		end
 	end, map_opts)
 
@@ -2541,6 +2689,27 @@ function M.open(opts)
 			end
 		end
 
+		local function jump_needs_you(direction)
+			if not is_tree_open() then
+				return
+			end
+			local total = vim.api.nvim_buf_line_count(tree_buf)
+			if total == 0 then
+				return
+			end
+			local start_line = vim.api.nvim_win_get_cursor(tree_win)[1]
+			for step = 1, total do
+				local idx = ((start_line - 1 + direction * step) % total) + 1
+				local row = state.tree_row_map[idx]
+				if row and row.kind ~= "all" and row.kind ~= "section" and row.status and row.status.state == "needs_you" then
+					pcall(vim.api.nvim_win_set_cursor, tree_win, { idx, 0 })
+					select_tree_node(row)
+					return
+				end
+			end
+			cli.notify("No needs-you items or agents in visible tree", vim.log.levels.INFO)
+		end
+
 		vim.keymap.set("n", "q", close, tmap)
 		vim.keymap.set("n", "<C-b>", toggle_sidebar, tmap)
 		vim.keymap.set("n", "<C-l>", function()
@@ -2553,6 +2722,12 @@ function M.open(opts)
 		vim.keymap.set("n", "/", pick_bot_context, tmap)
 		vim.keymap.set("n", "g?", function()
 			open_help_float(TABS[state.tab].id)
+		end, tmap)
+		vim.keymap.set("n", "]n", function()
+			jump_needs_you(1)
+		end, tmap)
+		vim.keymap.set("n", "[n", function()
+			jump_needs_you(-1)
 		end, tmap)
 
 		for i = 1, #TABS do
@@ -2574,8 +2749,11 @@ function M.open(opts)
 			end
 			if row.kind == "section" or row.kind == "repo" then
 				toggle_fold(row)
-			elseif row.kind == "worktree" and row.wt then
-				require("orca").open_worktree(row.wt, row.label)
+			elseif row.kind == "worktree" then
+				select_tree_node(row)
+				if vim.api.nvim_win_is_valid(win) then
+					vim.api.nvim_set_current_win(win)
+				end
 			elseif row.kind == "bot" then
 				select_tree_node(row)
 				if row.has_children then
@@ -2648,6 +2826,21 @@ function M.open(opts)
 			local row = current_tree_row()
 			if row and row.wt then
 				require("orca").open_worktree(row.wt, row.label)
+			end
+		end, tmap)
+		vim.keymap.set("n", "m", function()
+			local row = current_tree_row()
+			if not row or not row.wt then
+				return
+			end
+			select_tree_node(row)
+			local best = tree_mod.pick_best_agent(row.wt, live_state.agents)
+			if best then
+				compose_reply(best.session_id, best.label, true)
+			elseif state.session_id then
+				compose_reply(state.session_id, state.session_label or row.label, true)
+			else
+				cli.notify("No active agent session for " .. row.label, vim.log.levels.WARN)
 			end
 		end, tmap)
 		vim.keymap.set("n", "O", function()
@@ -2725,6 +2918,19 @@ function M.open(opts)
 			end
 		end,
 	})
+	vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
+		group = au_group,
+		callback = function()
+			if is_visible() then
+				vim.schedule(function()
+					if is_visible() then
+						render_tree()
+						render()
+					end
+				end)
+			end
+		end,
+	})
 	vim.api.nvim_create_autocmd({ "BufEnter", "BufWinEnter", "WinEnter", "TabEnter" }, {
 		group = au_group,
 		callback = function()
@@ -2735,7 +2941,6 @@ function M.open(opts)
 			end
 			if is_visible() then
 				start_bg_poll()
-				-- Guard against winbar plugins (e.g. barbecue.nvim) overwriting our sticky winbars
 				vim.schedule(function()
 					if is_visible() then
 						update_sticky_winbar()
@@ -2755,7 +2960,7 @@ function M.open(opts)
 		once = true,
 		callback = function()
 			stop_all_timers()
-			if is_tree_open() then
+			if tree_win and vim.api.nvim_win_is_valid(tree_win) and vim.api.nvim_win_get_buf(tree_win) == tree_buf then
 				pcall(vim.api.nvim_win_close, tree_win, true)
 				tree_win = nil
 			end
@@ -2788,18 +2993,36 @@ function M.open(opts)
 		state.all_wts = vim.tbl_filter(function(w)
 			return not w.isArchived
 		end, raw)
-		state.current_wt = cli.find_current_worktree(state.all_wts, cwd)
+		tree_mod.reconcile_live_agents(live_state, state.all_wts)
+		state.current_wt = cli.find_current_worktree(state.all_wts, state.cwd)
+
+		if state.pending_link then
+			local link = state.pending_link
+			state.pending_link = nil
+			apply_deep_link(link)
+			refresh_bot_needs_bg(false)
+			start_bg_poll()
+			return
+		end
+
 		local fam, root = cli.get_family_subtree(state.all_wts, state.current_wt)
 		state.family_wts = fam or {}
 		state.family_root = root
 
-		cli.resolve_current_bot(cwd, function(info)
+		cli.resolve_current_bot(state.cwd, function(info)
 			if not is_alive() then
 				return
 			end
 			if info then
 				state.bot_name = info.bot_name
 				state.session_id = info.session_id
+				state.session_label = info.bot_name and (info.bot_name .. " (Home)") or nil
+			end
+			local best = tree_mod.pick_best_agent(state.current_wt, live_state.agents)
+				or tree_mod.pick_best_agent(state.family_root, live_state.agents)
+			if best then
+				state.session_id = best.session_id
+				state.session_label = best.label
 			end
 			if not state.bot_name then
 				state.items_scope = "all"

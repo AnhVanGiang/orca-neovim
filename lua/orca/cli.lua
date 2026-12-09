@@ -472,4 +472,80 @@ function M.open_float(opts)
 	return buf, win, close
 end
 
+--- Open a centered multi-line markdown composer float (<C-s> submits, q/<Esc> cancels).
+function M.open_composer(opts)
+	opts = opts or {}
+	local buf = vim.api.nvim_create_buf(false, true)
+	vim.bo[buf].buftype = "nofile"
+	vim.bo[buf].bufhidden = "wipe"
+	vim.bo[buf].swapfile = false
+	vim.bo[buf].filetype = opts.ft or "markdown"
+	if type(opts.initial_lines) == "table" and #opts.initial_lines > 0 then
+		vim.api.nvim_buf_set_lines(buf, 0, -1, false, opts.initial_lines)
+	end
+
+	local width = math.min(opts.width or 76, math.floor(vim.o.columns * 0.8))
+	local height = math.min(opts.height or 8, math.floor(vim.o.lines * 0.45))
+	local win = vim.api.nvim_open_win(buf, true, {
+		relative = "editor",
+		width = width,
+		height = height,
+		row = math.floor((vim.o.lines - height) / 2),
+		col = math.floor((vim.o.columns - width) / 2),
+		style = "minimal",
+		border = "rounded",
+		title = opts.title and (" " .. opts.title .. " ") or " Message ",
+		title_pos = "center",
+		footer = opts.footer and (" " .. opts.footer .. " ") or " <C-s>: send · <Esc>/q: cancel ",
+		footer_pos = "center",
+		zindex = 60,
+	})
+	vim.wo[win].wrap = true
+	vim.wo[win].linebreak = true
+
+	local closed = false
+	local function close()
+		if closed then
+			return
+		end
+		closed = true
+		vim.cmd("stopinsert")
+		if vim.api.nvim_win_is_valid(win) then
+			vim.api.nvim_win_close(win, true)
+		end
+	end
+
+	local function submit()
+		if closed or not vim.api.nvim_buf_is_valid(buf) then
+			return
+		end
+		local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+		local text = vim.trim(table.concat(lines, "\n"))
+		close()
+		if text ~= "" and opts.on_submit then
+			opts.on_submit(text)
+		elseif text == "" and opts.on_cancel then
+			opts.on_cancel()
+		end
+	end
+
+	local function cancel()
+		close()
+		if opts.on_cancel then
+			opts.on_cancel()
+		end
+	end
+
+	local m = { buffer = buf, nowait = true, silent = true }
+	vim.keymap.set({ "n", "i" }, "<C-s>", submit, m)
+	vim.keymap.set("n", "q", cancel, m)
+	vim.keymap.set("n", "<Esc>", cancel, m)
+
+	if opts.start_insert ~= false and #vim.api.nvim_list_uis() > 0 then
+		vim.cmd("startinsert")
+	end
+
+	return buf, win, close
+end
+
 return M
