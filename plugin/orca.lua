@@ -25,6 +25,8 @@ local commands = {
 				orca.pick_tabs()
 			elseif sub == "launch" then
 				orca.launch_agent()
+			elseif sub == "usage" then
+				orca.open_usage()
 			elseif sub == "tree" then
 				orca.open_hub(nil, { focus = "tree" })
 			elseif sub == "sidebar" then
@@ -59,6 +61,20 @@ local commands = {
 		opts = { bang = true, desc = "Quick-switch between Main Orca Hub, open worktree tabs, and workspaces" },
 		run = function(cmd_opts)
 			ensure_setup().pick_tabs({ force = cmd_opts.bang })
+		end,
+	},
+	{
+		name = "OrcaUsage",
+		opts = { bang = true, desc = "Show Orca agent rate limits, managed accounts & token usage" },
+		run = function(cmd_opts)
+			ensure_setup().open_usage({ force = cmd_opts.bang == true })
+		end,
+	},
+	{
+		name = "OrcaUsageBar",
+		opts = { desc = "Toggle 1-line bottom agent rate-limits statusbar in the current tab" },
+		run = function()
+			ensure_setup().toggle_usage_bar()
 		end,
 	},
 	{

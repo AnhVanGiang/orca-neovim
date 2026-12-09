@@ -10,6 +10,7 @@ local notify = require("orca.notify")
 local tree = require("orca.tree")
 local mru = require("orca.mru")
 local sidebar = require("orca.sidebar")
+local usage = require("orca.usage")
 local hub = require("orca.hub")
 
 local DEFAULT_CONFIG = {
@@ -17,6 +18,7 @@ local DEFAULT_CONFIG = {
 		layout = "tab", -- "tab" | "float"
 		sidebar = true, -- 2-pane Orca GUI layout with left bots/workspaces tree (toggle with S or <C-b>)
 		sidebar_width = 32, -- columns for left tree sidebar
+		usage_bar = true, -- dedicated 1-line bottom agent rate-limits & usage statusbar in :Orca
 		collapse_workspaces = false, -- start with the WORKSPACES worktree section collapsed (toggle with W)
 		poll_interval_ms = 3000, -- background CLI status sync while :Orca is visible & focused (async, non-blocking)
 	},
@@ -25,6 +27,7 @@ local DEFAULT_CONFIG = {
 		picker = "explorer", -- "explorer" (50:50 dir tree + chat) | "files" | "none"
 		sidebar = true, -- dock the far-left Orca Bots & Workspaces sidebar in every worktree tab (toggle with S)
 		sidebar_width = 28, -- columns for docked Orca sidebar in worktree tabs
+		usage_bar = true, -- dock 1-line bottom agent rate-limits statusbar in every worktree tab (:OrcaUsageBar)
 		chat_dock = true, -- dock workspace's live agent chat on the right when entering a worktree tab
 		chat_width = nil, -- optional fixed width in cols (default: 50% of remaining space)
 	},
@@ -78,6 +81,7 @@ local DEFAULT_CONFIG = {
 		chat_dock = "C",
 		sidebar = "S",
 		launch = "L",
+		usage = "u",
 		mrs = "p",
 		files = "c",
 		ref = "y",
@@ -371,6 +375,8 @@ function M.open_worktree_tab(wt, display_name, opts)
 		and cli.wt_id(wt) ~= ""
 	local want_sidebar = opts.sidebar ~= false
 		and (M.config.worktrees and M.config.worktrees.sidebar ~= false)
+	local want_usage_bar = opts.usage_bar ~= false
+		and (M.config.worktrees and M.config.worktrees.usage_bar ~= false)
 	local cfg_side_w = tonumber(M.config.worktrees and M.config.worktrees.sidebar_width)
 		or tonumber(M.config.hub and M.config.hub.sidebar_width)
 		or 28
@@ -419,6 +425,9 @@ function M.open_worktree_tab(wt, display_name, opts)
 						})
 					end
 					rebalance_worktree_panes(sb_handle, side_w, picker, dock_handle, half_width)
+					if want_usage_bar then
+						usage.open_bar()
+					end
 				elseif opts.session_id and want_dock then
 					-- Explicit session deep-link: retarget or open dock without disturbing existing widths/sidebar
 					chat.open_dock({
@@ -465,6 +474,9 @@ function M.open_worktree_tab(wt, display_name, opts)
 		})
 	end
 	rebalance_worktree_panes(sb_handle, side_w, picker, dock_handle, half_width)
+	if want_usage_bar then
+		usage.open_bar()
+	end
 end
 
 function M.open_worktree(wt, display_name, opts)
@@ -1268,10 +1280,13 @@ function M.preload(opts)
 			finish_one()
 		end, { silent = true, force = opts.force })
 
-		pending = pending + 1
+		pending = pending + 2
 		cli.list_bots(function()
 			finish_one()
 		end, { silent = true, force = opts.force })
+		usage.fetch(function()
+			finish_one()
+		end, { force = opts.force })
 
 		-- Warm bot items + bot overview (also populates statusline needs-you count)
 		if type(bot_name) == "string" and bot_name ~= "" then
@@ -1398,6 +1413,7 @@ function M.open_hub(tab, opts)
 		layout = opts.layout or hcfg.layout or "tab",
 		sidebar = opts.sidebar ~= nil and opts.sidebar or (hcfg.sidebar == false and false or nil),
 		sidebar_width = opts.sidebar_width or hcfg.sidebar_width or 32,
+		usage_bar = opts.usage_bar ~= nil and opts.usage_bar or (hcfg.usage_bar ~= false),
 		collapse_workspaces = opts.collapse_workspaces ~= nil and opts.collapse_workspaces or (hcfg.collapse_workspaces == true),
 		poll_interval_ms = opts.poll_interval_ms or hcfg.poll_interval_ms or 3000,
 		focus = opts.focus,
@@ -1480,6 +1496,18 @@ function M.open_changed_files()
 			cli.notify("Failed to open changed files in Orca: " .. err, vim.log.levels.ERROR)
 		end
 	end)
+end
+
+function M.open_usage(opts)
+	usage.open_popup(opts)
+end
+
+function M.toggle_usage_bar()
+	return usage.toggle_bar()
+end
+
+function M.usage_statusline()
+	return usage.statusline()
 end
 
 --- Compact statusline component for lualine/statusline (returns "" when nothing is pending).
@@ -1593,6 +1621,9 @@ local function register_keymaps(km)
 	bind("n", km.launch, function()
 		M.launch_agent()
 	end, "Orca: Launch a new agent chat (pick agent, model, effort)")
+	bind("n", km.usage, function()
+		M.open_usage()
+	end, "Orca: Agent usage & rate limits (:OrcaUsage)")
 	bind("n", km.mrs, function()
 		M.pick_mrs({ scope = "tree" })
 	end, "Orca: Open MRs/PRs (this tree)")
@@ -1761,6 +1792,7 @@ function M.setup(opts)
 	local hub_subcommands = {
 		"tabs",
 		"launch",
+		"usage",
 		"tree",
 		"sidebar",
 		"jump",
@@ -1785,6 +1817,8 @@ function M.setup(opts)
 			M.pick_tabs()
 		elseif sub == "launch" then
 			M.launch_agent()
+		elseif sub == "usage" then
+			M.open_usage()
 		elseif sub == "tree" then
 			M.open_hub(nil, { focus = "tree" })
 		elseif sub == "sidebar" then
@@ -1877,6 +1911,14 @@ function M.setup(opts)
 	vim.api.nvim_create_user_command("OrcaLaunch", function(cmd_opts)
 		M.launch_agent({ surface = cmd_opts.bang and "terminal" or "chat" })
 	end, { bang = true, desc = "Launch a new Orca agent chat in this worktree (pick agent, model, effort; ! = terminal)" })
+
+	vim.api.nvim_create_user_command("OrcaUsage", function(cmd_opts)
+		M.open_usage({ force = cmd_opts.bang == true })
+	end, { bang = true, desc = "Show Orca agent rate limits, managed accounts & token usage (! forces refresh)" })
+
+	vim.api.nvim_create_user_command("OrcaUsageBar", function()
+		M.toggle_usage_bar()
+	end, { desc = "Toggle 1-line bottom agent rate-limits statusbar in the current tab" })
 
 	vim.api.nvim_create_user_command("OrcaMRs", function(cmd_opts)
 		M.pick_mrs({ scope = cmd_opts.bang and "all" or "tree" })

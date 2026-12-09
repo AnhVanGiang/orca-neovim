@@ -9,6 +9,7 @@ local tree_mod = require("orca.tree")
 local mru_mod = require("orca.mru")
 local sidebar_mod = require("orca.sidebar")
 local notify_mod = require("orca.notify")
+local usage_mod = require("orca.usage")
 
 local M = {}
 
@@ -299,6 +300,9 @@ function M.on_event(evt)
 		pcall(notify_mod.on_agent_event, evt, prev_state, { hub_visible = hub_visible })
 		pcall(chat.notify_event, evt)
 		pcall(sidebar_mod.notify_event, evt)
+		if res.usage_changed then
+			pcall(usage_mod.refresh_all_bars)
+		end
 		if active_hub and active_hub.is_alive() and active_hub.handle_event then
 			pcall(active_hub.handle_event, evt, res)
 		end
@@ -535,6 +539,7 @@ function M.open(opts)
 	local tree_buf = nil
 	local tree_win = nil
 	local chat_input_box = nil
+	local usage_bar = nil
 	if layout == "tab" then
 		tree_buf = vim.api.nvim_create_buf(false, true)
 		vim.bo[tree_buf].buftype = "nofile"
@@ -702,6 +707,10 @@ function M.open(opts)
 			pcall(chat_input_box.close)
 			chat_input_box = nil
 		end
+		if usage_bar then
+			pcall(usage_bar.close)
+			usage_bar = nil
+		end
 		if tree_win and vim.api.nvim_win_is_valid(tree_win) and vim.api.nvim_win_get_buf(tree_win) == tree_buf then
 			pcall(vim.api.nvim_win_close, tree_win, true)
 			tree_win = nil
@@ -804,6 +813,21 @@ function M.open(opts)
 		open_sidebar(initial_focus == "tree")
 	end
 
+	local usage_bar_enabled = layout == "tab" and opts.usage_bar ~= false
+	if usage_bar_enabled then
+		usage_bar = usage_mod.open_bar({
+			on_close = close,
+			on_refresh = function(data)
+				if is_alive() and type(data) == "table" then
+					state.accounts_data = data
+					if TABS[state.tab].id == "agents" then
+						render()
+					end
+				end
+			end,
+		})
+	end
+
 	local function current_row_entry()
 		if not is_alive() then
 			return nil
@@ -853,7 +877,8 @@ function M.open(opts)
 		if id == "items" and state.items_data then
 			local needs = 0
 			for _, it in ipairs(state.items_data) do
-				if it.status == "needs-you" or it.status == "needs_you" then
+				local eff = items_mod.effective_status(it)
+				if eff == "needs-you" or eff == "needs_you" then
 					needs = needs + 1
 				end
 			end
@@ -1475,45 +1500,48 @@ function M.open(opts)
 				end
 			end
 
-			-- Agent usage (live tokens/sessions from Orca host) & managed accounts
+			-- Agent rate limits, managed accounts & recent session token usage
+			local parsed_usage = usage_mod.parse_accounts_result(state.accounts_data or usage_mod.get_cached_raw())
 			local usage_rows = type(live_state.usage) == "table" and live_state.usage or {}
-			local acct_rows = {}
-			if type(state.accounts_data) == "table" then
-				local providers = vim.tbl_keys(state.accounts_data)
-				table.sort(providers)
-				for _, prov in ipairs(providers) do
-					local info = state.accounts_data[prov]
-					if type(info) == "table" then
-						local accts = type(info.accounts) == "table" and info.accounts or {}
-						local active_id = info.activeAccountId
-						local active_lbl = nil
-						for _, a in ipairs(accts) do
-							if a.id == active_id then
-								active_lbl = a.email or a.organizationName or a.id
-								break
+
+			if #parsed_usage.providers > 0 or #parsed_usage.accounts > 0 or #usage_rows > 0 then
+				add_line("")
+				add_line("  📊 AGENT RATE LIMITS & USAGE  (press U for full breakdown)", { { 0, -1, "OrcaHeader" } })
+				add_line("  " .. string.rep("─", win_w), { { 0, -1, "OrcaDivider" } })
+				for _, p in ipairs(parsed_usage.providers) do
+					local plan_tag = p.plan and (" [" .. p.plan .. "]") or ""
+					local ag_col = pad_display(p.icon .. " " .. p.label .. plan_tag, 20)
+					if #p.windows == 0 then
+						local line = "  " .. ag_col .. (p.error or p.status or "n/a")
+						add_line(line, {
+							{ 2, 2 + #ag_col, "Function" },
+							{ 2 + #ag_col, #line, "Comment" },
+						})
+					else
+						for w_idx, w in ipairs(p.windows) do
+							local prefix = w_idx == 1 and ("  " .. ag_col) or ("  " .. string.rep(" ", 20))
+							local meter = usage_mod.render_meter(w.used, 10)
+							local w_lbl = string.format("%-4s ", w.label)
+							local pct_str = string.format(" %3d%%", w.used)
+							local rst = w.reset and ("  (resets " .. w.reset .. ")") or ""
+							local line = prefix .. w_lbl .. meter .. pct_str .. rst
+							local hl = usage_mod.percent_hl(w.used)
+							local segs = {}
+							if w_idx == 1 then
+								table.insert(segs, { 2, #prefix, "Function" })
 							end
-						end
-						if not active_lbl and type(info.systemDefaultEmail) == "string" and info.systemDefaultEmail ~= "" then
-							active_lbl = info.systemDefaultEmail .. " (system)"
-						end
-						if #accts > 0 or active_lbl then
-							table.insert(acct_rows, {
-								provider = prov,
-								active = active_lbl or "configured",
-								count = #accts,
-							})
+							table.insert(segs, { #prefix, #prefix + #w_lbl, "Comment" })
+							table.insert(segs, { #prefix + #w_lbl, #prefix + #w_lbl + #meter + #pct_str, hl })
+							if rst ~= "" then
+								table.insert(segs, { #line - #rst, #line, "Comment" })
+							end
+							add_line(line, segs)
 						end
 					end
 				end
-			end
-
-			if #usage_rows > 0 or #acct_rows > 0 then
-				add_line("")
-				add_line("  📊 AGENT USAGE & ACCOUNTS  (recent sessions · Orca CLI does not expose provider quota % yet)", { { 0, -1, "OrcaHeader" } })
-				add_line("  " .. string.rep("─", win_w), { { 0, -1, "OrcaDivider" } })
 				for _, u in ipairs(usage_rows) do
 					local icon = chat.agent_icon(u.agent)
-					local ag_col = pad_display(icon .. " " .. u.agent, 16)
+					local ag_col = pad_display(icon .. " " .. u.agent, 20)
 					local tok_col = pad_display(format_tokens(u.totalTokens) .. " tokens", 16)
 					local sess_col = string.format("%d sessions · %d msgs", u.sessionCount, u.messageCount)
 					local run_tag = u.runningCount > 0 and string.format(" · %d running", u.runningCount) or ""
@@ -1524,9 +1552,8 @@ function M.open(opts)
 						{ 2 + #ag_col + #tok_col, #line, "Comment" },
 					})
 				end
-				for _, a in ipairs(acct_rows) do
-					local icon = chat.agent_icon(a.provider)
-					local prov_col = pad_display(icon .. " " .. a.provider, 16)
+				for _, a in ipairs(parsed_usage.accounts) do
+					local prov_col = pad_display(a.icon .. " " .. a.label, 20)
 					local count_tag = a.count > 1 and string.format(" (%d accounts)", a.count) or ""
 					local line = "  " .. prov_col .. "account: " .. a.active .. count_tag
 					add_line(line, {
@@ -1974,18 +2001,30 @@ function M.open(opts)
 	end
 
 	local function load_accounts(force)
-		cache.fetch("accounts", 120, function(done)
-			cli.run({ "account", "list", "--json" }, function(res, err)
-				done(err and nil or res, err)
-			end, { silent = true })
-		end, function(data)
+		usage_mod.fetch(function(data)
 			if is_alive() and type(data) == "table" then
 				state.accounts_data = data
+				if usage_bar and usage_bar.is_alive() then
+					usage_bar.render(data, live_state.usage)
+				end
 				if TABS[state.tab].id == "agents" then
 					render()
 				end
 			end
-		end, { force = force == true })
+		end, {
+			force = force == true,
+			on_refresh = function(fresh)
+				if is_alive() and type(fresh) == "table" then
+					state.accounts_data = fresh
+					if usage_bar and usage_bar.is_alive() then
+						usage_bar.render(fresh, live_state.usage)
+					end
+					if TABS[state.tab].id == "agents" then
+						render()
+					end
+				end
+			end,
+		})
 	end
 
 	local function load_agents(force)
@@ -2142,6 +2181,10 @@ function M.open(opts)
 		if chat_input_box then
 			pcall(chat_input_box.close)
 			chat_input_box = nil
+		end
+		if usage_bar then
+			pcall(usage_bar.close)
+			usage_bar = nil
 		end
 	end
 
@@ -2307,6 +2350,9 @@ function M.open(opts)
 				if state.bg_tick % 2 == 0 then
 					refresh_bot_needs_bg(true)
 				end
+				if state.bg_tick % 20 == 0 then
+					load_accounts(true)
+				end
 			end)
 		end)
 	end
@@ -2314,6 +2360,7 @@ function M.open(opts)
 	local function refresh_current()
 		refresh_workspaces_bg(true)
 		refresh_bot_needs_bg(true)
+		load_accounts(true)
 		local id = TABS[state.tab].id
 		if id == "items" then
 			load_items(true)
@@ -2332,15 +2379,21 @@ function M.open(opts)
 
 	local function reset_tab_caches()
 		state.items_data = nil
+		state.items_loading = false
 		state.mrs_data = nil
+		state.mrs_loading = false
 		state.chat_data = nil
+		state.chat_loading = false
 		state.chat_sig = ""
 		state.chat_session_id = nil
 		state.chat_label = nil
 		state.chat_just_entered = true
 		state.agents_data = nil
+		state.agents_loading = false
 		state.bot_data = nil
+		state.bot_loading = false
 		state.files_data = nil
+		state.files_loading = false
 	end
 
 	local function compose_reply(target_sid, target_label, switch_to_chat)
@@ -3042,6 +3095,22 @@ function M.open(opts)
 		end
 	end, map_opts)
 
+	vim.keymap.set("n", "U", function()
+		usage_mod.open_popup({
+			on_update = function(data)
+				if is_alive() and type(data) == "table" then
+					state.accounts_data = data
+					if usage_bar and usage_bar.is_alive() then
+						usage_bar.render(data, live_state.usage)
+					end
+					if TABS[state.tab].id == "agents" then
+						render()
+					end
+				end
+			end,
+		})
+	end, map_opts)
+
 	vim.keymap.set("n", "N", function()
 		local active_id = TABS[state.tab].id
 		if active_id ~= "chat" and active_id ~= "agents" then
@@ -3399,6 +3468,18 @@ function M.open(opts)
 				mrs_mod.open_diffview(row.wt.path, "main")
 			end
 		end, tmap)
+		vim.keymap.set("n", "U", function()
+			usage_mod.open_popup({
+				on_update = function(data)
+					if is_alive() and type(data) == "table" then
+						state.accounts_data = data
+						if usage_bar and usage_bar.is_alive() then
+							usage_bar.render(data, live_state.usage)
+						end
+					end
+				end,
+			})
+		end, tmap)
 		vim.keymap.set("n", "L", function()
 			local row = current_tree_row()
 			if row and row.wt and row.wt.path then
@@ -3489,6 +3570,10 @@ function M.open(opts)
 		callback = function()
 			stop_all_timers()
 			close_chat_input()
+			if usage_bar then
+				pcall(usage_bar.close)
+				usage_bar = nil
+			end
 			if tree_win and vim.api.nvim_win_is_valid(tree_win) and vim.api.nvim_win_get_buf(tree_win) == tree_buf then
 				pcall(vim.api.nvim_win_close, tree_win, true)
 				tree_win = nil
@@ -3507,6 +3592,7 @@ function M.open(opts)
 	render_tree()
 	render()
 	sync_chat_input(false)
+	load_accounts(false)
 	cli.list_workspaces(function(raw, err)
 		if not is_alive() then
 			return

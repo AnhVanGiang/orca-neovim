@@ -1399,11 +1399,11 @@ test("open_worktree_tab opens :tcd tab with right-side docked workspace chat and
 	}
 	orca.open_worktree_tab(wt, "demo-wt")
 
-	-- Tab is :tcd'd to worktree and has 4 windows: far-left Orca sidebar + center editor + right transcript + inline input box
+	-- Tab is :tcd'd to worktree and has 5 windows: far-left Orca sidebar + center editor + right transcript + inline input + bottom usage bar
 	eq(cli.normalize_path(vim.fn.getcwd()), cli.normalize_path(dir))
 	local wins = vim.api.nvim_tabpage_list_wins(0)
-	eq(#wins, 4)
-	local sb_buf, sb_win, dock_buf, dock_win, input_buf, input_win = nil, nil, nil, nil, nil, nil
+	eq(#wins, 5)
+	local sb_buf, sb_win, dock_buf, dock_win, input_buf, input_win, bar_win = nil, nil, nil, nil, nil, nil, nil
 	for _, w in ipairs(wins) do
 		local b = vim.api.nvim_win_get_buf(w)
 		local name = vim.api.nvim_buf_get_name(b)
@@ -1416,8 +1416,11 @@ test("open_worktree_tab opens :tcd tab with right-side docked workspace chat and
 		elseif vim.startswith(name, "orca://chat-input/") then
 			input_buf = b
 			input_win = w
+		elseif vim.startswith(name, "orca://usage-bar#") then
+			bar_win = w
 		end
 	end
+	ok(bar_win ~= nil and vim.api.nvim_win_get_height(bar_win) == 1, "expected 1-line bottom orca://usage-bar")
 	ok(sb_buf ~= nil and sb_win ~= nil, "expected far-left docked orca://sidebar buffer")
 	eq(vim.bo[sb_buf].filetype, "orca-sidebar")
 	eq(vim.api.nvim_win_get_position(sb_win)[2], 0)
@@ -1442,9 +1445,9 @@ test("open_worktree_tab opens :tcd tab with right-side docked workspace chat and
 
 	-- Toggling sidebar hides and restores the left Orca sidebar cleanly
 	eq(orca.toggle_sidebar(), false)
-	eq(#vim.api.nvim_tabpage_list_wins(0), 3)
-	eq(orca.toggle_sidebar(), true)
 	eq(#vim.api.nvim_tabpage_list_wins(0), 4)
+	eq(orca.toggle_sidebar(), true)
+	eq(#vim.api.nvim_tabpage_list_wins(0), 5)
 	eq(orca.toggle_sidebar(), false)
 
 	-- Re-entering the same worktree redirects to this tab without reopening hidden panes or resetting widths
@@ -1456,11 +1459,13 @@ test("open_worktree_tab opens :tcd tab with right-side docked workspace chat and
 	orca.open_worktree_tab(wt, "demo-wt")
 	eq(vim.api.nvim_get_current_tabpage(), wt_tp)
 	eq(#vim.api.nvim_list_tabpages(), tab_count)
-	eq(#vim.api.nvim_tabpage_list_wins(0), 3)
+	eq(#vim.api.nvim_tabpage_list_wins(0), 4)
 	eq(vim.api.nvim_win_get_width(dock_win), custom_w)
 
 	-- Toggling chat dock closes BOTH transcript and inline input box cleanly
 	eq(orca.toggle_chat_dock(), false)
+	eq(#vim.api.nvim_tabpage_list_wins(0), 2)
+	eq(orca.toggle_usage_bar(), false)
 	eq(#vim.api.nvim_tabpage_list_wins(0), 1)
 
 	-- Close workspace tab
@@ -1974,6 +1979,76 @@ test("items marks replied needs-you items optimistically, nudges bot, and tree s
 	eq(#live.usage, 1)
 	eq(live.usage[1].agent, "claude")
 	eq(live.usage[1].totalTokens, 80000)
+end)
+
+test("usage parses Orca rateLimits, formats bottom statusbar, and renders 1-line dock cleanly", function()
+	local usage_mod = require("orca.usage")
+	local sample = {
+		claude = {
+			activeAccountId = "acc-1",
+			accounts = { { id = "acc-1", email = "dev@example.com" } },
+		},
+		rateLimits = {
+			claude = {
+				status = "ok",
+				planType = "team",
+				session = { usedPercent = 12, windowMinutes = 300, resetDescription = "5:50 AM" },
+				weekly = { usedPercent = 65, windowMinutes = 10080, resetDescription = "Tue 4:00 PM" },
+			},
+			codex = {
+				status = "ok",
+				planType = "plus",
+				session = { usedPercent = 5, windowMinutes = 300, resetDescription = "5:30 AM" },
+				weekly = { usedPercent = 90, windowMinutes = 10080, resetDescription = "Fri 3:22 AM" },
+			},
+			antigravity = {
+				status = "ok",
+				weekly = { usedPercent = 100, windowMinutes = 10080 },
+			},
+			gemini = { status = "unavailable" },
+		},
+	}
+
+	local parsed = usage_mod.parse_accounts_result(sample)
+	eq(#parsed.providers, 3)
+	eq(parsed.providers[1].key, "claude")
+	eq(parsed.providers[1].windows[1].label, "5h")
+	eq(parsed.providers[1].windows[1].used, 12)
+	eq(parsed.providers[1].windows[2].label, "7d")
+	eq(parsed.providers[1].windows[2].used, 65)
+	eq(parsed.providers[2].key, "codex")
+	eq(parsed.providers[3].key, "antigravity")
+	eq(#parsed.accounts, 1)
+	eq(parsed.accounts[1].active, "dev@example.com")
+
+	eq(usage_mod.percent_hl(12), "DiagnosticOk")
+	eq(usage_mod.percent_hl(65), "DiagnosticWarn")
+	eq(usage_mod.percent_hl(90), "DiagnosticError")
+
+	local line, hls = usage_mod.format_bar_line(parsed, {}, 120)
+	contains(line, "Claude")
+	contains(line, "5h 12%")
+	contains(line, "7d 65%")
+	contains(line, "Codex")
+	contains(line, "Agy")
+	eq(#hls > 0, true)
+
+	usage_mod._set_cached_raw(sample)
+	local stl = usage_mod.statusline()
+	contains(stl, "Claude 5h 12%/7d 65%")
+	contains(stl, "Codex 5h 5%/7d 90%")
+
+	-- Open dedicated 1-line bottom bar and verify geometry + close cleanup
+	local h = usage_mod.open_bar()
+	eq(h ~= nil and h.is_alive(), true)
+	eq(vim.api.nvim_win_get_height(h.win), 1)
+	h.render(sample)
+	local bar_line = vim.api.nvim_buf_get_lines(h.buf, 0, 1, false)[1]
+	contains(bar_line, "Claude")
+	contains(bar_line, "Codex")
+	h.close()
+	eq(h.is_alive(), false)
+	usage_mod._set_cached_raw(nil)
 end)
 
 -- Cleanup temp directories
