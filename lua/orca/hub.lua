@@ -319,9 +319,9 @@ local function open_help_float(tab_id)
 		"- `g?` — Show this help",
 		"",
 		"## Left Sidebar Tree",
-		"- `j` / `k` — Move cursor (auto-updates right pane after 120ms)",
-		"- `]n` / `[n` — Jump to next / previous needs-you row",
-		"- `<CR>` — Open selected worktree / bot in Tab `3 Chat` + inline reply (stays in `:Orca`), or toggle fold on section/repo",
+		"- `j` / `k` — Move cursor (no auto-load; press `<CR>` to load)",
+		"- `]n` / `[n` — Jump cursor to next / previous needs-you row",
+		"- `<CR>` — Load selected worktree / bot into Tab `3 Chat` + inline reply (stays in `:Orca`), or toggle fold on section/repo",
 		"- `e` — Open worktree in a full 3-pane code tab (`[Orca Sidebar | Dir Tree 50% | Live Chat 50%]`)",
 		"- `m` — Reply to selected bot / worktree's active agent (multi-line composer)",
 		"- `l` / `h` / `za` — Expand / collapse node (or jump to parent / detail pane)",
@@ -3102,7 +3102,6 @@ function M.open(opts)
 				local row = state.tree_row_map[idx]
 				if row and row.kind ~= "all" and row.kind ~= "section" and row.status and row.status.state == "needs_you" then
 					pcall(vim.api.nvim_win_set_cursor, tree_win, { idx, 0 })
-					select_tree_node(row)
 					return
 				end
 			end
@@ -3192,9 +3191,6 @@ function M.open(opts)
 				if row and row.has_children and row.collapsed then
 					toggle_fold(row, false)
 				elseif vim.api.nvim_win_is_valid(win) then
-					if row and row.kind ~= "section" then
-						select_tree_node(row)
-					end
 					vim.api.nvim_set_current_win(win)
 				end
 			end, tmap)
@@ -3281,30 +3277,8 @@ function M.open(opts)
 			end
 		end, tmap)
 
-		-- Debounced auto-preview (120ms) as cursor moves through the sidebar tree
-		vim.api.nvim_create_autocmd("CursorMoved", {
-			buffer = tree_buf,
-			callback = function()
-				stop_timer(state.tree_move_timer)
-				state.tree_move_timer = vim.uv.new_timer()
-				state.tree_move_timer:start(120, 0, function()
-					stop_timer(state.tree_move_timer)
-					state.tree_move_timer = nil
-					vim.schedule(function()
-						if not is_alive() or not is_tree_open() then
-							return
-						end
-						if vim.api.nvim_get_current_win() ~= tree_win then
-							return
-						end
-						local row = current_tree_row()
-						if row and row.kind ~= "section" then
-							select_tree_node(row)
-						end
-					end)
-				end)
-			end,
-		})
+		-- No CursorMoved auto-load: moving j/k in the sidebar never triggers CLI fetches or
+		-- disrupts the active view; content loads explicitly on <CR>.
 	end
 
 	local au_group = vim.api.nvim_create_augroup("orca_hub_poll_" .. buf, { clear = true })
