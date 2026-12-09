@@ -582,6 +582,31 @@ function M.build_rows(all_wts, opts)
 		is_gui_active = false,
 	})
 
+	local function subtree_has_active_child(wt_id, seen)
+		seen = seen or {}
+		if seen[wt_id] then
+			return false
+		end
+		seen[wt_id] = true
+		for _, child in ipairs(children[wt_id] or {}) do
+			local cid = cli.wt_id(child)
+			local cst = get_rolled(child)
+			if
+				(current_wt_id ~= nil and cid == current_wt_id)
+				or (cst.needs or 0) > 0
+				or (cst.working or 0) > 0
+				or cst.unread == true
+				or cst.active == true
+			then
+				return true
+			end
+			if subtree_has_active_child(cid, seen) then
+				return true
+			end
+		end
+		return false
+	end
+
 	local function push_children(parent_wt_id, parent_row_id, depth, guide_prefix, seen)
 		local kids = vim.list_extend({}, children[parent_wt_id] or {})
 		if #kids == 0 then
@@ -600,7 +625,8 @@ function M.build_rows(all_wts, opts)
 				local grandkids = children[cid] or {}
 				local row_id = "wt:" .. cid
 				local st = get_rolled(child)
-				local col = #grandkids > 0 and is_collapsed(row_id, false) or false
+				local default_col = #grandkids > 0 and not subtree_has_active_child(cid)
+				local col = #grandkids > 0 and is_collapsed(row_id, default_col) or false
 				table.insert(rows, {
 					id = row_id,
 					kind = "worktree",
@@ -903,7 +929,8 @@ function M.build_rows(all_wts, opts)
 							local next_guide = "  " .. (is_last and "  " or "│ ")
 							local kids = children[rid] or {}
 							local wt_row_id = "wt:" .. rid
-							local wt_col = #kids > 0 and is_collapsed(wt_row_id, false) or false
+							local default_wt_col = #kids > 0 and not subtree_has_active_child(rid)
+							local wt_col = #kids > 0 and is_collapsed(wt_row_id, default_wt_col) or false
 							table.insert(rows, {
 								id = wt_row_id,
 								kind = "worktree",

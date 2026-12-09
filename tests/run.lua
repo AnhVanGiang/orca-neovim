@@ -2424,6 +2424,28 @@ test("seen tracker marks workspaces unseen on working->done, clears on read in N
 	seen_mod.reset()
 end)
 
+test("tree collapses quiet child worktree subtrees by default and expands active ones", function()
+	local wts = {
+		{ worktreeId = "wt-parent-quiet", workspaceKind = "git", repo = "acme", displayName = "coord", sidebarStatus = "active", liveTerminalCount = 1 },
+		{ worktreeId = "wt-child-idle", workspaceKind = "git", repo = "other", displayName = "idle-kid", parentWorktreeId = "wt-parent-quiet", sidebarStatus = "inactive", liveTerminalCount = 0 },
+		{ worktreeId = "wt-parent-busy", workspaceKind = "git", repo = "acme", displayName = "busy-parent", sidebarStatus = "active", liveTerminalCount = 1 },
+		{ worktreeId = "wt-child-run", workspaceKind = "git", repo = "other", displayName = "busy-kid", parentWorktreeId = "wt-parent-busy", sidebarStatus = "working", liveTerminalCount = 1 },
+	}
+	local rows = tree_mod.build_rows(wts, {})
+	local labels = {}
+	local collapsed_by_label = {}
+	for _, r in ipairs(rows) do
+		labels[r.label] = true
+		collapsed_by_label[r.label] = r.collapsed
+	end
+	eq(labels["coord"], true)
+	eq(collapsed_by_label["coord"], true)
+	eq(labels["idle-kid"], nil) -- hidden under collapsed quiet parent
+	eq(labels["busy-parent"], true)
+	eq(collapsed_by_label["busy-parent"], false)
+	eq(labels["busy-kid"], true) -- visible under expanded active parent
+end)
+
 -- Cleanup temp directories
 for _, d in ipairs(tmp_dirs) do
 	vim.fn.delete(d, "rf")
