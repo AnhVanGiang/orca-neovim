@@ -1772,6 +1772,28 @@ test("chat.format_quote_lines formats multi-line selections and cli.clamp_scroll
 	cli.clamp_scroll_bottom(win, buf)
 	local after_top = vim.fn.winsaveview().topline
 	eq(after_top, 51)
+
+	-- Tall wrapped line right above the bottom rows must NEVER push the last line (spinner) off-screen
+	vim.wo[win].wrap = true
+	local win_w = vim.api.nvim_win_get_width(win)
+	local wrapped_lines = {}
+	for i = 1, 20 do
+		table.insert(wrapped_lines, "top " .. tostring(i))
+	end
+	table.insert(wrapped_lines, string.rep("x", win_w * 4)) -- 4 screen rows tall (line 21)
+	for i = 1, 7 do
+		table.insert(wrapped_lines, "tail " .. tostring(i)) -- lines 22..28
+	end
+	table.insert(wrapped_lines, "") -- line 29 (trailing spinner row)
+	vim.api.nvim_buf_set_lines(buf, 0, -1, false, wrapped_lines)
+	vim.api.nvim_win_set_cursor(win, { 29, 0 })
+	vim.cmd("normal! zt")
+	cli.clamp_scroll_bottom(win, buf)
+	local clamped_top = vim.fn.winsaveview().topline
+	local visible_rows = vim.api.nvim_win_text_height(win, { start_row = clamped_top - 1, end_row = 28 }).all
+	ok(visible_rows <= 10, "clamp_scroll_bottom must never push the final spinner row off-screen")
+	eq(clamped_top, 22)
+
 	vim.api.nvim_win_close(win, true)
 	vim.api.nvim_buf_delete(buf, { force = true })
 end)

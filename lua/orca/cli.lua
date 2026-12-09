@@ -511,7 +511,8 @@ end
 local clamping_wins = {}
 
 --- Prevent a window from scrolling past the bottom of its buffer into empty `~` void (e.g. via `zz`/`zt`/`<C-e>`).
---- Wrap-aware so long markdown paragraphs never leave blank rows at the bottom when more content exists above.
+--- Uses Neovim's exact `nvim_win_text_height` (accounting for wrap, linebreak, conceal & virt_lines)
+--- and never pulls `topline` up past a tall wrapped line that would push the last line / animation off-screen.
 function M.clamp_scroll_bottom(win, buf)
 	if not win or not vim.api.nvim_win_is_valid(win) or not buf or not vim.api.nvim_buf_is_valid(buf) then
 		return
@@ -530,43 +531,29 @@ function M.clamp_scroll_bottom(win, buf)
 			return
 		end
 		local win_h = vim.api.nvim_win_get_height(win)
-		local info = vim.fn.getwininfo(win)[1]
-		local text_w = math.max(1, info and (info.width - (info.textoff or 0)) or vim.api.nvim_win_get_width(win))
-		local wrap = vim.wo[win].wrap
-		local function line_rows(s)
-			if not wrap then
-				return 1
-			end
-			local dw = vim.fn.strdisplaywidth(s or "")
-			return math.max(1, math.ceil(dw / text_w))
+		local used = vim.api.nvim_win_text_height(win, {
+			start_row = view.topline - 1,
+			end_row = total - 1,
+		}).all
+		if used >= win_h then
+			return
 		end
 
-		local used = 0
-		local tail = vim.api.nvim_buf_get_lines(buf, view.topline - 1, total, false)
-		for _, l in ipairs(tail) do
-			used = used + line_rows(l)
-			if used >= win_h then
-				return
-			end
-		end
-		-- Also count any virtual lines attached at or below topline so extmark footers are never clipped
-		local marks = vim.api.nvim_buf_get_extmarks(buf, -1, { view.topline - 1, 0 }, { total - 1, -1 }, { details = true })
-		for _, mk in ipairs(marks) do
-			local det = mk[4]
-			if type(det) == "table" and type(det.virt_lines) == "table" then
-				used = used + #det.virt_lines
-				if used >= win_h then
-					return
-				end
-			end
-		end
-
-		local need = win_h - used
 		local new_top = view.topline
-		while new_top > 1 and need > 0 do
-			new_top = new_top - 1
-			local l = vim.api.nvim_buf_get_lines(buf, new_top - 1, new_top, false)[1] or ""
-			need = need - line_rows(l)
+		while new_top > 1 do
+			local candidate = new_top - 1
+			local cand_h = vim.api.nvim_win_text_height(win, {
+				start_row = candidate - 1,
+				end_row = candidate - 1,
+			}).all
+			if used + cand_h > win_h then
+				break
+			end
+			used = used + cand_h
+			new_top = candidate
+			if used >= win_h then
+				break
+			end
 		end
 		if new_top ~= view.topline then
 			view.topline = new_top
