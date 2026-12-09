@@ -1378,19 +1378,22 @@ test("open_worktree_tab opens :tcd tab with right-side docked workspace chat and
 	eq(cli.normalize_path(vim.fn.getcwd()), cli.normalize_path(dir))
 	local wins = vim.api.nvim_tabpage_list_wins(0)
 	eq(#wins, 3)
-	local dock_buf, input_buf, input_win = nil, nil, nil
+	local dock_buf, dock_win, input_buf, input_win = nil, nil, nil, nil
 	for _, w in ipairs(wins) do
 		local b = vim.api.nvim_win_get_buf(w)
 		local name = vim.api.nvim_buf_get_name(b)
 		if vim.startswith(name, "orca://chat/") then
 			dock_buf = b
+			dock_win = w
 		elseif vim.startswith(name, "orca://chat-input/") then
 			input_buf = b
 			input_win = w
 		end
 	end
-	ok(dock_buf ~= nil, "expected docked right-side orca://chat buffer")
+	ok(dock_buf ~= nil and dock_win ~= nil, "expected docked right-side orca://chat buffer")
 	ok(input_buf ~= nil, "expected docked inline orca://chat-input buffer below transcript")
+	local expected_half = math.max(36, math.floor(vim.o.columns * 0.50))
+	ok(math.abs(vim.api.nvim_win_get_width(dock_win) - expected_half) <= 2, "expected ~50:50 split width for chat dock")
 	eq(vim.bo[dock_buf].filetype, "markdown")
 	eq(vim.bo[input_buf].filetype, "orca-input")
 	eq(vim.b[input_buf].completion, false)

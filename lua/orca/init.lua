@@ -19,9 +19,9 @@ local DEFAULT_CONFIG = {
 	},
 	worktrees = {
 		open = "tab", -- "tab" (single nvim tab per worktree) | "orca_nvim" (separate nvim in Orca)
-		picker = "files", -- "files" | "explorer" | "none"
+		picker = "explorer", -- "explorer" (50:50 dir tree + chat) | "files" | "none"
 		chat_dock = true, -- dock workspace's live agent chat on the right when entering a worktree tab
-		chat_width = nil, -- optional fixed width in cols (default: ~40%, clamped 44..68)
+		chat_width = nil, -- optional fixed width in cols (default: 50% for 50:50 split)
 	},
 	nvim = {
 		command = "nvim", -- matches Orca plugin setting `command`
@@ -154,6 +154,138 @@ local function focus_or_create_nvim(wt, display_name)
 	end)
 end
 
+local function find_code_win_in_tab(tabpage)
+	for _, w in ipairs(vim.api.nvim_tabpage_list_wins(tabpage or 0)) do
+		local b = vim.api.nvim_win_get_buf(w)
+		local ft = vim.bo[b].filetype or ""
+		local bname = vim.api.nvim_buf_get_name(b)
+		if not vim.startswith(ft, "snacks_") and not vim.startswith(bname, "orca://") and vim.bo[b].buftype == "" then
+			return w
+		end
+	end
+	return nil
+end
+
+local function open_worktree_dir_tree(path, left_win, dock_handle, half_width)
+	local dock_win = dock_handle and dock_handle.win or nil
+	local tabpage = vim.api.nvim_get_current_tabpage()
+	local has_snacks, snacks = pcall(require, "snacks")
+	if has_snacks and snacks.explorer then
+		local picker = snacks.explorer({
+			cwd = path,
+			layout = { layout = { width = half_width } },
+			win = {
+				list = {
+					keys = {
+						["<CR>"] = "orca_confirm",
+					},
+				},
+				input = {
+					keys = {
+						["<CR>"] = { "orca_confirm", mode = { "n", "i" } },
+					},
+				},
+			},
+			actions = {
+				orca_confirm = function(p, item, action)
+					item = item or p:current()
+					if not item or item.dir then
+						local ok_act, exp_actions = pcall(require, "snacks.explorer.actions")
+						if ok_act and exp_actions and exp_actions.actions and exp_actions.actions.confirm then
+							return exp_actions.actions.confirm(p, item, action)
+						end
+						return
+					end
+					local code_win = find_code_win_in_tab(tabpage)
+					if not code_win then
+						local anchor = (dock_win and vim.api.nvim_win_is_valid(dock_win)) and dock_win
+							or vim.api.nvim_get_current_win()
+						local new_buf = vim.api.nvim_create_buf(true, false)
+						local ok_w, new_win = pcall(vim.api.nvim_open_win, new_buf, true, { split = "left", win = anchor })
+						if ok_w and new_win then
+							code_win = new_win
+							local side_w = math.min(34, math.max(26, math.floor(vim.o.columns * 0.22)))
+							if p.layout and p.layout.root and p.layout.root.opts then
+								p.layout.root.opts.width = side_w
+								pcall(function()
+									p.layout:update()
+								end)
+							end
+							if dock_win and vim.api.nvim_win_is_valid(dock_win) then
+								pcall(
+									vim.api.nvim_win_set_width,
+									dock_win,
+									math.max(44, math.min(68, math.floor(vim.o.columns * 0.38)))
+								)
+							end
+						end
+					end
+					if code_win and vim.api.nvim_win_is_valid(code_win) then
+						p.main = code_win
+						vim.api.nvim_set_current_win(code_win)
+						vim.cmd.edit(vim.fn.fnameescape(item.file))
+					end
+				end,
+			},
+			on_close = function()
+				vim.schedule(function()
+					if not vim.api.nvim_tabpage_is_valid(tabpage) then
+						return
+					end
+					if not find_code_win_in_tab(tabpage) and dock_win and vim.api.nvim_win_is_valid(dock_win) then
+						local new_buf = vim.api.nvim_create_buf(true, false)
+						pcall(vim.api.nvim_open_win, new_buf, true, { split = "left", win = dock_win })
+					end
+				end)
+			end,
+		})
+		-- Close the initial blank placeholder buffer so the tab opens as a clean 50:50 [Dir Tree | Chat] split
+		if left_win and vim.api.nvim_win_is_valid(left_win) then
+			local lb = vim.api.nvim_win_get_buf(left_win)
+			local is_empty_placeholder = vim.api.nvim_buf_get_name(lb) == ""
+				and not vim.bo[lb].modified
+				and vim.bo[lb].buftype == ""
+			if is_empty_placeholder and #vim.api.nvim_tabpage_list_wins(tabpage) > 2 then
+				pcall(vim.api.nvim_win_close, left_win, true)
+			end
+		end
+		if dock_win and vim.api.nvim_win_is_valid(dock_win) then
+			pcall(vim.api.nvim_win_set_width, dock_win, half_width)
+		end
+		if picker and picker.layout then
+			pcall(function()
+				picker.layout:update()
+			end)
+		end
+		return
+	end
+
+	local has_oil, oil = pcall(require, "oil")
+	if has_oil and type(oil.open) == "function" then
+		if left_win and vim.api.nvim_win_is_valid(left_win) then
+			vim.api.nvim_set_current_win(left_win)
+		end
+		pcall(oil.open, path)
+		if dock_win and vim.api.nvim_win_is_valid(dock_win) then
+			pcall(vim.api.nvim_win_set_width, dock_win, half_width)
+		end
+		return
+	end
+
+	if left_win and vim.api.nvim_win_is_valid(left_win) then
+		vim.api.nvim_set_current_win(left_win)
+	end
+	if vim.fn.exists(":Explore") == 2 then
+		if vim.g.netrw_liststyle == nil then
+			vim.g.netrw_liststyle = 3
+		end
+		pcall(vim.cmd, "Explore " .. vim.fn.fnameescape(path))
+		if dock_win and vim.api.nvim_win_is_valid(dock_win) then
+			pcall(vim.api.nvim_win_set_width, dock_win, half_width)
+		end
+	end
+end
+
 --- Open or reuse a Neovim tab :tcd'd to wt.path inside this single nvim instance,
 --- optionally docking that workspace's live agent chat on the right (Orca ADE layout).
 function M.open_worktree_tab(wt, display_name, opts)
@@ -169,20 +301,36 @@ function M.open_worktree_tab(wt, display_name, opts)
 		and (M.config.worktrees and M.config.worktrees.chat_dock ~= false)
 		and type(wt) == "table"
 		and cli.wt_id(wt) ~= ""
+	local half_width = tonumber(M.config.worktrees and M.config.worktrees.chat_width)
+		or math.max(36, math.floor(vim.o.columns * 0.50))
+
+	local picker_mode = opts.picker or (M.config.worktrees and M.config.worktrees.picker) or "explorer"
 
 	for idx, tp in ipairs(vim.api.nvim_list_tabpages()) do
 		if tp ~= hub_tab then
 			local tab_cwd = cli.normalize_path(vim.fn.getcwd(-1, idx))
 			if tab_cwd == target then
 				vim.api.nvim_set_current_tabpage(tp)
+				local existing_wins = vim.api.nvim_tabpage_list_wins(tp)
+				local single_empty_win = nil
+				if #existing_wins == 1 then
+					local b = vim.api.nvim_win_get_buf(existing_wins[1])
+					if vim.api.nvim_buf_get_name(b) == "" and not vim.bo[b].modified and vim.bo[b].buftype == "" then
+						single_empty_win = existing_wins[1]
+					end
+				end
+				local dock_handle = nil
 				if want_dock then
-					chat.open_dock({
+					dock_handle = chat.open_dock({
 						wt = wt,
 						label = display_name,
 						session_id = opts.session_id,
-						width = M.config.worktrees and M.config.worktrees.chat_width or nil,
+						width = half_width,
 						focus = false,
 					})
+				end
+				if single_empty_win and picker_mode == "explorer" then
+					open_worktree_dir_tree(path, single_empty_win, dock_handle, half_width)
 				end
 				cli.notify("Switched to workspace: " .. (display_name or vim.fs.basename(path)))
 				return
@@ -192,22 +340,23 @@ function M.open_worktree_tab(wt, display_name, opts)
 
 	vim.cmd.tabnew()
 	vim.cmd.tcd(vim.fn.fnameescape(path))
+	local left_win = vim.api.nvim_get_current_win()
+	local dock_handle = nil
 	if want_dock then
-		chat.open_dock({
+		dock_handle = chat.open_dock({
 			wt = wt,
 			label = display_name,
 			session_id = opts.session_id,
-			width = M.config.worktrees and M.config.worktrees.chat_width or nil,
+			width = half_width,
 			focus = false,
 		})
 	end
-	local picker_mode = opts.picker or (M.config.worktrees and M.config.worktrees.picker) or "files"
-	local has_snacks, snacks = pcall(require, "snacks")
-	if has_snacks then
-		if picker_mode == "files" and snacks.picker then
+	if picker_mode == "explorer" then
+		open_worktree_dir_tree(path, left_win, dock_handle, half_width)
+	elseif picker_mode == "files" then
+		local has_snacks, snacks = pcall(require, "snacks")
+		if has_snacks and snacks.picker then
 			snacks.picker.files({ cwd = path })
-		elseif picker_mode == "explorer" and snacks.explorer then
-			snacks.explorer({ cwd = path })
 		end
 	end
 end

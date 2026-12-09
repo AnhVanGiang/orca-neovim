@@ -1080,7 +1080,7 @@ function M.open_dock(opts)
 	local anchor_win = vim.api.nvim_get_current_win()
 	local wt = opts.wt
 	local wt_id = type(wt) == "table" and cli.wt_id(wt) or ""
-	local width = tonumber(opts.width) or math.max(44, math.min(68, math.floor(vim.o.columns * 0.40)))
+	local width = tonumber(opts.width) or math.max(36, math.floor(vim.o.columns * 0.50))
 
 	-- Reuse existing live dock in this tabpage
 	local existing = dock_by_tab[tabpage]
