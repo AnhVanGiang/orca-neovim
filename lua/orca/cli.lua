@@ -549,6 +549,17 @@ function M.clamp_scroll_bottom(win, buf)
 				return
 			end
 		end
+		-- Also count any virtual lines attached at or below topline so extmark footers are never clipped
+		local marks = vim.api.nvim_buf_get_extmarks(buf, -1, { view.topline - 1, 0 }, { total - 1, -1 }, { details = true })
+		for _, mk in ipairs(marks) do
+			local det = mk[4]
+			if type(det) == "table" and type(det.virt_lines) == "table" then
+				used = used + #det.virt_lines
+				if used >= win_h then
+					return
+				end
+			end
+		end
 
 		local need = win_h - used
 		local new_top = view.topline

@@ -1376,10 +1376,10 @@ function M.open(opts)
 			elseif state.chat_loading and not state.chat_data then
 				add_line("  Loading chat for " .. target_label .. "...", { { 0, -1, "Comment" } })
 			else
-				local md = chat.format_chat_entries(state.chat_data)
+				local md = chat.format_chat_entries(state.chat_data, { session_id = target_sid })
 				for _, l in ipairs(md) do
 					local hl = nil
-					if vim.startswith(l, "## ❓") or vim.startswith(l, "## ? ") then
+					if vim.startswith(l, "## ❓") or vim.startswith(l, "## ⏳") or vim.startswith(l, "## ? ") then
 						hl = "DiagnosticWarn"
 					elseif vim.startswith(l, "## ") then
 						hl = "Title"
@@ -1788,7 +1788,7 @@ function M.open(opts)
 			state.chat_err = nil
 			local pending_q = chat.has_pending_question(res)
 			local st = res and res.state or ""
-			local lines = chat.format_chat_entries(res)
+			local lines = chat.format_chat_entries(res, { session_id = target_sid })
 			local sig = target_sid .. ":" .. st .. ":" .. tostring(pending_q or "") .. ":" .. table.concat(lines, "\n")
 			state.chat_data = res
 			if st == "working" and not pending_q then
@@ -1959,11 +1959,18 @@ function M.open(opts)
 		end
 		chat.send_to_session(target_sid, target_label, input, function(ok, req_id)
 			if ok then
+				state.chat_data = state.chat_data or { entries = {} }
 				if not chat.has_pending_question(state.chat_data) then
-					state.chat_data = state.chat_data or { entries = {} }
 					state.chat_data.state = "working"
 					state.chat_working_since = vim.uv.now()
-					start_chat_anim()
+				end
+				state.chat_sig = ""
+				state.chat_just_entered = true
+				if is_alive() and TABS[state.tab].id == "chat" then
+					render()
+					if not chat.has_pending_question(state.chat_data) then
+						start_chat_anim()
+					end
 				end
 				state.chat_grace_polls = 8
 				start_chat_poll()
@@ -1971,6 +1978,7 @@ function M.open(opts)
 					load_chat(false)
 				end
 				chat.wait_request(req_id, function()
+					chat.clear_queued_message(target_sid, req_id)
 					state.chat_grace_polls = 0
 					if is_alive() and TABS[state.tab].id == "chat" then
 						load_chat(false)

@@ -286,7 +286,7 @@ test("chat.format_chat_entries formats messages and groups tool calls", function
 	}), "\n")
 	contains(fallback, "## 🤖")
 
-	eq(chat.format_chat_entries({ entries = {} }), { "_No messages yet._" })
+	eq(chat.format_chat_entries({ entries = {} }), { "_No messages yet._", "" })
 end)
 
 test("bot.format_schedule formats rrule, once, nextRunAt, and manual fallback", function()
@@ -1602,10 +1602,50 @@ test("chat working animation helpers extract running tool, session metadata, and
 	contains(vl[2][1][1], "Working")
 	contains(vl[2][2][1], "running execute")
 
+	-- Trailing blank line (real chat buffer layout) renders inline virt_text so animation is never clipped below viewport
+	vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "## ✨ Claude", "Checking...", "" })
+	chat.render_working_extmark(buf, ns, {
+		working = true,
+		frame = 3,
+		tool = "execute",
+		since_ms = vim.uv.now() - 2000,
+	})
+	local inline_marks = vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, { details = true })
+	eq(#inline_marks, 1)
+	local vt = inline_marks[1][4].virt_text
+	ok(type(vt) == "table" and #vt >= 1, "expected inline virt_text on trailing blank line")
+	contains(vt[1][1], chat.SPINNER_FRAMES[3])
+	contains(vt[1][1], "Working")
+
 	-- Clearing removes the extmark completely
 	chat.render_working_extmark(buf, ns, { working = false })
 	eq(#vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, {}), 0)
 	vim.api.nvim_buf_delete(buf, { force = true })
+end)
+
+test("chat renders locally queued user messages immediately and reconciles once delivered", function()
+	chat.clear_queued_message("sess-q-1")
+	chat.enqueue_local_message("sess-q-1", "Follow-up instruction", "req-q-1")
+	local before = table.concat(chat.format_chat_entries({
+		orcaSessionId = "sess-q-1",
+		entries = {
+			{ kind = "message", role = "assistant", text = "Still working on previous step" },
+		},
+	}), "\n")
+	contains(before, "## ⏳ You (queued)")
+	contains(before, "Follow-up instruction")
+
+	-- Once the message appears in Orca's transcript entries, the queued duplicate disappears automatically
+	local after = table.concat(chat.format_chat_entries({
+		orcaSessionId = "sess-q-1",
+		entries = {
+			{ kind = "message", role = "assistant", text = "Still working on previous step" },
+			{ kind = "message", role = "user", text = "Follow-up instruction" },
+		},
+	}), "\n")
+	ok(not after:find("You (queued)", 1, true), "queued duplicate must be pruned once delivered")
+	contains(after, "## 👤 You")
+	contains(after, "Follow-up instruction")
 end)
 
 test("chat launcher builds safe launch args, merges model efforts, and remembers launched model/effort metadata", function()

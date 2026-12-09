@@ -14,6 +14,7 @@
 - **Docs & Files tab, toasts & quick jump:** Added Tab `6 Files` (`lua/orca/files.lua`) with bot-folder doc scanner and Orca artifacts, in-editor `vim.notify` toasts (`lua/orca/notify.lua`), `:OrcaJump` (`<leader>oj`), and copy-pasteable agent install instructions in `README.md`.
 
 ### Improved & Fixed
+- **Immediate queued-message display & always-visible working spinner:** Replies sent while an agent is busy now render immediately at the bottom of the transcript under `## ⏳ You (queued)` and auto-reconcile once delivered. Anchored the working spinner as inline `virt_text` on the trailing blank row (and made `clamp_scroll_bottom` `virt_lines`-aware) so the animation is always visible at the bottom without needing `zz`.
 - **Faster non-blocking refreshes:** Reduced active chat polling to `450ms` and `:Orca` background status sync to `3000ms` (fully async `vim.system` with `in_flight` guards and signature diffing), and wired `chat.wait_request` on bot item replies so `! NEEDS YOU` clears automatically once the bot finishes processing.
 - **Bot item details & multi-line safety:** Fixed `E5555` crash on multi-line item descriptions/questions (`cli.sanitize_lines`) and added support for Orca's `item.question.decisions[].replies` schema.
 - **Explorer hijack & CI reliability:** Named hub/tree/sidebar/chat buffers with `orca://` URIs to prevent directory explorer hijacks, and streamlined GitHub Actions CI (`lua-tests` on `ubuntu-latest`).

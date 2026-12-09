@@ -131,6 +131,67 @@ function M.focus_agent_gui(ag)
 	end
 end
 
+local queued_by_session = {} -- [session_id] = { { req_id, text, sent_at } }
+
+local function enqueue_local_message(session_id, text, req_id)
+	if type(session_id) ~= "string" or session_id == "" or type(text) ~= "string" or vim.trim(text) == "" then
+		return
+	end
+	queued_by_session[session_id] = queued_by_session[session_id] or {}
+	table.insert(queued_by_session[session_id], {
+		req_id = req_id,
+		text = vim.trim(text),
+		sent_at = vim.uv.now(),
+	})
+end
+
+local function clear_queued_message(session_id, req_id)
+	if type(session_id) ~= "string" or session_id == "" then
+		return
+	end
+	local list = queued_by_session[session_id]
+	if type(list) ~= "table" then
+		return
+	end
+	if not req_id then
+		queued_by_session[session_id] = nil
+		return
+	end
+	local kept = {}
+	for _, item in ipairs(list) do
+		if item.req_id ~= req_id then
+			table.insert(kept, item)
+		end
+	end
+	queued_by_session[session_id] = #kept > 0 and kept or nil
+end
+
+local function reconcile_queued_messages(session_id, entries)
+	if type(session_id) ~= "string" or session_id == "" then
+		return {}
+	end
+	local list = queued_by_session[session_id]
+	if type(list) ~= "table" or #list == 0 then
+		return {}
+	end
+	local user_texts = {}
+	for _, e in ipairs(type(entries) == "table" and entries or {}) do
+		if e.kind == "message" and e.role == "user" and type(e.text) == "string" then
+			user_texts[vim.trim(e.text)] = true
+		end
+	end
+	local now = vim.uv.now()
+	local remaining = {}
+	for _, q in ipairs(list) do
+		local expired = q.sent_at and (now - q.sent_at) > 300000
+		if not expired and not user_texts[q.text] then
+			table.insert(remaining, q)
+		end
+	end
+	queued_by_session[session_id] = #remaining > 0 and remaining or nil
+	return remaining
+end
+
 function M.send_to_session(session_id, label, text, cb)
 	local addr = cli.session_address(session_id)
 	cli.run({ "agent", "send", "--id", addr, "--text=" .. tostring(text or ""), "--json" }, function(res, err)
@@ -143,6 +204,7 @@ function M.send_to_session(session_id, label, text, cb)
 		end
 		cli.notify("Sent to " .. label, vim.log.levels.INFO)
 		local req_id = type(res) == "table" and (res.requestId or res.request_id) or nil
+		enqueue_local_message(session_id, text, req_id)
 		if cb then
 			cb(true, req_id)
 		end
@@ -383,13 +445,22 @@ local function render_working_extmark(buf, ns, opts)
 		table.insert(chunks, { "  (" .. table.concat(details, " · ") .. ")", "Comment" })
 	end
 	local last_row = math.max(0, vim.api.nvim_buf_line_count(buf) - 1)
-	pcall(vim.api.nvim_buf_set_extmark, buf, ns, last_row, 0, {
-		virt_lines = {
-			{ { "", "Normal" } },
-			chunks,
-		},
-		virt_lines_above = false,
-	})
+	local last_line = vim.api.nvim_buf_get_lines(buf, last_row, last_row + 1, false)[1] or ""
+	if vim.trim(last_line) == "" then
+		-- Render inline on the trailing blank row so the animation is ALWAYS visible at the bottom without needing `zz`
+		pcall(vim.api.nvim_buf_set_extmark, buf, ns, last_row, 0, {
+			virt_text = chunks,
+			virt_text_pos = "overlay",
+		})
+	else
+		pcall(vim.api.nvim_buf_set_extmark, buf, ns, last_row, 0, {
+			virt_lines = {
+				{ { "", "Normal" } },
+				chunks,
+			},
+			virt_lines_above = false,
+		})
+	end
 end
 
 local function has_pending_question(res)
@@ -515,7 +586,7 @@ local function extract_visual_quote(buf, opts)
 	return format_quote_lines(raw, opts)
 end
 
-local function format_chat_entries(res)
+local function format_chat_entries(res, opts)
 	local lines = {}
 	local entries = res and res.entries or {}
 	local tools = {}
@@ -605,8 +676,23 @@ local function format_chat_entries(res)
 	end
 	flush_tools()
 
+	local sid = (type(opts) == "table" and opts.session_id) or (type(res) == "table" and res.orcaSessionId) or nil
+	local queued = reconcile_queued_messages(sid, entries)
+	for _, q in ipairs(queued) do
+		table.insert(lines, "## ⏳ You (queued)")
+		table.insert(lines, "")
+		for _, l in ipairs(vim.split(q.text, "\n", { plain = true })) do
+			table.insert(lines, l)
+		end
+		table.insert(lines, "")
+		table.insert(lines, "---")
+		table.insert(lines, "")
+	end
+
 	if #lines == 0 then
-		lines = { "_No messages yet._" }
+		lines = { "_No messages yet._", "" }
+	elseif vim.trim(lines[#lines] or "") ~= "" then
+		table.insert(lines, "")
 	end
 	return lines
 end
@@ -1349,6 +1435,7 @@ function M.open_dock(opts)
 		seq = 0,
 		last_sig = "",
 		last_state = "",
+		last_res = nil,
 		pending_question = nil,
 		running_tool = nil,
 		meta_badge = "",
@@ -1648,12 +1735,13 @@ function M.open_dock(opts)
 				return
 			end
 			state.in_flight = false
+			state.last_res = res
 			local pending_q = has_pending_question(res)
 			state.pending_question = pending_q
 			state.running_tool = active_running_tool(res)
 			state.meta_badge = format_session_meta(res, tgt.ag, tgt.session_id)
 			local st = pending_q and "waiting" or (res and res.state or (tgt.kind == "terminal" and "terminal" or "idle"))
-			local lines = format_chat_entries(res)
+			local lines = format_chat_entries(res, { session_id = tgt.session_id })
 			if st == "working" and not pending_q then
 				if not state.working_since then
 					state.working_since = vim.uv.now()
@@ -1699,6 +1787,7 @@ function M.open_dock(opts)
 		state.target = nil
 		state.last_sig = ""
 		state.last_state = ""
+		state.last_res = nil
 		state.pending_question = nil
 		state.running_tool = nil
 		state.meta_badge = ""
@@ -1754,6 +1843,12 @@ function M.open_dock(opts)
 			if not state.pending_question then
 				state.last_state = "working"
 				state.working_since = vim.uv.now()
+			end
+			-- Immediately render the queued user message + live working animation on screen
+			local instant_lines = format_chat_entries(state.last_res or { entries = {} }, { session_id = tgt.session_id })
+			state.last_sig = ""
+			write_lines(instant_lines, true)
+			if not state.pending_question then
 				start_anim()
 			end
 			state.grace_polls = 8
@@ -1762,6 +1857,7 @@ function M.open_dock(opts)
 			cancel_wait()
 			state.active_wait = M.wait_request(req_id, function()
 				state.active_wait = nil
+				clear_queued_message(tgt.session_id, req_id)
 				if not is_alive() then
 					return
 				end
@@ -2353,6 +2449,8 @@ function M.launch_agent(opts)
 end
 
 M.SPINNER_FRAMES = SPINNER_FRAMES
+M.enqueue_local_message = enqueue_local_message
+M.clear_queued_message = clear_queued_message
 M.agent_icon = agent_icon
 M.format_quote_lines = format_quote_lines
 M.extract_visual_quote = extract_visual_quote
