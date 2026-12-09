@@ -2186,6 +2186,37 @@ test("chat.apply_chat_highlights colors code, links, URLs, file:line refs, heade
 	vim.api.nvim_buf_delete(buf, { force = true })
 end)
 
+test("chat.merge_session_history retains older entries across sliding windows and streaming updates", function()
+	chat.clear_session_history()
+	eq(chat.DEFAULT_HISTORY_LIMIT, 100)
+
+	local sid = "sid-history-1"
+	local e1 = { kind = "message", role = "user", text = "first" }
+	local e2 = { kind = "message", role = "assistant", text = "second" }
+	local e3 = { kind = "message", role = "user", text = "third" }
+	local e4 = { kind = "message", role = "assistant", text = "fourth part 1" }
+	local e4_full = { kind = "message", role = "assistant", text = "fourth part 1 + part 2" }
+	local e5 = { kind = "message", role = "user", text = "fifth" }
+
+	-- Initial window: [e1, e2, e3, e4]
+	local r1 = chat.merge_session_history(sid, { state = "working", entries = { e1, e2, e3, e4 } })
+	eq(#r1.entries, 4)
+
+	-- Window slides forward AND last entry grew in-place: fresh = [e2, e3, e4_full, e5]
+	local r2 = chat.merge_session_history(sid, { state = "done", entries = { e2, e3, e4_full, e5 } })
+	eq(#r2.entries, 5)
+	eq(r2.entries[1].text, "first")
+	eq(r2.entries[4].text, "fourth part 1 + part 2")
+	eq(r2.entries[5].text, "fifth")
+
+	-- Subsequent identical poll keeps all 5 retained entries without duplicating
+	local r3 = chat.merge_session_history(sid, { state = "done", entries = { e2, e3, e4_full, e5 } })
+	eq(#r3.entries, 5)
+	eq(r3.entries[1].text, "first")
+
+	chat.clear_session_history(sid)
+end)
+
 -- Cleanup temp directories
 for _, d in ipairs(tmp_dirs) do
 	vim.fn.delete(d, "rf")

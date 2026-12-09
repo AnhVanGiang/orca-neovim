@@ -1888,7 +1888,7 @@ function M.open(opts)
 			state.chat_loading = true
 			render()
 		end
-		cli.run({ "agent", "read", cli.session_address(target_sid), "--limit", "12", "--json" }, function(res, err)
+		cli.run({ "agent", "read", cli.session_address(target_sid), "--limit", tostring(chat.DEFAULT_HISTORY_LIMIT or 100), "--json" }, function(res, err)
 			state.chat_in_flight = false
 			if not is_alive() then
 				state.chat_loading = false
@@ -1912,6 +1912,7 @@ function M.open(opts)
 				return
 			end
 			state.chat_err = nil
+			res = chat.merge_session_history(target_sid, res)
 			local pending_q = chat.has_pending_question(res)
 			local st = res and res.state or ""
 			local lines = chat.format_chat_entries(res, { session_id = target_sid })

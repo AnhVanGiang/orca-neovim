@@ -5,6 +5,134 @@ local M = {}
 local CHAT_HL_NS = vim.api.nvim_create_namespace("orca_chat_markdown_hl")
 local chat_hl_au_installed = false
 
+local DEFAULT_HISTORY_LIMIT = 100
+local MAX_RETAINED_ENTRIES = 500
+local session_history = {} -- [session_id] = { entries = {...} }
+
+local function entry_fingerprint(e)
+	if type(e) ~= "table" then
+		return tostring(e)
+	end
+	local kind = tostring(e.kind or "")
+	local role = tostring(e.role or "")
+	local name = tostring(e.tool or e.name or e.title or "")
+	local text = tostring(e.text or e.prompt or e.summary or e.message or "")
+	return kind .. "\0" .. role .. "\0" .. name .. "\0" .. text
+end
+
+local function entry_header_key(e)
+	if type(e) ~= "table" then
+		return ""
+	end
+	return tostring(e.kind or "") .. "\0" .. tostring(e.role or "") .. "\0" .. tostring(e.tool or e.name or "")
+end
+
+--- Stitch newly fetched `orca agent read` entries onto retained per-session history so
+--- older messages stay visible in Neovim even after scrolling past Orca CLI's 100-entry window.
+local function merge_session_history(session_id, res)
+	if type(res) ~= "table" or type(res.entries) ~= "table" then
+		return res
+	end
+	if type(session_id) ~= "string" or session_id == "" then
+		return res
+	end
+	local fresh = res.entries
+	if #fresh == 0 then
+		return res
+	end
+
+	local prev = session_history[session_id]
+	if type(prev) ~= "table" or #prev == 0 then
+		session_history[session_id] = vim.deepcopy(fresh)
+		return res
+	end
+
+	local prev_fp = {}
+	for i, e in ipairs(prev) do
+		prev_fp[i] = entry_fingerprint(e)
+	end
+	local fresh_fp = {}
+	for i, e in ipairs(fresh) do
+		fresh_fp[i] = entry_fingerprint(e)
+	end
+
+	local max_k = math.min(#prev, #fresh)
+	local best_keep = nil -- number of leading entries from `prev` to keep before `fresh`
+
+	-- 1. Exact overlap: suffix of `prev` (length k) == prefix of `fresh` (length k)
+	for k = max_k, 1, -1 do
+		local ok = true
+		local offset = #prev - k
+		for j = 1, k do
+			if prev_fp[offset + j] ~= fresh_fp[j] then
+				ok = false
+				break
+			end
+		end
+		if ok then
+			best_keep = offset
+			break
+		end
+	end
+
+	-- 2. Streaming overlap: last entry of `prev` grew in-place, while `k-1` preceding entries match
+	if best_keep == nil and #prev >= 2 then
+		for k = max_k, 2, -1 do
+			local offset = #prev - k
+			local ok = true
+			for j = 1, k - 1 do
+				if prev_fp[offset + j] ~= fresh_fp[j] then
+					ok = false
+					break
+				end
+			end
+			if ok and entry_header_key(prev[#prev]) == entry_header_key(fresh[k]) then
+				best_keep = offset
+				break
+			end
+		end
+	end
+
+	-- 3. Single-entry streaming update when `prev` had 1 entry and it grew in-place
+	if best_keep == nil and #prev == 1 and entry_header_key(prev[1]) == entry_header_key(fresh[1]) then
+		best_keep = 0
+	end
+
+	local merged
+	if best_keep ~= nil and best_keep > 0 then
+		merged = {}
+		for i = 1, best_keep do
+			table.insert(merged, prev[i])
+		end
+		for i = 1, #fresh do
+			table.insert(merged, fresh[i])
+		end
+		if #merged > MAX_RETAINED_ENTRIES then
+			local trimmed = {}
+			local drop = #merged - MAX_RETAINED_ENTRIES
+			for i = drop + 1, #merged do
+				table.insert(trimmed, merged[i])
+			end
+			merged = trimmed
+		end
+	else
+		merged = vim.deepcopy(fresh)
+	end
+
+	session_history[session_id] = merged
+	local out = vim.tbl_extend("force", {}, res)
+	out.entries = merged
+	return out
+end
+
+local function clear_session_history(session_id)
+	if session_id then
+		session_history[session_id] = nil
+	else
+		session_history = {}
+	end
+end
+
 local function resolve_hl_fg(names)
 	for _, name in ipairs(names) do
 		local ok, hl = pcall(vim.api.nvim_get_hl, 0, { name = name, link = false })
@@ -1375,7 +1503,7 @@ function M.open_reader(session_id, label)
 			return
 		end
 		in_flight = true
-		cli.run({ "agent", "read", addr, "--limit", "12", "--json" }, function(res, err)
+		cli.run({ "agent", "read", addr, "--limit", tostring(DEFAULT_HISTORY_LIMIT), "--json" }, function(res, err)
 			in_flight = false
 			if closed then
 				return
@@ -1386,6 +1514,7 @@ function M.open_reader(session_id, label)
 				end
 				return
 			end
+			res = merge_session_history(session_id, res)
 			local pending_q = has_pending_question(res)
 			local state = pending_q and "waiting" or (res and res.state or "unknown")
 			local lines = format_chat_entries(res)
@@ -2050,7 +2179,7 @@ function M.open_dock(opts)
 		wt = wt,
 		wt_id = wt_id,
 		target = nil, -- { session_id, kind, terminal_handle, label, ag, wt }
-		limit = 16,
+		limit = DEFAULT_HISTORY_LIMIT,
 		in_flight = false,
 		seq = 0,
 		last_sig = "",
@@ -2365,6 +2494,7 @@ function M.open_dock(opts)
 				return
 			end
 			state.in_flight = false
+			res = merge_session_history(tgt.session_id, res)
 			state.last_res = res
 			local pending_q = has_pending_question(res)
 			state.pending_question = pending_q
@@ -3119,6 +3249,9 @@ M.extract_launched_session_id = extract_launched_session_id
 M.format_chat_entries = format_chat_entries
 M.apply_chat_highlights = apply_chat_highlights
 M.setup_chat_highlights = setup_chat_highlights
+M.merge_session_history = merge_session_history
+M.clear_session_history = clear_session_history
+M.DEFAULT_HISTORY_LIMIT = DEFAULT_HISTORY_LIMIT
 M.has_pending_question = has_pending_question
 M.list_agent_terminals = list_agent_terminals
 M.pick_terminal_target = pick_terminal_target
