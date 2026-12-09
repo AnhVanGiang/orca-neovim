@@ -8,11 +8,13 @@ import {
   rpcHasModifiedBuffers as rpcHasModifiedBuffersDirect,
   rpcOpenPath as rpcOpenPathDirect,
   rpcPing as rpcPingDirect,
+  rpcPushEvent as rpcPushEventDirect,
+  type OrcaPushEvent,
   type RpcOpenResult
 } from './nvim-rpc'
 import type { NvimSessionItem, NvimSessionsSnapshot } from './protocol'
 
-export type { RpcOpenResult }
+export type { OrcaPushEvent, RpcOpenResult }
 
 const STORAGE_KEY = 'nvimTerminals'
 const STATUS_BAR_ID = 'nvim'
@@ -58,6 +60,7 @@ export type RuntimeDeps = {
   rpcOpenPath: (socketPath: string, targetPath: string) => Promise<RpcOpenResult>
   rpcHasModifiedBuffers: (socketPath: string) => Promise<boolean>
   rpcPing: (socketPath: string) => Promise<boolean>
+  rpcPushEvent: (socketPath: string, event: OrcaPushEvent) => Promise<RpcOpenResult>
   cleanupStaleSocket: (socketPath: string) => void
   socketExists: (socketPath: string) => boolean
   openPanel: (panelId: string) => Promise<boolean>
@@ -194,6 +197,7 @@ export function resolveBin(name: string, fallback: string): string {
 export const rpcOpenPathReal = rpcOpenPathDirect
 export const rpcHasModifiedBuffersReal = rpcHasModifiedBuffersDirect
 export const rpcPingReal = rpcPingDirect
+export const rpcPushEventReal = rpcPushEventDirect
 
 const defaultDeps: RuntimeDeps = {
   async resolveTree(workspaceId: string): Promise<TreeResolution> {
@@ -212,6 +216,7 @@ const defaultDeps: RuntimeDeps = {
   rpcOpenPath: rpcOpenPathDirect,
   rpcHasModifiedBuffers: rpcHasModifiedBuffersDirect,
   rpcPing: rpcPingDirect,
+  rpcPushEvent: rpcPushEventDirect,
 
   cleanupStaleSocket(socketPath: string): void {
     try {
@@ -448,6 +453,30 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
       } catch {
         // Ignore broadcast errors when no panel or host method unavailable
       }
+    }
+
+    async function pushEventToNeovim(event: OrcaPushEvent, config: PluginConfig): Promise<void> {
+      const targets = new Set<string>()
+      if (config.externalSocket && deps.socketExists(config.externalSocket)) {
+        targets.add(config.externalSocket)
+      }
+      const map = await readMap()
+      for (const wsId of Object.keys(map)) {
+        const sock = socketPathFor(wsId)
+        if (deps.socketExists(sock)) {
+          targets.add(sock)
+        }
+      }
+      if (targets.size === 0) return
+      await Promise.all(
+        [...targets].map(async (sock) => {
+          try {
+            await deps.rpcPushEvent(sock, event)
+          } catch {
+            // Never let push errors disrupt worker event handling
+          }
+        })
+      )
     }
 
     async function resolveWorkspacePath(workspaceId: string): Promise<string | null> {
@@ -696,8 +725,50 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
     })
 
     // Events
+    orca.events.on('agent.status.changed', async (evt) => {
+      const config = await readConfig()
+      await pushEventToNeovim(
+        {
+          type: 'agent.status.changed',
+          workspaceId: evt.workspaceId,
+          workspaceListId: evt.workspaceListId,
+          paneKey: evt.paneKey,
+          terminalId: evt.terminalId,
+          title: evt.title,
+          state: evt.state,
+          receivedAt: evt.receivedAt,
+          sessionId: evt.sessionId
+        },
+        config
+      )
+    })
+
+    orca.events.on('workspace.created', async (evt) => {
+      const config = await readConfig()
+      await pushEventToNeovim(
+        {
+          type: 'workspace.created',
+          workspaceId: evt.workspaceId,
+          workspaceListId: evt.workspaceListId,
+          kind: evt.kind,
+          path: evt.path,
+          branch: evt.branch
+        },
+        config
+      )
+      await broadcastSessions(config)
+    })
+
     orca.events.on('workspace.changed', async ({ context }) => {
       const config = await readConfig()
+      await pushEventToNeovim(
+        {
+          type: 'workspace.changed',
+          workspaceId: context?.workspaceId ?? null,
+          displayName: context?.displayName ?? ''
+        },
+        config
+      )
       if (!context?.workspaceId) {
         await syncStatusBar(null, false, config.tabTitle)
         await broadcastSessions(config)
@@ -755,7 +826,7 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
       await broadcastSessions(config)
     })
 
-    orca.events.on('workspace.removed', async ({ workspaceId, workspaceListId }) => {
+    orca.events.on('workspace.removed', async ({ workspaceId, workspaceListId, kind, path }) => {
       lastOriginByHost.delete(workspaceId)
       await clearTerminalId(workspaceId)
       deps.cleanupStaleSocket(socketPathFor(workspaceId))
@@ -765,6 +836,16 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
         deps.cleanupStaleSocket(socketPathFor(workspaceListId))
       }
       const config = await readConfig()
+      await pushEventToNeovim(
+        {
+          type: 'workspace.removed',
+          workspaceId,
+          workspaceListId,
+          kind,
+          path
+        },
+        config
+      )
       await broadcastSessions(config)
     })
   }

@@ -14,7 +14,14 @@ import {
 } from './worker'
 import type { RuntimeDeps } from './worker'
 
-const CAPABILITIES = ['workspace:read', 'workspace:write', 'terminal:send', 'storage:own', 'settings:own'] as const
+const CAPABILITIES = [
+  'workspace:read',
+  'workspace:write',
+  'agent:read',
+  'terminal:send',
+  'storage:own',
+  'settings:own'
+] as const
 
 const SETTINGS = {
   command: 'nvim',
@@ -31,6 +38,7 @@ function makeDeps(overrides: Partial<RuntimeDeps> = {}): RuntimeDeps {
     rpcOpenPath: async () => ({ ok: true, status: 'ok' }),
     rpcHasModifiedBuffers: async () => false,
     rpcPing: async () => true,
+    rpcPushEvent: async () => ({ ok: true, status: 'ok' }),
     cleanupStaleSocket: () => {},
     socketExists: () => true,
     openPanel: async () => true,
@@ -558,6 +566,58 @@ test('externalSocket mode switches tabs in standalone external Neovim without cr
   assert.deepEqual(rpcCalls, [{ sock: '/tmp/orca-nvim.sock', path: '/repos/acme-api/.worktrees/feat-auth' }])
   assert.deepEqual(focusedApps, ['Ghostty'])
   assert.equal((host.callsOf('statusBar.update').at(-1) as { tone?: string })?.tone, 'accent')
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('worker pushes agent.status.changed and workspace.created events to Neovim sockets over RPC', async () => {
+  const pushed: { sock: string; event: unknown }[] = []
+  const host = mockHost({
+    capabilities: CAPABILITIES,
+    settings: { ...SETTINGS, externalSocket: '/tmp/orca-ext.sock' },
+    storage: { nvimTerminals: { 'folder:bot-alpha': 't-nvim-1' } },
+    results: {
+      'statusBar.update': { ok: true }
+    }
+  })
+
+  const deps = makeDeps({
+    socketExists: (s) => s === '/tmp/orca-ext.sock' || s === socketPathFor('folder:bot-alpha'),
+    rpcPushEvent: async (sock, event) => {
+      pushed.push({ sock, event })
+      return { ok: true, status: 'ok' }
+    }
+  })
+
+  const worker = await mountWorker({ default: createWorker(deps) }, { host })
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'wt-1',
+    workspaceListId: 'wt-1',
+    paneKey: 'pane-1',
+    state: 'blocked',
+    title: 'Claude Code',
+    receivedAt: 123456,
+    sessionId: 'sess-1'
+  })
+  await worker.emit('workspace.created', {
+    workspaceId: 'wt-2',
+    workspaceListId: 'wt-2',
+    kind: 'worktree',
+    path: '/repos/acme/.worktrees/wt-2',
+    branch: 'feat/new'
+  })
+
+  assert.equal(pushed.length, 6)
+  assert.deepEqual(
+    pushed.filter((p) => p.sock === '/tmp/orca-ext.sock').map((p) => (p.event as { type: string }).type),
+    ['workspace.changed', 'agent.status.changed', 'workspace.created']
+  )
+  assert.deepEqual(
+    pushed.filter((p) => p.sock === socketPathFor('folder:bot-alpha')).map((p) => (p.event as { type: string }).type),
+    ['workspace.changed', 'agent.status.changed', 'workspace.created']
+  )
+  const agentEv = pushed.find((p) => (p.event as { type?: string }).type === 'agent.status.changed')
+  assert.equal((agentEv?.event as { state?: string })?.state, 'blocked')
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })

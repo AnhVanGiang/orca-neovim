@@ -13,6 +13,7 @@ local mrs = require("orca.mrs")
 local files = require("orca.files")
 local items_mod = require("orca.items")
 local hub = require("orca.hub")
+local tree_mod = require("orca.tree")
 local comments = require("orca.comments")
 local health = require("orca.health")
 local orca = require("orca")
@@ -812,6 +813,179 @@ test("orca.open_path opens directory in tab and file at line/col", function()
 
 	eq(orca.open_path(dir .. "/does-not-exist"), "not_found")
 	eq(orca.open_path(""), "empty")
+end)
+
+test("tree builds Orca GUI hierarchy with status rollup and live push overlays", function()
+	local wts = {
+		{
+			worktreeId = "folder:bot-alpha",
+			workspaceKind = "folder-workspace",
+			botHome = true,
+			bot = "bot-alpha",
+			displayName = "bot-alpha",
+			sidebarStatus = "active",
+			lastActivityAt = 100,
+			agents = { { paneKey = "p-alpha", state = "done" } },
+		},
+		{
+			worktreeId = "wt-alpha-child",
+			workspaceKind = "git",
+			repo = "acme-api",
+			displayName = "feat-auth",
+			parentWorktreeId = "folder:bot-alpha",
+			sidebarStatus = "working",
+			lastActivityAt = 200,
+			agents = { { paneKey = "p-child", state = "working", toolName = "Bash" } },
+		},
+		{
+			worktreeId = "folder:bot-beta",
+			workspaceKind = "folder-workspace",
+			botHome = true,
+			bot = "bot-beta",
+			displayName = "bot-beta",
+			isPinned = true,
+			unread = true,
+			sidebarStatus = "inactive",
+			lastActivityAt = 50,
+		},
+		{
+			worktreeId = "wt-standalone",
+			workspaceKind = "git",
+			repo = "acme-web",
+			displayName = "fix-css",
+			sidebarStatus = "inactive",
+			lastActivityAt = 80,
+		},
+	}
+
+	-- Live event pushes wt-standalone agent into `blocked` (needs-you)
+	local live = tree_mod.new_live_state()
+	local ev_res = tree_mod.apply_event(live, {
+		type = "agent.status.changed",
+		workspaceId = "wt-standalone",
+		paneKey = "p-web",
+		state = "blocked",
+	})
+	eq(ev_res.changed, true)
+	eq(live.push_connected, true)
+
+	local rows, global_st = tree_mod.build_rows(wts, {
+		bot_needs = { ["bot-beta"] = 2 },
+		live_agents = live.agents,
+	})
+
+	-- Global status rolls up bot-beta's 2 needs-you + wt-standalone's 1 blocked agent = 3 needs, 1 working
+	eq(global_st.state, "needs_you")
+	eq(global_st.needs, 3)
+	eq(global_st.working, 1)
+
+	-- Verify section order & no duplication of bot child inside Workspaces
+	local ids = {}
+	for _, r in ipairs(rows) do
+		table.insert(ids, r.id)
+	end
+	eq(ids[1], "all")
+	ok(vim.tbl_contains(ids, "sec:pinned"), "expected PINNED section")
+	ok(vim.tbl_contains(ids, "sec:bots"), "expected BOTS section")
+	ok(vim.tbl_contains(ids, "sec:workspaces"), "expected WORKSPACES section")
+	ok(vim.tbl_contains(ids, "wt:wt-alpha-child"), "bot child expands under active working bot")
+	ok(not vim.tbl_contains(ids, "repo:acme-api"), "bot child repo must not duplicate under WORKSPACES")
+
+	-- bot-beta sorts ahead of bot-alpha because needs_you > working
+	local beta_idx, alpha_idx = nil, nil
+	for i, r in ipairs(rows) do
+		if r.id == "bot:bot-beta" then
+			beta_idx = i
+		elseif r.id == "bot:bot-alpha" then
+			alpha_idx = i
+		end
+	end
+	ok(beta_idx and alpha_idx and beta_idx < alpha_idx, "bot-beta (needs_you) must sort above bot-alpha (working)")
+
+	-- bot-alpha inherits working status from its child worktree
+	eq(rows[alpha_idx].status.state, "working")
+	eq(rows[alpha_idx].status.working, 1)
+	eq(rows[beta_idx].status.state, "needs_you")
+	eq(rows[beta_idx].status.needs, 2)
+end)
+
+test("hub 2-pane sidebar renders tree, toggles with <C-b>, and reacts to live push events", function()
+	hub.reset_live_state()
+	items_mod.last_needs_you_count = 0
+	comments.clear()
+
+	local orig_list = cli.list_workspaces
+	local orig_resolve = cli.resolve_current_bot
+	local orig_bots = cli.list_bots
+	cli.list_workspaces = function(cb)
+		cb({
+			{
+				worktreeId = "folder:bot-alpha",
+				workspaceKind = "folder-workspace",
+				botHome = true,
+				bot = "bot-alpha",
+				displayName = "bot-alpha",
+				sidebarStatus = "active",
+				lastActivityAt = 100,
+			},
+			{
+				worktreeId = "wt-1",
+				workspaceKind = "git",
+				repo = "acme-api",
+				displayName = "feat-ui",
+				parentWorktreeId = "folder:bot-alpha",
+				sidebarStatus = "inactive",
+				lastActivityAt = 90,
+			},
+		}, nil)
+	end
+	cli.resolve_current_bot = function(_, cb)
+		cb(nil)
+	end
+	cli.list_bots = function(cb)
+		cb({}, nil)
+	end
+
+	hub.open({ layout = "tab", sidebar = true, poll_interval_ms = 60000 })
+
+	-- Bare hub.open() focuses the left tree sidebar by default
+	local tbuf = vim.api.nvim_get_current_buf()
+	eq(vim.bo[tbuf].filetype, "orca-tree")
+	eq(vim.api.nvim_buf_get_name(tbuf), "orca://tree")
+	eq(vim.fn.isdirectory(vim.api.nvim_buf_get_name(tbuf)), 0)
+	local ttext = table.concat(vim.api.nvim_buf_get_lines(tbuf, 0, -1, false), "\n")
+	contains(ttext, "All Workspaces")
+	contains(ttext, "BOTS (1)")
+	contains(ttext, "bot-alpha")
+
+	-- Push live agent.status.changed event via require("orca").on_event
+	eq(orca.on_event({
+		type = "agent.status.changed",
+		workspaceId = "wt-1",
+		paneKey = "pane-live-1",
+		state = "blocked",
+	}), "ok")
+
+	-- Tree immediately rolls up the blocked child status to bot-alpha & statusline updates
+	local updated_tree = table.concat(vim.api.nvim_buf_get_lines(tbuf, 0, -1, false), "\n")
+	contains(updated_tree, "[1!]")
+	eq(orca.statusline(), "Orca ! 1")
+
+	-- Toggle sidebar closed and back open via <C-b>
+	local wins_before = #vim.api.nvim_tabpage_list_wins(0)
+	eq(wins_before, 2)
+	vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-b>", true, false, true), "x", false)
+	eq(#vim.api.nvim_tabpage_list_wins(0), 1)
+	eq(vim.bo[vim.api.nvim_get_current_buf()].filetype, "orca")
+	vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-b>", true, false, true), "x", false)
+	eq(#vim.api.nvim_tabpage_list_wins(0), 2)
+
+	-- Close cleanly
+	vim.api.nvim_feedkeys("q", "x", false)
+	hub.reset_live_state()
+	cli.list_workspaces = orig_list
+	cli.resolve_current_bot = orig_resolve
+	cli.list_bots = orig_bots
 end)
 
 -- Cleanup temp directories

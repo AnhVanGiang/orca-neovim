@@ -10,7 +10,8 @@ import {
   rpcCall,
   rpcHasModifiedBuffers,
   rpcOpenPath,
-  rpcPing
+  rpcPing,
+  rpcPushEvent
 } from './nvim-rpc'
 
 test('msgpack codec round-trips primitives, strings, numbers, arrays, and maps', () => {
@@ -126,6 +127,21 @@ test('direct msgpack-RPC drives live headless Neovim: ping, open_path, injection
     )
     assert.equal(modRes.status, 'ok')
     assert.equal(await rpcHasModifiedBuffers(sockPath), true)
+
+    // 5. rpcPushEvent delivers live status events directly into require("orca").on_event
+    const pushRes = await rpcPushEvent(sockPath, {
+      type: 'agent.status.changed',
+      workspaceId: 'wt-rpc-test',
+      paneKey: 'pane-rpc-1',
+      state: 'working'
+    })
+    assert.equal(pushRes.ok, true)
+    assert.equal(pushRes.status, 'ok')
+    const slRes = await rpcCall<string>(sockPath, 'nvim_exec_lua', ['return require("orca").statusline()', []], 1000)
+    assert.equal(slRes.status, 'ok')
+    if (slRes.status === 'ok') {
+      assert.equal(slRes.result, 'Orca ● 1')
+    }
   } finally {
     proc.kill('SIGTERM')
     await new Promise((r) => setTimeout(r, 100))

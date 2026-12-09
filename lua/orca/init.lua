@@ -11,6 +11,9 @@ local hub = require("orca.hub")
 local DEFAULT_CONFIG = {
 	hub = {
 		layout = "tab", -- "tab" | "float"
+		sidebar = true, -- 2-pane Orca GUI layout with left bots/workspaces tree (toggle with <C-b>)
+		sidebar_width = 32, -- columns for left tree sidebar
+		poll_interval_ms = 8000, -- background CLI status sync while :Orca is visible & focused
 	},
 	worktrees = {
 		open = "tab", -- "tab" (single nvim tab per worktree) | "orca_nvim" (separate nvim in Orca)
@@ -771,11 +774,21 @@ end
 M.focus_worktree_nvim = focus_or_create_nvim
 M.activate_worktree_gui = activate_worktree_gui
 
+--- RPC entrypoint for Orca desktop worker real-time push events (`agent.status.changed`, `workspace.*`).
+function M.on_event(evt)
+	return hub.on_event(evt)
+end
+
 function M.open_hub(tab, opts)
 	opts = opts or {}
+	local hcfg = M.config.hub or {}
 	hub.open({
 		tab = tab,
-		layout = opts.layout or (M.config.hub and M.config.hub.layout) or "tab",
+		layout = opts.layout or hcfg.layout or "tab",
+		sidebar = opts.sidebar ~= nil and opts.sidebar or (hcfg.sidebar ~= false),
+		sidebar_width = opts.sidebar_width or hcfg.sidebar_width or 32,
+		poll_interval_ms = opts.poll_interval_ms or hcfg.poll_interval_ms or 8000,
+		focus = opts.focus,
 	})
 end
 
@@ -823,9 +836,13 @@ function M.statusline()
 	if c_count > 0 then
 		table.insert(parts, string.format("◆ %d", c_count))
 	end
-	local ny = items.last_needs_you_count or 0
+	local live = hub.get_live_summary and hub.get_live_summary() or { needs = 0, working = 0 }
+	local ny = (items.last_needs_you_count or 0) + (live.needs or 0)
 	if ny > 0 then
 		table.insert(parts, string.format("! %d", ny))
+	end
+	if (live.working or 0) > 0 then
+		table.insert(parts, string.format("● %d", live.working))
 	end
 	if #parts == 0 then
 		return ""
@@ -882,7 +899,7 @@ local function register_keymaps(km)
 	end
 
 	bind("n", km.hub, function()
-		M.open_hub("items")
+		M.open_hub()
 	end, "Orca: Open tabbed hub (:Orca)")
 	bind("n", km.worktrees, function()
 		M.pick_worktrees({ scope = "tree" })
@@ -990,6 +1007,7 @@ function M.setup(opts)
 	end
 
 	local hub_subcommands = {
+		"tree",
 		"items",
 		"worktrees",
 		"mrs",
@@ -1005,7 +1023,9 @@ function M.setup(opts)
 	vim.api.nvim_create_user_command("Orca", function(cmd_opts)
 		local sub = vim.trim(cmd_opts.args or ""):lower()
 		if sub == "" then
-			M.open_hub("items")
+			M.open_hub()
+		elseif sub == "tree" then
+			M.open_hub(nil, { focus = "tree" })
 		elseif sub == "items" or sub == "worktrees" or sub == "mrs" or sub == "chat" or sub == "agents" or sub == "bot" then
 			M.open_hub(sub)
 		elseif sub == "files" then

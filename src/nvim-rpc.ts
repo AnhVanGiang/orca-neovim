@@ -13,6 +13,22 @@ export type RpcOpenResult = {
   error?: string
 }
 
+export type OrcaPushEvent = {
+  type: 'agent.status.changed' | 'workspace.changed' | 'workspace.created' | 'workspace.removed'
+  workspaceId?: string | null
+  workspaceListId?: string | null
+  paneKey?: string
+  terminalId?: string
+  title?: string
+  state?: 'working' | 'blocked' | 'waiting' | 'done'
+  receivedAt?: number
+  sessionId?: string
+  kind?: string
+  path?: string
+  branch?: string
+  displayName?: string
+}
+
 // ============================================================================
 // Minimal zero-dependency MessagePack encoder / streaming decoder for Neovim RPC
 // ============================================================================
@@ -505,4 +521,22 @@ export async function rpcHasModifiedBuffers(socketPath: string, timeoutMs = 1200
 export async function rpcPing(socketPath: string, timeoutMs = 350): Promise<boolean> {
   const res = await rpcCall<unknown>(socketPath, 'nvim_eval', ['1'], timeoutMs)
   return res.status === 'ok'
+}
+
+/**
+ * Push a live Orca event (`agent.status.changed`, `workspace.*`) to Neovim via native msgpack-RPC.
+ * Safe no-op if the `orca` Lua plugin is not loaded in the target Neovim instance.
+ */
+export async function rpcPushEvent(
+  socketPath: string,
+  event: OrcaPushEvent,
+  timeoutMs = 500
+): Promise<RpcOpenResult> {
+  const luaCode =
+    'local ev = ...; local ok, m = pcall(require, "orca"); if ok and m.on_event then return m.on_event(ev) end; return "ok"'
+  const res = await rpcCall<unknown>(socketPath, 'nvim_exec_lua', [luaCode, [event]], timeoutMs)
+  if (res.status === 'ok') {
+    return { ok: true, status: 'ok' }
+  }
+  return { ok: false, status: res.status, error: res.error }
 }

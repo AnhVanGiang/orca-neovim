@@ -85,7 +85,13 @@
         "on": "workspace.changed"
       },
       {
+        "on": "workspace.created"
+      },
+      {
         "on": "workspace.removed"
+      },
+      {
+        "on": "agent.status.changed"
       }
     ],
     "settings": [
@@ -143,6 +149,9 @@
     },
     {
       "kind": "workspace:write"
+    },
+    {
+      "kind": "agent:read"
     },
     {
       "kind": "terminal:send"

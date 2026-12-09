@@ -18,7 +18,8 @@ Single-repo dual plugin:
   - `lua/orca/init.lua` — `setup()`, config defaults, non-overwriting keymaps, worktree/agent pickers, `open_path()` RPC entrypoint, `statusline()`.
   - `lua/orca/cli.lua` — async `orca` CLI runner (with timeouts), workspace tree lineage helpers, shared terminal/socket helpers.
   - `lua/orca/cache.lua` — shared in-memory TTL + stale-while-revalidate + in-flight deduplication cache.
-  - `lua/orca/hub.lua` — sticky-winbar `:Orca` tabbed hub (`filetype = "orca"`, 6 views: Items, Worktrees, MRs, Chat, Agents, Bot).
+  - `lua/orca/tree.lua` — Orca GUI-style sidebar tree builder, hierarchical status rollup, and real-time push event reducer.
+  - `lua/orca/hub.lua` — 2-pane Orca-GUI-modeled `:Orca` hub (left `orca://tree` sidebar + right `orca://hub` 6-view detail pane, `<C-b>` toggle, live push + background sync).
   - `lua/orca/comments.lua` — extmark-anchored batched code-review annotations (normal buffers + `DiffviewOpen`).
   - `lua/orca/chat.lua` — bot/agent chat reader float, session messaging, safe bracketed-paste terminal sending.
   - `lua/orca/items.lua`, `lua/orca/mrs.lua`, `lua/orca/bot.lua`, `lua/orca/files.lua` — feature modules.
