@@ -65,7 +65,7 @@ local DEFAULT_CONFIG = {
 		highlight_line = true,
 	},
 	items = {
-		reply_nudge = true, -- true (status-neutral nudge) | false (disable) | string template with {number}/{status}
+		reply_nudge = false, -- false (default: send clean replies) | optional string template with {number}/{status}
 	},
 	keymaps = {
 		enabled = true,

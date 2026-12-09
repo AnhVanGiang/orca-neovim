@@ -1959,22 +1959,19 @@ test("mru tracks workspace frecency/pins, persists to state, and powers FREQUENT
 	mru.reset()
 end)
 
-test("items marks replied needs-you items optimistically, nudges bot, and tree stores agent.usage.snapshot", function()
+test("items marks replied needs-you items optimistically, sends clean replies by default, and tree stores agent.usage.snapshot", function()
 	items_mod.reset_counts()
-	items_mod.configure({ reply_nudge = true })
+	items_mod.configure({ reply_nudge = false })
 	local it = { number = 183, title = "Deploy", status = "needs-you", version = 4 }
-	local payload = items_mod.format_reply_payload(it, "Re: item #183\n\nGo ahead")
-	contains(payload, "Go ahead")
-	contains(payload, "please clear needs-you on item #183 and update its status accordingly")
+	-- Default sends clean reply with no appended nudge line
+	eq(items_mod.format_reply_payload(it, "Re: item #183\n\nGo ahead"), "Re: item #183\n\nGo ahead")
 
-	-- Explicit target status (e.g. done) and configurable reply_nudge (false / custom template)
+	-- Explicit target status (e.g. done) and optional custom template still work when requested
 	local done_payload = items_mod.format_reply_payload(it, "Shipped", "done")
 	contains(done_payload, "please set item #183 status to done")
-	items_mod.configure({ reply_nudge = false })
-	eq(items_mod.format_reply_payload(it, "Plain reply"), "Plain reply")
 	items_mod.configure({ reply_nudge = "Custom #{number} ({status})" })
 	contains(items_mod.format_reply_payload(it, "Hi"), "Custom #183 (needs-you)")
-	items_mod.configure({ reply_nudge = true })
+	items_mod.configure({ reply_nudge = false })
 
 	-- Optimistic replied / done state flips until version or status advances
 	items_mod.mark_replied(it)

@@ -9,7 +9,7 @@ local M = {
 }
 
 local item_config = {
-	reply_nudge = true, -- true (status-neutral nudge) | false (disabled) | string template with {number}/{status}
+	reply_nudge = false, -- false (clean replies, default) | string template with {number}/{status}
 }
 
 function M.configure(cfg)
@@ -92,20 +92,13 @@ local function format_reply_payload(item, body_text, target_status)
 		return text
 	end
 	local nudge = item_config.reply_nudge
-	if nudge == false or nudge == "" then
+	if type(nudge) ~= "string" or nudge == "" then
 		return text
 	end
-	if type(nudge) == "string" then
-		local rendered = nudge
-			:gsub("{number}", tostring(item.number))
-			:gsub("{status}", tostring(item.status or ""))
-		return text .. "\n\n" .. rendered
-	end
-	return text
-		.. string.format(
-			"\n\n_Replied from Neovim — please clear needs-you on item #%d and update its status accordingly._",
-			item.number
-		)
+	local rendered = nudge
+		:gsub("{number}", tostring(item.number))
+		:gsub("{status}", tostring(item.status or ""))
+	return text .. "\n\n" .. rendered
 end
 
 local function recompute_total_needs()
