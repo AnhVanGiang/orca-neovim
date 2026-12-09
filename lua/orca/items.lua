@@ -1,7 +1,9 @@
 local cli = require("orca.cli")
 local chat = require("orca.chat")
 
-local M = {}
+local M = {
+	last_needs_you_count = 0,
+}
 
 local STATUS_RANK = {
 	["needs-you"] = 1,
@@ -246,6 +248,13 @@ local function fetch_items_for_bots(bot_names, cb)
 					end
 					return (a.lastActivityAt or 0) > (b.lastActivityAt or 0)
 				end)
+				local ny = 0
+				for _, it in ipairs(all_items) do
+					if is_needs_you(it.status) then
+						ny = ny + 1
+					end
+				end
+				M.last_needs_you_count = ny
 				cb(all_items)
 			end
 		end)

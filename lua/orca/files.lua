@@ -48,6 +48,39 @@ local function count_file_lines(abs_path)
 	return 0
 end
 
+--- Parse `git status --porcelain -z -uall` NUL-delimited output safely (handles spaces, renames, unicode).
+function M.parse_porcelain_z(stdout, map)
+	map = map or {}
+	if type(stdout) ~= "string" or stdout == "" then
+		return map
+	end
+	local entries = vim.split(stdout, "\0", { plain = true })
+	local i = 1
+	while i <= #entries do
+		local entry = entries[i]
+		if entry ~= "" and #entry >= 4 then
+			local code = entry:sub(1, 2)
+			local rel = entry:sub(4)
+			local x = code:sub(1, 1)
+			local y = code:sub(2, 2)
+			-- Renames/copies in -z format emit the original path in the next NUL record.
+			if x == "R" or x == "C" or y == "R" or y == "C" then
+				i = i + 1
+			end
+			if rel ~= "" and not code:find("D", 1, true) then
+				local rec = map[rel] or { path = rel, add = 0, del = 0, is_new = false, dirty = false }
+				rec.dirty = true
+				if code == "??" or x == "A" then
+					rec.is_new = true
+				end
+				map[rel] = rec
+			end
+		end
+		i = i + 1
+	end
+	return map
+end
+
 local function scan_worktree_files(wt, cb)
 	local root = wt.path
 	if type(root) ~= "string" or root == "" or cli.is_folder_workspace(wt) or not vim.uv.fs_stat(root) then
@@ -55,104 +88,112 @@ local function scan_worktree_files(wt, cb)
 		return
 	end
 
-	local map = {}
-	local pending = 4
-	local function done_one()
-		pending = pending - 1
-		if pending > 0 then
-			return
-		end
-		local out = {}
-		for rel, rec in pairs(map) do
-			local abs = root .. "/" .. rel
-			local st = vim.uv.fs_stat(abs)
-			if st and st.type == "file" then
-				rec.abs = abs
-				rec.mtime = st.mtime and st.mtime.sec or 0
-				rec.wt = wt
-				rec.repo = cli.repo_label(wt)
-				if rec.is_new and rec.add == 0 then
-					rec.add = count_file_lines(abs)
-				end
-				table.insert(out, rec)
-			end
-		end
-		table.sort(out, function(a, b)
-			if a.mtime ~= b.mtime then
-				return a.mtime > b.mtime
-			end
-			return a.path < b.path
-		end)
-		cb(out)
-	end
-
-	-- 1) Untracked + dirty files from git status
-	vim.system({ "git", "-C", root, "status", "--porcelain", "-uall" }, { text = true }, function(res)
+	-- Resolve the true git top-level so subdirectory workspaces join repo-relative paths properly.
+	vim.system({ "git", "-C", root, "rev-parse", "--show-toplevel" }, { text = true, timeout = 3000 }, function(top_res)
 		vim.schedule(function()
-			if res.code == 0 and res.stdout then
-				for _, line in ipairs(vim.split(res.stdout, "\n", { plain = true, trimempty = true })) do
-					local code = line:sub(1, 2)
-					local rel = line:sub(4):gsub('^"(.*)"$', "%1"):gsub(".* -> ", "")
-					if rel ~= "" and not code:find("D", 1, true) then
-						local rec = map[rel] or { path = rel, add = 0, del = 0, is_new = false, dirty = false }
-						rec.dirty = true
-						if code == "??" or code:sub(1, 1) == "A" then
-							rec.is_new = true
-						end
-						map[rel] = rec
-					end
-				end
-			end
-			done_one()
-		end)
-	end)
+			local git_root = (top_res.code == 0 and top_res.stdout and vim.trim(top_res.stdout) ~= "")
+					and cli.normalize_path(vim.trim(top_res.stdout))
+				or cli.normalize_path(root)
 
-	-- 2) Unstaged diff stats
-	vim.system({ "git", "-C", root, "diff", "--numstat" }, { text = true }, function(res)
-		vim.schedule(function()
-			if res.code == 0 then
-				parse_numstat(res.stdout, map, false)
-			end
-			done_one()
-		end)
-	end)
-
-	-- 3) Staged diff stats
-	vim.system({ "git", "-C", root, "diff", "--cached", "--numstat" }, { text = true }, function(res)
-		vim.schedule(function()
-			if res.code == 0 then
-				parse_numstat(res.stdout, map, false)
-			end
-			done_one()
-		end)
-	end)
-
-	-- 4) Committed branch diff stats vs origin/main (fallback to main/master)
-	vim.system(
-		{ "git", "-C", root, "diff", "--numstat", "origin/main...HEAD" },
-		{ text = true },
-		function(res)
-			vim.schedule(function()
-				if res.code == 0 then
-					parse_numstat(res.stdout, map, true)
-					done_one()
+			local map = {}
+			local pending = 4
+			local function done_one()
+				pending = pending - 1
+				if pending > 0 then
 					return
 				end
-				vim.system(
-					{ "git", "-C", root, "diff", "--numstat", "origin/master...HEAD" },
-					{ text = true },
-					function(res2)
-						vim.schedule(function()
-							if res2.code == 0 then
-								parse_numstat(res2.stdout, map, true)
-							end
-							done_one()
-						end)
+				local out = {}
+				for rel, rec in pairs(map) do
+					local abs = git_root .. "/" .. rel
+					local st = vim.uv.fs_stat(abs)
+					if st and st.type == "file" then
+						rec.abs = abs
+						rec.mtime = st.mtime and st.mtime.sec or 0
+						rec.wt = wt
+						rec.repo = cli.repo_label(wt)
+						if rec.is_new and rec.add == 0 then
+							rec.add = count_file_lines(abs)
+						end
+						table.insert(out, rec)
 					end
-				)
+				end
+				table.sort(out, function(a, b)
+					if a.mtime ~= b.mtime then
+						return a.mtime > b.mtime
+					end
+					return a.path < b.path
+				end)
+				cb(out)
+			end
+
+			-- 1) Untracked + dirty files from git status (-z for safe path parsing)
+			vim.system({ "git", "-C", git_root, "status", "--porcelain", "-z", "-uall" }, { text = false, timeout = 5000 }, function(res)
+				vim.schedule(function()
+					if res.code == 0 and res.stdout then
+						M.parse_porcelain_z(res.stdout, map)
+					end
+					done_one()
+				end)
 			end)
-		end
-	)
+
+			-- 2) Unstaged diff stats
+			vim.system({ "git", "-C", git_root, "diff", "--numstat" }, { text = true, timeout = 5000 }, function(res)
+				vim.schedule(function()
+					if res.code == 0 then
+						parse_numstat(res.stdout, map, false)
+					end
+					done_one()
+				end)
+			end)
+
+			-- 3) Staged diff stats
+			vim.system({ "git", "-C", git_root, "diff", "--cached", "--numstat" }, { text = true, timeout = 5000 }, function(res)
+				vim.schedule(function()
+					if res.code == 0 then
+						parse_numstat(res.stdout, map, false)
+					end
+					done_one()
+				end)
+			end)
+
+			-- 4) Committed branch diff stats vs default remote HEAD (fallback origin/main, origin/master)
+			vim.system({ "git", "-C", git_root, "symbolic-ref", "--short", "refs/remotes/origin/HEAD" }, { text = true, timeout = 3000 }, function(sym_res)
+				vim.schedule(function()
+					local base_candidates = {}
+					if sym_res.code == 0 and sym_res.stdout and vim.trim(sym_res.stdout) ~= "" then
+						table.insert(base_candidates, vim.trim(sym_res.stdout))
+					end
+					for _, fallback in ipairs({ "origin/main", "origin/master" }) do
+						if not vim.tbl_contains(base_candidates, fallback) then
+							table.insert(base_candidates, fallback)
+						end
+					end
+
+					local function try_base(idx)
+						if idx > #base_candidates then
+							done_one()
+							return
+						end
+						vim.system(
+							{ "git", "-C", git_root, "diff", "--numstat", base_candidates[idx] .. "...HEAD" },
+							{ text = true, timeout = 5000 },
+							function(res)
+								vim.schedule(function()
+									if res.code == 0 then
+										parse_numstat(res.stdout, map, true)
+										done_one()
+									else
+										try_base(idx + 1)
+									end
+								end)
+							end
+						)
+					end
+					try_base(1)
+				end)
+			end)
+		end)
+	end)
 end
 
 local function scan_many(worktrees, cb)
@@ -339,5 +380,8 @@ function M.pick_touched_files(opts)
 		end)
 	end)
 end
+
+M.parse_numstat = parse_numstat
+M.scan_worktree_files = scan_worktree_files
 
 return M

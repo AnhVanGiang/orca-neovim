@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lua-tests:
+    name: Neovim Lua Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Neovim stable
+        uses: rhysd/action-setup-vim@v1
+        with:
+          neovim: true
+          version: stable
+      - name: Print Neovim version
+        run: nvim --version | head -n 3
+      - name: Run headless Lua test suite
+        run: nvim --headless -u NONE -l tests/run.lua
+
+  manifest-check:
+    name: Orca Plugin Manifest Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Validate orca-plugin.json structure
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const m = JSON.parse(fs.readFileSync("orca-plugin.json", "utf8"));
+            if (m.manifestVersion !== 2) throw new Error("manifestVersion must be 2");
+            if (!fs.existsSync(m.main)) throw new Error("missing main: " + m.main);
+            for (const p of m.contributes?.panels || []) {
+              if (!fs.existsSync(p.entry)) throw new Error("missing panel entry: " + p.entry);
+            }
+            console.log("Manifest OK:", m.id, m.version);
+          '

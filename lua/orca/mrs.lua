@@ -37,7 +37,11 @@ function M.open_lazygit(path)
 
 	vim.cmd.tabnew()
 	vim.cmd.tcd(vim.fn.fnameescape(path))
-	vim.fn.termopen({ "lazygit", "-p", path })
+	if vim.fn.has("nvim-0.11") == 1 then
+		vim.fn.jobstart({ "lazygit", "-p", path }, { term = true })
+	else
+		vim.fn.termopen({ "lazygit", "-p", path })
+	end
 	vim.cmd.startinsert()
 end
 
@@ -80,119 +84,164 @@ function M.open_diffview(path, target_branch)
 		return
 	end
 	resolve_base_ref(path, target_branch, function(base_ref)
-		vim.cmd.tabnew()
-		vim.cmd.tcd(vim.fn.fnameescape(path))
-		local ok, err = pcall(vim.cmd, "DiffviewOpen " .. base_ref .. "...HEAD")
+		local ok, err = pcall(function()
+			vim.cmd.tabnew()
+			local scratch_tab = vim.api.nvim_get_current_tabpage()
+			vim.cmd.tcd(vim.fn.fnameescape(path))
+			vim.cmd("DiffviewOpen " .. vim.fn.fnameescape(base_ref .. "...HEAD"))
+			-- DiffviewOpen creates its own tabpage; clean up the empty scratch tab if it did.
+			if vim.api.nvim_get_current_tabpage() ~= scratch_tab and vim.api.nvim_tabpage_is_valid(scratch_tab) then
+				local wins = vim.api.nvim_tabpage_list_wins(scratch_tab)
+				if #wins == 1 then
+					local b = vim.api.nvim_win_get_buf(wins[1])
+					if vim.api.nvim_buf_get_name(b) == "" and not vim.bo[b].modified then
+						pcall(vim.api.nvim_win_close, wins[1], true)
+					end
+				end
+			end
+		end)
 		if not ok then
 			cli.notify("DiffviewOpen failed: " .. tostring(err), vim.log.levels.ERROR)
 		end
 	end)
 end
 
+--- Detect forge ("github" | "gitlab") from a git remote URL or workspace metadata.
+function M.detect_forge_from_url(remote_url, project_id)
+	if type(remote_url) == "string" and remote_url ~= "" then
+		local lower = remote_url:lower()
+		if lower:find("github%.com") or lower:find("@github") then
+			return "github"
+		end
+		if lower:find("gitlab") then
+			return "gitlab"
+		end
+	end
+	if type(project_id) == "string" then
+		if vim.startswith(project_id, "github:") then
+			return "github"
+		end
+		if vim.startswith(project_id, "gitlab:") then
+			return "gitlab"
+		end
+	end
+	return "gitlab"
+end
+
+local function resolve_forge(wt, cb)
+	vim.system({ "git", "-C", wt.path, "remote", "get-url", "origin" }, { text = true, timeout = 3000 }, function(res)
+		vim.schedule(function()
+			local url = (res.code == 0 and res.stdout) and vim.trim(res.stdout) or ""
+			cb(M.detect_forge_from_url(url, wt.projectId))
+		end)
+	end)
+end
+
 local function fetch_mr_for_worktree(wt, cb)
 	local branch = cli.short_branch(wt.branch)
 	if cli.is_folder_workspace(wt) or branch == "" or DEFAULT_BRANCHES[branch] or type(wt.path) ~= "string" then
-		cb({})
+		cb({}, nil)
 		return
 	end
 	if not vim.uv.fs_stat(wt.path) then
-		cb({})
+		cb({}, nil)
 		return
 	end
 
-	local is_github = type(wt.projectId) == "string" and vim.startswith(wt.projectId, "github:")
-	if is_github then
-		if vim.fn.executable("gh") ~= 1 then
-			cb({})
+	resolve_forge(wt, function(forge)
+		if forge == "github" then
+			if vim.fn.executable("gh") ~= 1 then
+				cb({}, "gh CLI not found on PATH")
+				return
+			end
+			vim.system({
+				"gh",
+				"pr",
+				"list",
+				"--head",
+				branch,
+				"--state",
+				"open",
+				"--json",
+				"number,title,state,isDraft,baseRefName,url,body,author",
+			}, { cwd = wt.path, text = true, timeout = 15000 }, function(res)
+				vim.schedule(function()
+					if res.code ~= 0 then
+						cb({}, nil)
+						return
+					end
+					local ok, decoded = pcall(vim.json.decode, res.stdout or "")
+					if not ok or type(decoded) ~= "table" then
+						cb({}, nil)
+						return
+					end
+					decoded = cli.strip_nil(decoded)
+					local out = {}
+					for _, pr in ipairs(decoded) do
+						table.insert(out, {
+							kind = "PR",
+							number = pr.number,
+							ref_label = "#" .. tostring(pr.number),
+							title = pr.title or "",
+							draft = pr.isDraft == true,
+							source_branch = branch,
+							target_branch = pr.baseRefName or "main",
+							web_url = pr.url or "",
+							description = pr.body or "",
+							author = (pr.author and (pr.author.login or pr.author.name)) or "",
+							wt = wt,
+						})
+					end
+					cb(out, nil)
+				end)
+			end)
+			return
+		end
+
+		if vim.fn.executable("glab") ~= 1 then
+			cb({}, "glab CLI not found on PATH")
 			return
 		end
 		vim.system({
-			"gh",
-			"pr",
+			"glab",
+			"mr",
 			"list",
-			"--head",
+			"--source-branch",
 			branch,
-			"--state",
-			"open",
-			"--json",
-			"number,title,state,isDraft,baseRefName,url,body,author",
-		}, { cwd = wt.path, text = true }, function(res)
+			"-F",
+			"json",
+		}, { cwd = wt.path, text = true, timeout = 15000 }, function(res)
 			vim.schedule(function()
 				if res.code ~= 0 then
-					cb({})
+					cb({}, nil)
 					return
 				end
 				local ok, decoded = pcall(vim.json.decode, res.stdout or "")
 				if not ok or type(decoded) ~= "table" then
-					cb({})
+					cb({}, nil)
 					return
 				end
 				decoded = cli.strip_nil(decoded)
 				local out = {}
-				for _, pr in ipairs(decoded) do
+				for _, mr in ipairs(decoded) do
+					local title = mr.title or ""
+					local is_draft = mr.draft == true or mr.work_in_progress == true or vim.startswith(title, "Draft:")
 					table.insert(out, {
-						kind = "PR",
-						number = pr.number,
-						ref_label = "#" .. tostring(pr.number),
-						title = pr.title or "",
-						draft = pr.isDraft == true,
-						source_branch = branch,
-						target_branch = pr.baseRefName or "main",
-						web_url = pr.url or "",
-						description = pr.body or "",
-						author = (pr.author and (pr.author.login or pr.author.name)) or "",
+						kind = "MR",
+						number = mr.iid,
+						ref_label = "!" .. tostring(mr.iid),
+						title = title,
+						draft = is_draft,
+						source_branch = mr.source_branch or branch,
+						target_branch = mr.target_branch or "main",
+						web_url = mr.web_url or "",
+						description = mr.description or "",
+						author = (mr.author and (mr.author.username or mr.author.name)) or "",
 						wt = wt,
 					})
 				end
-				cb(out)
+				cb(out, nil)
 			end)
-		end)
-		return
-	end
-
-	if vim.fn.executable("glab") ~= 1 then
-		cb({})
-		return
-	end
-	vim.system({
-		"glab",
-		"mr",
-		"list",
-		"--source-branch",
-		branch,
-		"-F",
-		"json",
-	}, { cwd = wt.path, text = true }, function(res)
-		vim.schedule(function()
-			if res.code ~= 0 then
-				cb({})
-				return
-			end
-			local ok, decoded = pcall(vim.json.decode, res.stdout or "")
-			if not ok or type(decoded) ~= "table" then
-				cb({})
-				return
-			end
-			decoded = cli.strip_nil(decoded)
-			local out = {}
-			for _, mr in ipairs(decoded) do
-				local title = mr.title or ""
-				local is_draft = mr.draft == true or mr.work_in_progress == true or vim.startswith(title, "Draft:")
-				table.insert(out, {
-					kind = "MR",
-					number = mr.iid,
-					ref_label = "!" .. tostring(mr.iid),
-					title = title,
-					draft = is_draft,
-					source_branch = mr.source_branch or branch,
-					target_branch = mr.target_branch or "main",
-					web_url = mr.web_url or "",
-					description = mr.description or "",
-					author = (mr.author and (mr.author.username or mr.author.name)) or "",
-					wt = wt,
-				})
-			end
-			cb(out)
 		end)
 	end)
 end
@@ -206,11 +255,13 @@ local function fetch_mrs_parallel(worktrees, cb)
 		end
 	end
 	if #queue == 0 then
-		cb({})
+		cb({}, nil)
 		return
 	end
 
 	local results = {}
+	local warnings = {}
+	local seen_warn = {}
 	local next_idx = 1
 	local done = 0
 	local concurrency = math.min(6, #queue)
@@ -219,16 +270,20 @@ local function fetch_mrs_parallel(worktrees, cb)
 		while next_idx <= #queue and (next_idx - done - 1) < concurrency do
 			local wt = queue[next_idx]
 			next_idx = next_idx + 1
-			fetch_mr_for_worktree(wt, function(found)
+			fetch_mr_for_worktree(wt, function(found, warn)
 				for _, mr in ipairs(found) do
 					table.insert(results, mr)
+				end
+				if warn and not seen_warn[warn] then
+					seen_warn[warn] = true
+					table.insert(warnings, warn)
 				end
 				done = done + 1
 				if done == #queue then
 					table.sort(results, function(a, b)
 						return (a.wt.lastActivityAt or 0) > (b.wt.lastActivityAt or 0)
 					end)
-					cb(results)
+					cb(results, #warnings > 0 and table.concat(warnings, "; ") or nil)
 				else
 					pump()
 				end
@@ -266,7 +321,7 @@ local function message_bot_about_mr(mr)
 	local repo = cli.repo_label(mr.wt)
 	cli.resolve_current_bot(mr.wt.path or vim.uv.cwd() or "", function(info)
 		if not info or not info.session_id or not info.bot_name then
-			cli.notify("No bot found for this tree — use \\gM to pick a chat", vim.log.levels.WARN)
+			cli.notify("No bot found for this tree — run :OrcaMessage! to pick any chat", vim.log.levels.WARN)
 			return
 		end
 		vim.ui.input({ prompt = string.format("Ask %s about %s: ", info.bot_name, mr.ref_label) }, function(input)
@@ -317,9 +372,10 @@ function M.pick_mrs(opts)
 			vim.log.levels.INFO
 		)
 
-		fetch_mrs_parallel(scoped, function(mrs)
+		fetch_mrs_parallel(scoped, function(mrs, warn)
 			if #mrs == 0 then
-				cli.notify("No open MRs/PRs found in this scope", vim.log.levels.INFO)
+				local note = warn and (" (" .. warn .. ")") or ""
+				cli.notify("No open MRs/PRs found in this scope" .. note, warn and vim.log.levels.WARN or vim.log.levels.INFO)
 				return
 			end
 

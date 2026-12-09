@@ -14,14 +14,20 @@ local DEFAULT_CONFIG = {
 		open = "tab", -- "tab" (single nvim tab per worktree) | "orca_nvim" (separate nvim in Orca)
 		picker = "files", -- "files" | "explorer" | "none"
 	},
+	nvim = {
+		command = "nvim", -- matches Orca plugin setting `command`
+		tab_title = "nvim", -- matches Orca plugin setting `tabTitle`
+	},
 	comments = {
 		sign_text = "◆",
 		max_snippet_lines = 3,
 		virt_max_len = 64,
+		highlight_line = true,
 	},
 	keymaps = {
 		enabled = true,
-		prefix = "<leader>g", -- string | false (remap all bindings in one line; false disables)
+		prefix = "<leader>o", -- string | false (collision-free with LazyVim; remap in one line or set false)
+		force = false, -- never overwrite existing user/LazyVim mappings unless explicitly true
 		hub = "O",
 		worktrees = "w",
 		worktrees_all = "W",
@@ -45,61 +51,16 @@ local DEFAULT_CONFIG = {
 local M = {
 	config = vim.deepcopy(DEFAULT_CONFIG),
 	comments = comments,
+	_setup_done = false,
 }
 
 local registered_keymaps = {}
 
-local function is_nvim_terminal(term)
-	local title = type(term.title) == "string" and term.title:lower() or ""
-	if title == "nvim" or title:find("%f[%w]nvim%f[%W]") or title:find("neovim", 1, true) then
-		return true
-	end
-	return false
-end
+local order_worktrees = cli.order_worktrees
 
-local function order_worktrees(worktrees)
-	local by_id, children = cli.build_tree_index(worktrees)
-	local roots = {}
-	for _, wt in ipairs(worktrees) do
-		local pid = cli.parent_id_of(wt)
-		if not pid or not by_id[pid] then
-			table.insert(roots, wt)
-		end
-	end
-
-	local function by_activity(a, b)
-		return (a.lastActivityAt or 0) > (b.lastActivityAt or 0)
-	end
-	table.sort(roots, by_activity)
-
-	local ordered = {}
-	local seen = {}
-	local function visit(wt, depth)
-		local id = cli.wt_id(wt)
-		if id == "" or seen[id] then
-			return
-		end
-		seen[id] = true
-		table.insert(ordered, { wt = wt, depth = depth })
-		local kids = children[id]
-		if kids then
-			table.sort(kids, by_activity)
-			for _, child in ipairs(kids) do
-				visit(child, depth + 1)
-			end
-		end
-	end
-
-	for _, root in ipairs(roots) do
-		visit(root, 0)
-	end
-	for _, wt in ipairs(worktrees) do
-		visit(wt, 0)
-	end
-	return ordered
-end
-
-local function switch_or_create_nvim_terminal(selector, display_name)
+local function switch_or_create_nvim_terminal(wt, selector, display_name)
+	local tab_title = (M.config.nvim and M.config.nvim.tab_title) or "nvim"
+	local base_cmd = (M.config.nvim and M.config.nvim.command) or "nvim"
 	cli.run({ "terminal", "list", "--worktree", selector, "--json" }, function(res, list_err)
 		if list_err then
 			cli.notify("Could not list terminals for " .. display_name .. ": " .. list_err, vim.log.levels.WARN)
@@ -107,7 +68,7 @@ local function switch_or_create_nvim_terminal(selector, display_name)
 		end
 		local terminals = res and res.terminals or {}
 		for _, term in ipairs(terminals) do
-			if is_nvim_terminal(term) and term.handle then
+			if cli.is_nvim_terminal(term, tab_title) and term.handle then
 				cli.run({ "terminal", "switch", "--terminal", term.handle, "--json" }, function(_, sw_err)
 					if sw_err then
 						cli.notify("Failed to switch to nvim terminal: " .. sw_err, vim.log.levels.ERROR)
@@ -116,15 +77,18 @@ local function switch_or_create_nvim_terminal(selector, display_name)
 				return
 			end
 		end
+		local ws_id = type(wt) == "table" and cli.wt_id(wt) or selector
+		local sock = cli.socket_path_for(ws_id)
+		local launch_cmd = cli.build_nvim_launch_command(base_cmd, sock)
 		cli.run({
 			"terminal",
 			"create",
 			"--worktree",
 			selector,
 			"--title",
-			"nvim",
+			tab_title,
 			"--command",
-			"nvim",
+			launch_cmd,
 			"--focus",
 			"--json",
 		}, function(_, create_err)
@@ -138,7 +102,7 @@ end
 local function focus_or_create_nvim(wt, display_name)
 	local selector = cli.wt_selector(wt)
 	if cli.is_folder_workspace(wt) then
-		switch_or_create_nvim_terminal(selector, display_name)
+		switch_or_create_nvim_terminal(wt, selector, display_name)
 		return
 	end
 	cli.run({ "worktree", "activate", "--worktree", selector, "--json" }, function(_, act_err)
@@ -146,7 +110,7 @@ local function focus_or_create_nvim(wt, display_name)
 			cli.notify("Failed to activate worktree: " .. act_err, vim.log.levels.ERROR)
 			return
 		end
-		switch_or_create_nvim_terminal(selector, display_name)
+		switch_or_create_nvim_terminal(wt, selector, display_name)
 	end)
 end
 
@@ -712,9 +676,37 @@ function M.open_changed_files()
 	end)
 end
 
+--- Compact statusline component for lualine/statusline (returns "" when nothing is pending).
+function M.statusline()
+	local parts = {}
+	local c_count = comments.count()
+	if c_count > 0 then
+		table.insert(parts, string.format("◆ %d", c_count))
+	end
+	local ny = items.last_needs_you_count or 0
+	if ny > 0 then
+		table.insert(parts, string.format("! %d", ny))
+	end
+	if #parts == 0 then
+		return ""
+	end
+	return "Orca " .. table.concat(parts, " ")
+end
+
+local function find_existing_keymap(mode, lhs)
+	local info = vim.fn.maparg(lhs, mode, false, true)
+	if type(info) == "table" and next(info) ~= nil then
+		return info
+	end
+	return nil
+end
+
 local function clear_registered_keymaps()
 	for _, entry in ipairs(registered_keymaps) do
-		pcall(vim.keymap.del, entry.mode, entry.lhs)
+		local existing = find_existing_keymap(entry.mode, entry.lhs)
+		if existing and type(existing.desc) == "string" and vim.startswith(existing.desc, "Orca:") then
+			pcall(vim.keymap.del, entry.mode, entry.lhs)
+		end
 	end
 	registered_keymaps = {}
 end
@@ -728,19 +720,24 @@ local function register_keymaps(km)
 	if type(prefix) ~= "string" or prefix == "" then
 		return
 	end
+	local force = km.force == true
 
 	local function bind(mode, suffix, fn, desc)
 		if type(suffix) ~= "string" or suffix == "" then
 			return
 		end
 		local lhs = prefix .. suffix
-		vim.keymap.set(mode, lhs, fn, { silent = true, desc = desc })
-		if type(mode) == "table" then
-			for _, m in ipairs(mode) do
-				table.insert(registered_keymaps, { mode = m, lhs = lhs })
+		local modes = type(mode) == "table" and mode or { mode }
+		for _, m in ipairs(modes) do
+			if not force then
+				local existing = find_existing_keymap(m, lhs)
+				if existing and not (type(existing.desc) == "string" and vim.startswith(existing.desc, "Orca:")) then
+					goto continue
+				end
 			end
-		else
-			table.insert(registered_keymaps, { mode = mode, lhs = lhs })
+			vim.keymap.set(m, lhs, fn, { silent = true, desc = desc })
+			table.insert(registered_keymaps, { mode = m, lhs = lhs })
+			::continue::
 		end
 	end
 
@@ -828,6 +825,7 @@ function M.setup(opts)
 	end
 
 	M.config = vim.tbl_deep_extend("force", vim.deepcopy(DEFAULT_CONFIG), normalized)
+	M._setup_done = true
 	comments.setup(M.config.comments)
 	register_keymaps(M.config.keymaps)
 

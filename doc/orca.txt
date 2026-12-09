@@ -1,0 +1,177 @@
+*orca.txt*  Neovim integration for Orca ADE
+
+==============================================================================
+CONTENTS                                                      *orca-contents*
+
+    1. Introduction ................................. |orca-intro|
+    2. Requirements & Install ....................... |orca-install|
+    3. Configuration ................................ |orca-config|
+    4. Commands ..................................... |orca-commands|
+    5. Keymaps ...................................... |orca-keymaps|
+    6. Batched Review Annotations ................... |orca-comments|
+    7. Statusline & Healthcheck ..................... |orca-statusline|
+
+==============================================================================
+1. INTRODUCTION                                                  *orca-intro*
+
+`orca-neovim` bridges Neovim with Orca ADE:
+- One socket-backed Neovim per Orca program tree (`--listen`), with automatic
+  RPC worktree tab switching and a cross-tree Orca sidebar switcher panel.
+- Sticky-winbar `:Orca` hub with 6 views: Items, Worktrees, MRs/PRs, Live
+  Chat, Agents, and Bot (Soul/Memory/Automations/Tools).
+- Extmark-anchored batched code-review annotations across files, worktrees,
+  and `diffview.nvim` buffers.
+- Changed/touched files picker with `+N -M` stats and safe bracketed paste
+  into live Orca agent terminals.
+
+==============================================================================
+2. REQUIREMENTS & INSTALL                                      *orca-install*
+
+Requirements:
+- Neovim >= 0.10
+- Orca ADE >= 1.4.259 (`orca` CLI on `PATH`)
+- Optional: `snacks.nvim`, `diffview.nvim`, `lazygit`, `gh`, `glab`
+
+Install with `lazy.nvim`: >lua
+    {
+      "AnhVanGiang/orca-neovim",
+      name = "orca.nvim",
+      event = "VeryLazy",
+      opts = {
+        prefix = "<leader>o", -- or false to manage keys yourself
+      },
+    }
+<
+
+==============================================================================
+3. CONFIGURATION                                                *orca-config*
+
+Default options passed to `require("orca").setup(opts)`: >lua
+    {
+      hub = {
+        layout = "tab", -- "tab" | "float"
+      },
+      worktrees = {
+        open = "tab",     -- "tab" | "orca_nvim"
+        picker = "files", -- "files" | "explorer" | "none"
+      },
+      nvim = {
+        command = "nvim",
+        tab_title = "nvim",
+      },
+      comments = {
+        sign_text = "◆",
+        max_snippet_lines = 3,
+        virt_max_len = 64,
+        highlight_line = true,
+      },
+      keymaps = {
+        enabled = true,
+        prefix = "<leader>o",
+        force = false, -- never overwrites existing user mappings unless true
+      },
+    }
+<
+
+Top-level `opts.prefix` is a shorthand for `opts.keymaps.prefix`.
+
+==============================================================================
+4. COMMANDS                                                   *orca-commands*
+
+`:Orca [tab]`                                                         *:Orca*
+    Open or focus the sticky-winbar hub. Optional `[tab]`: `items`,
+    `worktrees`, `mrs`, `chat`, `agents`, `bot`, `files`, `comments`,
+    `message`, `open`, `diff`.
+
+`:OrcaWorktrees[!]` / `:OrcaWorktreesAll[!]`                 *:OrcaWorktrees*
+    Pick a workspace in the current tree or across all trees (`!` includes
+    archived workspaces).
+
+`:OrcaItems[!]` / `:OrcaItem {number}`                           *:OrcaItems*
+    Pick bot items sorted with `needs-you` first (`!` shows all bots), or
+    open one item by number.
+
+`:OrcaMRs[!]`                                                      *:OrcaMRs*
+    List open GitHub PRs (`gh`) or GitLab MRs (`glab`) detected from git
+    `origin` remote URL (`!` checks all worktrees).
+
+`:OrcaFiles[!]`                                                  *:OrcaFiles*
+    Pick changed/touched files with `+N -M` stats (`!` scans whole tree).
+
+`:OrcaMessage[!]` / `:OrcaRead[!]`                             *:OrcaMessage*
+    Send file/selection to the tree bot or open the live-polling chat float
+    (`!` lets you pick any chat).
+
+`:OrcaRef` / `:OrcaPaste[!]`                                       *:OrcaRef*
+    Drop `path:line` reference or safely paste context into a live Orca
+    agent terminal (`!` submits with Enter).
+
+==============================================================================
+5. KEYMAPS                                                     *orca-keymaps*
+
+Under `prefix` (default `<leader>o`; existing user maps are preserved unless
+`keymaps.force = true`):
+
+    `<prefix>O`     Open `:Orca` hub
+    `<prefix>w/W`   Worktrees picker (tree / all)
+    `<prefix>a`     Active agents picker
+    `<prefix>i`     Bot items picker
+    `<prefix>m/M`   Message bot (n/v) / pick any chat
+    `<prefix>r`     Read bot chat in float
+    `<prefix>p`     Open MRs/PRs picker
+    `<prefix>c`     Changed/touched files picker
+    `<prefix>n`     Add review comment on line or visual range (n/v)
+    `<prefix>N`     List/jump/edit/delete queued review comments
+    `<prefix>s`     Send batched review comments
+    `<prefix>y/Y`   Drop file:line ref / paste context to terminal (n/v)
+    `<prefix>o/D`   Open file / diff in Orca GUI
+
+Inside `:Orca` hub:
+    `1`-`6` / `<Tab>`   Switch tabs
+    `<CR>`              Primary action for selected row
+    `O`                 Focus item/worktree in Orca GUI
+    `/`                 Open full `Snacks.picker`
+    `A`                 Toggle scope (tree/bot <-> all)
+    `R`                 Refresh view
+    `g?`                Open help float
+    `q`                 Close hub
+
+==============================================================================
+6. BATCHED REVIEW ANNOTATIONS                                 *orca-comments*
+
+`:[range]OrcaComment [text]`                                   *:OrcaComment*
+    Anchor a review comment to the current line or visual range with an
+    extmark gutter sign, subtle line tint, and EOL virtual text preview.
+    Works in normal buffers and `DiffviewOpen` (preserving old-side diff
+    snippets and revision labels).
+
+`:OrcaComments`                                               *:OrcaComments*
+    Open the queued comments picker (`<CR>` jump, `<C-e>` edit, `<C-x>`
+    delete, `<C-s>` send).
+
+`:OrcaCommentsSend [bot|paste|submit|clipboard]`           *:OrcaCommentsSend*
+    Send the grouped repo/branch markdown batch (with `file:L1-L2` + 3-line
+    snippets) to Bot Home chat or a terminal agent. Only the comments in
+    the delivered batch are removed on success.
+
+`:OrcaCommentsClear`                                     *:OrcaCommentsClear*
+    Clear all queued review comments and extmarks.
+
+==============================================================================
+7. STATUSLINE & HEALTHCHECK                                 *orca-statusline*
+
+Statusline helper for `lualine.nvim`: >lua
+    require("lualine").setup({
+      sections = {
+        lualine_x = {
+          { function() return require("orca").statusline() end },
+        },
+      },
+    })
+<
+
+Run `:checkhealth orca` to verify Neovim version, `orca` CLI, RPC socket
+status, and optional integrations (`snacks.nvim`, `diffview.nvim`, `lazygit`,
+`gh`, `glab`).                                                  *orca-health*
+
+vim:tw=78:ts=8:ft=help:norl:

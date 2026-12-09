@@ -8,7 +8,12 @@ vim.opt.rtp:prepend(repo_root)
 local cli = require("orca.cli")
 local chat = require("orca.chat")
 local bot = require("orca.bot")
+local mrs = require("orca.mrs")
+local files = require("orca.files")
+local items_mod = require("orca.items")
+local hub = require("orca.hub")
 local comments = require("orca.comments")
+local health = require("orca.health")
 local orca = require("orca")
 
 local passed = 0
@@ -135,9 +140,126 @@ test("cli.get_family_subtree walks up to root and collects full subtree safely",
 	ok(ids["folder:bot"] and ids["wt-1"] and ids["wt-2"] and not ids["other"], "expected exact family members")
 end)
 
+test("cli.is_nvim_terminal uses exact match and socket helpers build deterministic --listen cmd", function()
+	eq(cli.is_nvim_terminal({ title = "nvim" }), true)
+	eq(cli.is_nvim_terminal({ title = "Neovim" }), true)
+	eq(cli.is_nvim_terminal({ title = "orca-neovim review" }), false)
+	eq(cli.is_nvim_terminal({ title = "Fix nvim-tree config" }), false)
+
+	local sock = cli.socket_path_for("ws-demo")
+	contains(sock, "orca-nvim-")
+	local cmd = cli.build_nvim_launch_command("nvim", sock)
+	contains(cmd, "--listen")
+	eq(cli.build_nvim_launch_command("nvim --listen /tmp/x", sock), "nvim --listen /tmp/x")
+end)
+
 -- ============================================================================
--- 2. orca.chat & orca.bot
+-- 2. orca.chat, orca.bot, orca.mrs, orca.files
 -- ============================================================================
+
+test("chat.sanitize_terminal_text strips control bytes, bracketed-pastes multiline, and never auto-picks shells", function()
+	eq(chat.sanitize_terminal_text("a\27[31mb\7c\nd\te"), "a[31mbc\nd\te")
+	eq(chat.wrap_bracketed_paste("l1\nl2"), "\27[200~l1\nl2\27[201~")
+
+	local orig_run = cli.run
+	local captured_args = nil
+	cli.run = function(args, cb)
+		captured_args = args
+		cb({ ok = true }, nil)
+	end
+
+	chat.send_to_terminal("term-1", "Claude", "line1\n--line2", false)
+	local text_arg = nil
+	for _, a in ipairs(captured_args) do
+		if vim.startswith(a, "--text=") then
+			text_arg = a:sub(8)
+		end
+	end
+	ok(text_arg ~= nil, "expected --text= argument")
+	contains(text_arg, "\27[200~")
+	contains(text_arg, "--line2")
+	contains(text_arg, "\27[201~")
+
+	cli.run = orig_run
+
+	-- Plain shell alone must NOT auto-pick (must prompt vim.ui.select)
+	local orig_select = vim.ui.select
+	local prompted = false
+	vim.ui.select = function()
+		prompted = true
+	end
+	local picked = false
+	chat.pick_terminal_target({ { handle = "h1", title = "zsh" } }, "Pick", function()
+		picked = true
+	end)
+	eq(picked, false)
+	eq(prompted, true)
+
+	-- Single recognized agent terminal DOES auto-pick
+	prompted = false
+	chat.pick_terminal_target({ { handle = "h2", title = "Claude", agentIdentity = "claude" } }, "Pick", function()
+		picked = true
+	end)
+	eq(picked, true)
+	eq(prompted, false)
+	vim.ui.select = orig_select
+end)
+
+test("chat.open_reader never reopens float after close while read or wait is in flight", function()
+	local orig_run = cli.run
+	local orig_open_float = cli.open_float
+	local read_cbs = {}
+	local float_opens = 0
+	local last_buf = nil
+
+	cli.run = function(args, cb)
+		if args[1] == "agent" and args[2] == "read" then
+			table.insert(read_cbs, cb)
+		end
+		return { kill = function() end }
+	end
+	cli.open_float = function(opts)
+		float_opens = float_opens + 1
+		local b, w, c = orig_open_float(opts)
+		last_buf = b
+		return b, w, c
+	end
+
+	chat.open_reader("sess-1", "Bot")
+	eq(#read_cbs, 1)
+	-- Deliver first read -> opens float
+	read_cbs[1]({ state = "idle", entries = { { kind = "message", role = "assistant", text = "hi" } } }, nil)
+	eq(float_opens, 1)
+
+	-- Trigger manual refresh, then close buffer BEFORE the refresh returns
+	vim.api.nvim_feedkeys("R", "x", false)
+	eq(#read_cbs, 2)
+	vim.api.nvim_buf_delete(last_buf, { force = true })
+
+	-- Stale in-flight read completes -> must NOT reopen float
+	read_cbs[2]({ state = "idle", entries = { { kind = "message", role = "assistant", text = "late" } } }, nil)
+	eq(float_opens, 1)
+
+	cli.run = orig_run
+	cli.open_float = orig_open_float
+end)
+
+test("mrs.detect_forge_from_url detects GitHub and GitLab from origin remote URL", function()
+	eq(mrs.detect_forge_from_url("git@github.com:AnhVanGiang/orca-neovim.git", nil), "github")
+	eq(mrs.detect_forge_from_url("https://github.com/AnhVanGiang/orca-neovim.git", nil), "github")
+	eq(mrs.detect_forge_from_url("git@gitlab.company.co:team/service.git", nil), "gitlab")
+	eq(mrs.detect_forge_from_url("", "github:owner/repo"), "github")
+	eq(mrs.detect_forge_from_url("", nil), "gitlab")
+end)
+
+test("files.parse_porcelain_z handles spaces, untracked files, renames, and skips deletions", function()
+	local raw = "?? new file.lua\0M  src/a.lua\0R  new name.lua\0old name.lua\0 D removed.lua\0"
+	local map = files.parse_porcelain_z(raw)
+	ok(map["new file.lua"] ~= nil and map["new file.lua"].is_new == true)
+	ok(map["src/a.lua"] ~= nil and map["src/a.lua"].dirty == true)
+	ok(map["new name.lua"] ~= nil and map["old name.lua"] == nil)
+	eq(map["removed.lua"], nil)
+end)
 
 test("chat.format_chat_entries formats messages and groups tool calls", function()
 	local lines = chat.format_chat_entries({
@@ -195,7 +317,19 @@ test("comments.resolve_buffer_path handles normal buffers and diffview:// URIs (
 	vim.api.nvim_buf_set_name(buf3, "diffview://" .. dir .. "/.git/worktrees/feat-a/:0:/src/index.ts")
 	local r3 = comments.resolve_buffer_path(buf3)
 	eq(r3.is_diffview, true)
+	eq(r3.diff_side, "old")
+	eq(r3.diff_rev, ":0:")
 	eq(r3.file, cli.normalize_path(wt_dir .. "/src/index.ts"))
+
+	-- M1: Old-side diffview comment retains old buffer's snippet even if working file differs
+	comments.clear()
+	vim.api.nvim_buf_set_lines(buf2, 0, -1, false, { "-- old line 1", "local risky = compute()" })
+	vim.fn.writefile({ "-- new1", "-- new2", "-- new3" }, dir .. "/lua/app.lua")
+	local old_c = comments.add({ bufnr = buf2, start_line = 2, end_line = 2, text = "Old side note" })
+	local batch_old = comments.format_batch({ old_c })
+	contains(batch_old, "local risky = compute()")
+	contains(batch_old, "diff a1b2c3d")
+	comments.clear()
 
 	for _, b in ipairs({ buf1, buf2, buf3 }) do
 		vim.api.nvim_buf_delete(b, { force = true })
@@ -367,7 +501,7 @@ test("comments.send clears queue only on success and preserves queue on failure"
 	local recorded_submit = nil
 	local recorded_text = nil
 	chat.list_agent_terminals = function(_, cb)
-		cb({ { handle = "term-1", title = "Claude Code" } })
+		cb({ { handle = "term-1", title = "Claude Code", agentIdentity = "claude" } })
 	end
 	chat.send_to_terminal = function(handle, _, text, submit, cb)
 		eq(handle, "term-1")
@@ -386,6 +520,20 @@ test("comments.send clears queue only on success and preserves queue on failure"
 	eq(recorded_submit, true)
 	contains(recorded_text, "Submit me")
 	eq(comments.count(), 0)
+
+	-- M9: A comment added while send is in flight is NOT cleared when the earlier batch succeeds
+	comments.add({ bufnr = bufnr, start_line = 1, end_line = 1, text = "First batch" })
+	local pending_cb = nil
+	chat.send_to_session = function(_, _, _, cb)
+		pending_cb = cb
+	end
+	comments.send({ target = "bot" })
+	comments.add({ bufnr = bufnr, start_line = 2, end_line = 2, text = "Added during send" })
+	eq(comments.count(), 2)
+	pending_cb(true, "req-2")
+	eq(comments.count(), 1)
+	eq(comments.get_all()[1].text, "Added during send")
+	comments.clear()
 
 	-- Restore stubs
 	cli.resolve_current_bot = orig_resolve
@@ -414,13 +562,17 @@ end
 test("orca.setup supports single-line prefix remap, re-setup cleanup, and disabling keymaps", function()
 	vim.g.mapleader = "\\"
 
+	-- Non-overwriting protection: existing user keymap is preserved unless force = true
+	vim.keymap.set("n", "<leader>oO", function() end, { desc = "User custom map" })
 	orca.setup({ prefix = "<leader>o" })
-	ok(has_keymap("n", "<leader>oO"), "expected hub keymap with custom prefix")
-	ok(has_keymap("n", "<leader>on"), "expected normal comment add keymap")
-	ok(has_keymap("v", "<leader>on"), "expected visual comment add keymap")
-	ok(has_keymap("n", "<leader>oN"), "expected comment list keymap")
-	ok(has_keymap("n", "<leader>os"), "expected comment send keymap")
-	ok(not has_keymap("n", "<leader>gO"), "default prefix should not be mapped when overridden")
+	local info = vim.fn.maparg("<leader>oO", "n", false, true)
+	eq(info.desc, "User custom map")
+	-- Other non-colliding keys still register
+	ok(has_keymap("n", "<leader>on"), "expected non-colliding comment add keymap")
+
+	-- With force = true, Orca overrides it
+	orca.setup({ keymaps = { prefix = "<leader>o", force = true } })
+	ok(vim.startswith(vim.fn.maparg("<leader>oO", "n", false, true).desc, "Orca:"))
 
 	-- Re-running setup with another prefix cleans up old mappings
 	orca.setup({ keymaps = { prefix = "<leader>k" } })
@@ -436,6 +588,65 @@ test("orca.setup supports single-line prefix remap, re-setup cleanup, and disabl
 	for _, cmd_name in ipairs({ "Orca", "OrcaComment", "OrcaComments", "OrcaCommentsSend", "OrcaCommentsClear" }) do
 		ok(cmds[cmd_name] ~= nil, "expected command :" .. cmd_name)
 	end
+end)
+
+test("orca.statusline reports queued comments and needs-you count cleanly", function()
+	comments.clear()
+	items_mod.last_needs_you_count = 0
+	eq(orca.statusline(), "")
+
+	local dir = make_tmp_dir("statusline")
+	local file = dir .. "/f.lua"
+	vim.fn.writefile({ "return 1" }, file)
+	vim.cmd.edit(vim.fn.fnameescape(file))
+	local b = vim.api.nvim_get_current_buf()
+	comments.add({ bufnr = b, start_line = 1, end_line = 1, text = "Note" })
+	eq(orca.statusline(), "Orca ◆ 1")
+
+	items_mod.last_needs_you_count = 2
+	eq(orca.statusline(), "Orca ◆ 1 ! 2")
+
+	comments.clear()
+	items_mod.last_needs_you_count = 0
+	vim.api.nvim_buf_delete(b, { force = true })
+end)
+
+test("hub renders errors cleanly on CLI failure and avoids g vs g? conflict", function()
+	local orig_list = cli.list_workspaces
+	cli.list_workspaces = function(cb)
+		cb(nil, "orca daemon unavailable")
+	end
+
+	hub.open({ tab = "items", layout = "tab" })
+	local hbuf = vim.api.nvim_get_current_buf()
+	local text = table.concat(vim.api.nvim_buf_get_lines(hbuf, 0, -1, false), "\n")
+	contains(text, "Error loading items: orca daemon unavailable")
+	eq(vim.bo[hbuf].filetype, "orca")
+
+	-- Buffer must NOT bind single `g` (so `g?` and `gg` work without conflict)
+	local g_map = vim.fn.maparg("g", "n", false, true)
+	eq(g_map.buffer, nil)
+	local o_map = vim.fn.maparg("O", "n", false, true)
+	eq(o_map.buffer, 1)
+
+	vim.api.nvim_feedkeys("q", "x", false)
+	cli.list_workspaces = orig_list
+end)
+
+test("health.check runs without error", function()
+	local calls = {}
+	local orig_health = vim.health
+	vim.health = {
+		start = function(m) table.insert(calls, "start:" .. m) end,
+		ok = function(m) table.insert(calls, "ok:" .. m) end,
+		info = function(m) table.insert(calls, "info:" .. m) end,
+		warn = function(m) table.insert(calls, "warn:" .. m) end,
+		error = function(m) table.insert(calls, "error:" .. m) end,
+	}
+	health.check()
+	vim.health = orig_health
+	ok(#calls >= 4, "expected health check to report multiple checks")
+	eq(calls[1], "start:orca-neovim")
 end)
 
 test("orca.open_path opens directory in tab and file at line/col", function()

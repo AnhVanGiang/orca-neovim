@@ -29,17 +29,31 @@ function M.strip_nil(val)
 	return val
 end
 
-function M.run(args, cb)
+function M.run(args, cb, opts)
+	opts = opts or {}
 	local bin = M.orca_bin()
 	if not bin then
-		M.notify("orca CLI not found on PATH or in /Applications/Orca.app", vim.log.levels.ERROR)
-		return
+		local err = "orca CLI not found on PATH or in /Applications/Orca.app"
+		M.notify(err, vim.log.levels.ERROR)
+		if cb then
+			vim.schedule(function()
+				cb(nil, err)
+			end)
+		end
+		return nil
 	end
 	local cmd = vim.list_extend({ bin }, args)
-	vim.system(cmd, { text = true }, function(res)
+	local timeout = opts.timeout or 15000
+	return vim.system(cmd, { text = true, timeout = timeout }, function(res)
 		vim.schedule(function()
+			if not cb then
+				return
+			end
 			if res.code ~= 0 then
 				local err = vim.trim((res.stderr or "") ~= "" and res.stderr or (res.stdout or ""))
+				if res.signal == 15 or res.code == 124 then
+					err = err ~= "" and err or "orca command timed out"
+				end
 				cb(nil, err ~= "" and err or ("orca exited with code " .. res.code))
 				return
 			end
@@ -57,6 +71,73 @@ function M.run(args, cb)
 			cb(decoded.result or decoded, nil)
 		end)
 	end)
+end
+
+--- Exact terminal title match — never matches agent tabs like "orca-neovim review".
+function M.is_nvim_terminal(term, tab_title)
+	if type(term) ~= "table" or type(term.title) ~= "string" then
+		return false
+	end
+	local clean = vim.trim(term.title):lower()
+	local target = vim.trim(type(tab_title) == "string" and tab_title ~= "" and tab_title or "nvim"):lower()
+	return clean == target or clean == "nvim" or clean == "neovim"
+end
+
+function M.socket_path_for(workspace_id)
+	local digest = vim.fn.sha256(tostring(workspace_id or "")):sub(1, 12)
+	local base = (type(vim.env.XDG_RUNTIME_DIR) == "string" and vim.env.XDG_RUNTIME_DIR ~= "" and vim.uv.fs_stat(vim.env.XDG_RUNTIME_DIR))
+			and vim.env.XDG_RUNTIME_DIR
+		or vim.uv.os_tmpdir()
+	return base:gsub("/+$", "") .. "/orca-nvim-" .. digest .. ".sock"
+end
+
+function M.build_nvim_launch_command(base_cmd, socket_path)
+	local cmd = (type(base_cmd) == "string" and vim.trim(base_cmd) ~= "") and vim.trim(base_cmd) or "nvim"
+	if cmd:find("--listen", 1, true) then
+		return cmd
+	end
+	local escaped = socket_path:gsub("'", "'\\''")
+	return cmd .. " --listen '" .. escaped .. "'"
+end
+
+function M.order_worktrees(worktrees)
+	local by_id, children = M.build_tree_index(worktrees)
+	local roots = {}
+	for _, wt in ipairs(worktrees) do
+		local pid = M.parent_id_of(wt)
+		if not pid or not by_id[pid] then
+			table.insert(roots, wt)
+		end
+	end
+	local function by_activity(a, b)
+		return (a.lastActivityAt or 0) > (b.lastActivityAt or 0)
+	end
+	table.sort(roots, by_activity)
+
+	local ordered = {}
+	local seen = {}
+	local function visit(wt, depth)
+		local id = M.wt_id(wt)
+		if id == "" or seen[id] then
+			return
+		end
+		seen[id] = true
+		table.insert(ordered, { wt = wt, depth = depth })
+		local kids = children[id]
+		if kids then
+			table.sort(kids, by_activity)
+			for _, child in ipairs(kids) do
+				visit(child, depth + 1)
+			end
+		end
+	end
+	for _, root in ipairs(roots) do
+		visit(root, 0)
+	end
+	for _, wt in ipairs(worktrees) do
+		visit(wt, 0)
+	end
+	return ordered
 end
 
 function M.short_branch(branch)

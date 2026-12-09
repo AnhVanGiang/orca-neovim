@@ -1,8 +1,8 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, unlinkSync } from 'node:fs'
+import { accessSync, constants, existsSync, unlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { NvimSessionItem, NvimSessionsSnapshot } from './protocol'
 
@@ -11,6 +11,7 @@ const STATUS_BAR_ID = 'nvim'
 const PANEL_ID = 'switcher'
 const ORCA_BIN_FALLBACK = '/Applications/Orca.app/Contents/Resources/bin/orca'
 const NVIM_BIN_FALLBACK = '/opt/homebrew/bin/nvim'
+const SHORTCUT_HINT = process.platform === 'darwin' ? 'Cmd+Opt+V' : 'Ctrl+Alt+V'
 
 type TerminalEntry = { id: string; title?: string }
 type WorkspaceContext = {
@@ -43,9 +44,16 @@ type TreeResolution = {
   targetPath: string | null
 }
 
+export type RpcOpenResult = {
+  ok: boolean
+  output?: string
+  error?: string
+}
+
 export type RuntimeDeps = {
   resolveTree: (workspaceId: string) => Promise<TreeResolution>
   rpcOpenPath: (socketPath: string, targetPath: string) => Promise<boolean>
+  rpcHasModifiedBuffers: (socketPath: string) => Promise<boolean>
   cleanupStaleSocket: (socketPath: string) => void
   socketExists: (socketPath: string) => boolean
   openPanel: (panelId: string) => Promise<boolean>
@@ -60,12 +68,12 @@ function normalizeMap(raw: unknown): TerminalMap {
   return out
 }
 
-function matchesNvimTitle(title: string | undefined, tabTitle: string): boolean {
+/** Exact title match only — never substring-match agent tabs like "orca-neovim review". */
+function matchesExactNvimTitle(title: string | undefined, tabTitle: string): boolean {
   if (!title) return false
   const clean = title.trim().toLowerCase()
   const target = tabTitle.trim().toLowerCase()
-  if (target.length > 0 && clean === target) return true
-  return /\b(nvim|neovim)\b/i.test(clean)
+  return target.length > 0 && clean === target
 }
 
 export function findNvimTerminal(
@@ -77,18 +85,35 @@ export function findNvimTerminal(
     const byId = terminals.find((t) => t.id === rememberedId)
     if (byId) return byId
   }
-  return terminals.find((t) => matchesNvimTitle(t.title, tabTitle)) ?? null
+  return terminals.find((t) => matchesExactNvimTitle(t.title, tabTitle)) ?? null
+}
+
+export function socketDir(): string {
+  const xdg = process.env.XDG_RUNTIME_DIR
+  if (typeof xdg === 'string' && xdg.length > 0 && existsSync(xdg)) {
+    return xdg
+  }
+  return tmpdir()
 }
 
 export function socketPathFor(workspaceId: string): string {
   const digest = createHash('sha256').update(workspaceId).digest('hex').slice(0, 12)
-  return join(tmpdir(), `orca-nvim-${digest}.sock`)
+  return join(socketDir(), `orca-nvim-${digest}.sock`)
 }
 
 export function buildLaunchCommand(baseCommand: string, socketPath: string): string {
   if (baseCommand.includes('--listen')) return baseCommand
   const escaped = socketPath.replace(/'/g, "'\\''")
   return `${baseCommand} --listen '${escaped}'`
+}
+
+/**
+ * Quote a value as a Vimscript single-quoted literal (`'...'`).
+ * In Vimscript, single-quoted strings have no backslash escapes and no expression
+ * evaluation: the only special sequence is `''` for a literal single quote.
+ */
+export function vimSingleQuote(value: string): string {
+  return `'${value.replace(/'/g, "''")}'`
 }
 
 function parentIdOf(wt: PsWorkspace): string | null {
@@ -140,13 +165,57 @@ function execFileAsync(bin: string, args: readonly string[], timeoutMs: number):
   })
 }
 
-function resolveBin(name: string, fallback: string): string {
-  if (existsSync(fallback)) return fallback
+function isExecutable(filePath: string): boolean {
+  try {
+    accessSync(filePath, constants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Prefer executables on PATH first (Linux/macOS/Nix/Homebrew), falling back to default macOS paths. */
+export function resolveBin(name: string, fallback: string): string {
+  const pathEnv = process.env.PATH || ''
+  for (const dir of pathEnv.split(delimiter)) {
+    if (!dir) continue
+    const candidate = join(dir, name)
+    if (isExecutable(candidate)) return candidate
+  }
+  if (fallback && existsSync(fallback)) return fallback
   return name
 }
 
-function luaQuote(value: string): string {
-  return `'${value.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`
+export async function rpcOpenPathReal(socketPath: string, targetPath: string): Promise<boolean> {
+  if (!existsSync(socketPath)) return false
+  const nvimBin = resolveBin('nvim', NVIM_BIN_FALLBACK)
+  const expr = `luaeval('require("orca").open_path(_A)', ${vimSingleQuote(targetPath)})`
+  try {
+    const out = await execFileAsync(nvimBin, ['--server', socketPath, '--remote-expr', expr], 2500)
+    return out.trim() === 'ok'
+  } catch {
+    // If nvim is mid-prompt or insert mode, escape to normal mode and retry once.
+    try {
+      await execFileAsync(nvimBin, ['--server', socketPath, '--remote-send', '<C-\\><C-n>'], 1500)
+      const out = await execFileAsync(nvimBin, ['--server', socketPath, '--remote-expr', expr], 2500)
+      return out.trim() === 'ok'
+    } catch {
+      return false
+    }
+  }
+}
+
+export async function rpcHasModifiedBuffersReal(socketPath: string): Promise<boolean> {
+  if (!existsSync(socketPath)) return false
+  const nvimBin = resolveBin('nvim', NVIM_BIN_FALLBACK)
+  const expr = 'len(filter(getbufinfo({"bufmodified": 1}), "v:val.listed"))'
+  try {
+    const out = await execFileAsync(nvimBin, ['--server', socketPath, '--remote-expr', expr], 1500)
+    const count = Number.parseInt(out.trim(), 10)
+    return Number.isFinite(count) && count > 0
+  } catch {
+    return false
+  }
 }
 
 const defaultDeps: RuntimeDeps = {
@@ -163,24 +232,8 @@ const defaultDeps: RuntimeDeps = {
     }
   },
 
-  async rpcOpenPath(socketPath: string, targetPath: string): Promise<boolean> {
-    if (!existsSync(socketPath)) return false
-    const nvimBin = resolveBin('nvim', NVIM_BIN_FALLBACK)
-    const expr = `luaeval('require("orca").open_path(_A)', ${luaQuote(targetPath)})`
-    try {
-      await execFileAsync(nvimBin, ['--server', socketPath, '--remote-expr', expr], 2500)
-      return true
-    } catch {
-      // If nvim is mid-prompt or insert mode, escape to normal mode and retry once (herdr-nvim pattern).
-      try {
-        await execFileAsync(nvimBin, ['--server', socketPath, '--remote-send', '<C-\\><C-n>'], 1500)
-        await execFileAsync(nvimBin, ['--server', socketPath, '--remote-expr', expr], 2500)
-        return true
-      } catch {
-        return false
-      }
-    }
-  },
+  rpcOpenPath: rpcOpenPathReal,
+  rpcHasModifiedBuffers: rpcHasModifiedBuffersReal,
 
   cleanupStaleSocket(socketPath: string): void {
     try {
@@ -221,7 +274,19 @@ const defaultDeps: RuntimeDeps = {
 export function createWorker(deps: RuntimeDeps = defaultDeps) {
   return function activate(orca: OrcaWorkerApi): void {
     const autoOpening = new Set<string>()
+    const lastOriginByHost = new Map<string, { workspaceId: string; terminalId: string; title?: string }>()
+    let storageQueue: Promise<unknown> = Promise.resolve()
     let panelSeen = false
+    let lastCycledWorkspaceId: string | null = null
+
+    function serializeStorage<T>(fn: () => Promise<T>): Promise<T> {
+      const next = storageQueue.then(fn, fn)
+      storageQueue = next.then(
+        () => undefined,
+        () => undefined
+      )
+      return next
+    }
 
     async function readConfig(): Promise<PluginConfig> {
       const [rawCommand, rawTitle, rawSinglePerTree, rawAutoOpen] = await Promise.all([
@@ -242,18 +307,22 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
       return normalizeMap(raw)
     }
 
-    async function saveTerminalId(workspaceId: string, terminalId: string): Promise<void> {
-      const map = await readMap()
-      if (map[workspaceId] === terminalId) return
-      await orca.storage.set(STORAGE_KEY, { ...map, [workspaceId]: terminalId })
+    function saveTerminalId(workspaceId: string, terminalId: string): Promise<void> {
+      return serializeStorage(async () => {
+        const map = await readMap()
+        if (map[workspaceId] === terminalId) return
+        await orca.storage.set(STORAGE_KEY, { ...map, [workspaceId]: terminalId })
+      })
     }
 
-    async function clearTerminalId(workspaceId: string): Promise<void> {
-      const map = await readMap()
-      if (!(workspaceId in map)) return
-      const next = { ...map }
-      delete next[workspaceId]
-      await orca.storage.set(STORAGE_KEY, next)
+    function clearTerminalId(workspaceId: string): Promise<void> {
+      return serializeStorage(async () => {
+        const map = await readMap()
+        if (!(workspaceId in map)) return
+        const next = { ...map }
+        delete next[workspaceId]
+        await orca.storage.set(STORAGE_KEY, next)
+      })
     }
 
     async function syncStatusBar(context: WorkspaceContext, hasNvim: boolean, tabTitle: string): Promise<void> {
@@ -268,8 +337,8 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
         icon: 'code',
         tone: hasNvim ? 'accent' : 'neutral',
         tooltip: hasNvim
-          ? `Focus ${tabTitle} in ${label} (Cmd+Opt+V)`
-          : `Open ${tabTitle} in ${label} (Cmd+Opt+V)`,
+          ? `Focus ${tabTitle} in ${label} (${SHORTCUT_HINT})`
+          : `Open ${tabTitle} in ${label} (${SHORTCUT_HINT})`,
         visible: true
       })
     }
@@ -289,14 +358,16 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
       }
     }
 
-    async function waitAndRpcOpen(socketPath: string, targetPath: string): Promise<void> {
+    async function waitAndRpcOpen(socketPath: string, targetPath: string): Promise<boolean> {
       for (let attempt = 0; attempt < 12; attempt++) {
         if (deps.socketExists(socketPath)) {
           const ok = await deps.rpcOpenPath(socketPath, targetPath)
-          if (ok) return
+          if (ok) return true
         }
         await new Promise((r) => setTimeout(r, 300))
       }
+      orca.log(`RPC open_path timed out for ${targetPath} on ${socketPath}`)
+      return false
     }
 
     async function ensureNvimTerminal(
@@ -400,6 +471,18 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
       const hostId = resolved.rootId
       const terminals = await getWorkspaceTerminals(hostId, context)
 
+      // Remember the origin child workspace's non-nvim terminal so focusOther can jump back.
+      if (hostId !== targetWorkspaceId && context?.workspaceId === targetWorkspaceId) {
+        const originTerm = context.terminals.find((t) => !matchesExactNvimTitle(t.title, config.tabTitle))
+        if (originTerm) {
+          lastOriginByHost.set(hostId, {
+            workspaceId: targetWorkspaceId,
+            terminalId: originTerm.id,
+            title: originTerm.title
+          })
+        }
+      }
+
       const { terminalId, created, socketPath } = await ensureNvimTerminal(hostId, terminals, config)
       await orca.host.call('terminal.focus', { terminalId })
       if (context && context.workspaceId === targetWorkspaceId) {
@@ -410,7 +493,11 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
         if (created) {
           void waitAndRpcOpen(socketPath, resolved.targetPath)
         } else {
-          void deps.rpcOpenPath(socketPath, resolved.targetPath)
+          const ok = await deps.rpcOpenPath(socketPath, resolved.targetPath)
+          if (!ok) {
+            orca.log(`RPC open_path failed for ${resolved.targetPath} on ${socketPath}`)
+            return `Focused ${config.tabTitle} (RPC tab switch failed; check :checkhealth orca)`
+          }
         }
       }
 
@@ -430,12 +517,20 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
 
       const map = await readMap()
       const existing = findNvimTerminal(terminals, map[hostId], config.tabTitle)
+      const socketPath = socketPathFor(hostId)
+
+      if (existing && deps.socketExists(socketPath)) {
+        const hasUnsaved = await deps.rpcHasModifiedBuffers(socketPath)
+        if (hasUnsaved) {
+          return `${config.tabTitle} has unsaved buffers — save before restarting`
+        }
+      }
+
       if (existing) {
         await orca.host.call('terminal.close', { terminalId: existing.id })
       }
       await clearTerminalId(hostId)
 
-      const socketPath = socketPathFor(hostId)
       deps.cleanupStaleSocket(socketPath)
       const created = await orca.host.call('terminal.create', {
         workspaceId: hostId,
@@ -472,7 +567,7 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
       const context = await orca.host.call('workspace.readContext').catch(() => null)
       const message = await restartForWorkspace(input.workspaceId, context, config)
       await broadcastSessions(config)
-      return { ok: true, message }
+      return { ok: !message.includes('unsaved buffers'), message }
     })
 
     // Commands
@@ -492,7 +587,26 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
 
       const config = await readConfig()
       const map = await readMap()
-      const nvimTerm = findNvimTerminal(context.terminals, map[context.workspaceId], config.tabTitle)
+      const wsId = context.workspaceId
+
+      // If we jumped here from a child worktree via singlePerTree, jump back to that child's terminal.
+      const origin = lastOriginByHost.get(wsId)
+      if (origin && origin.workspaceId !== wsId) {
+        try {
+          const originTerms = await getWorkspaceTerminals(origin.workspaceId, context)
+          const stillAlive = originTerms.find((t) => t.id === origin.terminalId)
+          if (stillAlive) {
+            lastOriginByHost.delete(wsId)
+            await orca.host.call('terminal.focus', { terminalId: stillAlive.id })
+            return `Focused ${stillAlive.title || origin.title || 'terminal'}`
+          }
+        } catch {
+          // Fall through to local workspace terminal
+        }
+        lastOriginByHost.delete(wsId)
+      }
+
+      const nvimTerm = findNvimTerminal(context.terminals, map[wsId], config.tabTitle)
       const other = context.terminals.find((t) => t.id !== nvimTerm?.id)
       if (!other) return 'No other terminal in this workspace'
 
@@ -518,10 +632,22 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
     orca.commands.register('focusNextTree', async () => {
       const config = await readConfig()
       const snapshot = await collectNvimSessions(config)
-      const running = snapshot.sessions.filter((s) => s.running && s.terminalId)
+      // Deterministic ring order by workspaceId so cycling visits every running tree.
+      const running = snapshot.sessions
+        .filter((s) => s.running && s.terminalId)
+        .sort((a, b) => a.workspaceId.localeCompare(b.workspaceId))
       if (running.length === 0) return 'No running Neovim instances across workspaces'
-      const next = running.find((s) => !s.isCurrent) ?? running[0]
+
+      const currentIdx = running.findIndex((s) => s.isCurrent)
+      const anchorIdx =
+        currentIdx >= 0
+          ? currentIdx
+          : lastCycledWorkspaceId
+            ? running.findIndex((s) => s.workspaceId === lastCycledWorkspaceId)
+            : -1
+      const next = running[(anchorIdx + 1) % running.length]
       if (!next?.terminalId) return 'No running Neovim instances across workspaces'
+      lastCycledWorkspaceId = next.workspaceId
       await orca.host.call('terminal.focus', { terminalId: next.terminalId })
       await broadcastSessions(config)
       return `Focused ${config.tabTitle} in ${next.name}`
@@ -536,38 +662,43 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
         return
       }
       const workspaceId = context.workspaceId
+      const resolved = config.singlePerTree
+        ? await deps.resolveTree(workspaceId)
+        : { rootId: workspaceId, targetPath: null }
+      const hostId = resolved.rootId
+      const hostTerminals = await getWorkspaceTerminals(hostId, context)
       const map = await readMap()
-      const existing = findNvimTerminal(context.terminals, map[workspaceId], config.tabTitle)
+      const existing = findNvimTerminal(hostTerminals, map[hostId], config.tabTitle)
 
       if (existing) {
-        await saveTerminalId(workspaceId, existing.id)
+        await saveTerminalId(hostId, existing.id)
         await syncStatusBar(context, true, config.tabTitle)
         await broadcastSessions(config)
         return
       }
 
-      if (map[workspaceId]) {
-        await clearTerminalId(workspaceId)
+      if (map[hostId]) {
+        await clearTerminalId(hostId)
       }
 
-      if (config.autoOpen && !autoOpening.has(workspaceId)) {
-        autoOpening.add(workspaceId)
+      if (config.autoOpen && !autoOpening.has(hostId)) {
+        autoOpening.add(hostId)
         try {
-          const socketPath = socketPathFor(workspaceId)
+          const socketPath = socketPathFor(hostId)
           deps.cleanupStaleSocket(socketPath)
           const created = await orca.host.call('terminal.create', {
-            workspaceId,
+            workspaceId: hostId,
             title: config.tabTitle,
             command: buildLaunchCommand(config.command, socketPath)
           })
-          await saveTerminalId(workspaceId, created.terminalId)
+          await saveTerminalId(hostId, created.terminalId)
           await syncStatusBar(context, true, config.tabTitle)
           await broadcastSessions(config)
           return
         } catch (err) {
-          orca.log(`autoOpen failed for ${workspaceId}: ${err instanceof Error ? err.message : String(err)}`)
+          orca.log(`autoOpen failed for ${hostId}: ${err instanceof Error ? err.message : String(err)}`)
         } finally {
-          autoOpening.delete(workspaceId)
+          autoOpening.delete(hostId)
         }
       }
 
@@ -576,9 +707,11 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
     })
 
     orca.events.on('workspace.removed', async ({ workspaceId, workspaceListId }) => {
+      lastOriginByHost.delete(workspaceId)
       await clearTerminalId(workspaceId)
       deps.cleanupStaleSocket(socketPathFor(workspaceId))
       if (workspaceListId && workspaceListId !== workspaceId) {
+        lastOriginByHost.delete(workspaceListId)
         await clearTerminalId(workspaceListId)
         deps.cleanupStaleSocket(socketPathFor(workspaceListId))
       }

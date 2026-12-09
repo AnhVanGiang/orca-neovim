@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "neovim",
   "name": "Neovim",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "One-hotkey persistent Neovim per Orca program tree, with RPC socket worktree switching, cross-tree sidebar switcher, status bar indicator, and fast switching back to agent terminals.",
   "author": {
     "name": "AnhVanGiang"

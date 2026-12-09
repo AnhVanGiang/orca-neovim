@@ -9,6 +9,7 @@ local config = {
 	sign_text = "◆",
 	max_snippet_lines = 3,
 	virt_max_len = 64,
+	highlight_line = true,
 }
 
 local comments = {}
@@ -16,9 +17,35 @@ local next_id = 1
 local git_cache = {}
 local augroup = nil
 
+local function get_hl(name)
+	local ok, hl = pcall(vim.api.nvim_get_hl, 0, { name = name, link = false })
+	return ok and type(hl) == "table" and hl or {}
+end
+
+local function blend_color(fg, bg, alpha)
+	if type(fg) ~= "number" or type(bg) ~= "number" then
+		return nil
+	end
+	local fr, fg_c, fb = math.floor(fg / 65536) % 256, math.floor(fg / 256) % 256, fg % 256
+	local br, bg_c, bb = math.floor(bg / 65536) % 256, math.floor(bg / 256) % 256, bg % 256
+	local r = math.floor(fr * alpha + br * (1 - alpha) + 0.5)
+	local g = math.floor(fg_c * alpha + bg_c * (1 - alpha) + 0.5)
+	local b = math.floor(fb * alpha + bb * (1 - alpha) + 0.5)
+	return r * 65536 + g * 256 + b
+end
+
 local function ensure_highlights()
-	vim.api.nvim_set_hl(0, "OrcaCommentSign", { default = true, link = "DiagnosticInfo" })
-	vim.api.nvim_set_hl(0, "OrcaCommentVirt", { default = true, link = "Comment" })
+	local normal = get_hl("Normal")
+	local cursorline = get_hl("CursorLine")
+	local info = get_hl("DiagnosticInfo")
+	local comment = get_hl("Comment")
+
+	vim.api.nvim_set_hl(0, "OrcaCommentSign", { default = true, fg = info.fg, bold = true })
+	vim.api.nvim_set_hl(0, "OrcaCommentVirt", { default = true, fg = comment.fg, italic = true })
+	vim.api.nvim_set_hl(0, "OrcaCommentLine", {
+		default = true,
+		bg = blend_color(info.fg, normal.bg or cursorline.bg, 0.09) or cursorline.bg,
+	})
 end
 
 local function read_first_line(path)
@@ -30,12 +57,13 @@ local function read_first_line(path)
 end
 
 --- Resolve a buffer's underlying filesystem path, including `diffview://` virtual buffers.
+--- Captures `diff_rev` and `diff_side = "old"` when annotating a non-working-tree diffview revision.
 function M.resolve_buffer_path(bufnr, fallback_cwd)
 	bufnr = bufnr or 0
 	local raw = vim.api.nvim_buf_get_name(bufnr)
 	local cwd = fallback_cwd or vim.uv.cwd() or ""
 	if raw == "" then
-		return { file = "", is_diffview = false, raw_name = "" }
+		return { file = "", is_diffview = false, diff_rev = nil, diff_side = nil, raw_name = "" }
 	end
 
 	if vim.startswith(raw, "diffview://") then
@@ -44,7 +72,12 @@ function M.resolve_buffer_path(bufnr, fallback_cwd)
 		-- Worktree diffview URI: <main>/.git/worktrees/<wt>/<rev>/<rel> or //
 		local main_root, wt_name, wt_rest = stripped:match("^(.-)/%.git/worktrees/([^/]+)/(.+)$")
 		if main_root and wt_name and wt_rest then
-			local rel = wt_rest:match("^/(.+)$") or wt_rest:match("^[^/]+/(.+)$") or wt_rest
+			local rev, rel = wt_rest:match("^([^/]+)/(.+)$")
+			if not rel then
+				rev = ""
+				rel = wt_rest:match("^/(.+)$") or wt_rest
+			end
+			local diff_side = (rev ~= "" and rev ~= nil) and "old" or nil
 			local gitdir_file = main_root .. "/.git/worktrees/" .. wt_name .. "/gitdir"
 			local wt_gitfile = read_first_line(gitdir_file)
 			if wt_gitfile and wt_gitfile ~= "" then
@@ -52,6 +85,8 @@ function M.resolve_buffer_path(bufnr, fallback_cwd)
 				return {
 					file = cli.normalize_path(wt_root .. "/" .. rel),
 					is_diffview = true,
+					diff_rev = rev ~= "" and rev or nil,
+					diff_side = diff_side,
 					raw_name = raw,
 				}
 			end
@@ -59,12 +94,16 @@ function M.resolve_buffer_path(bufnr, fallback_cwd)
 				return {
 					file = cli.normalize_path(cwd .. "/" .. rel),
 					is_diffview = true,
+					diff_rev = rev ~= "" and rev or nil,
+					diff_side = diff_side,
 					raw_name = raw,
 				}
 			end
 			return {
 				file = cli.normalize_path(main_root .. "/" .. rel),
 				is_diffview = true,
+				diff_rev = rev ~= "" and rev or nil,
+				diff_side = diff_side,
 				raw_name = raw,
 			}
 		end
@@ -72,25 +111,34 @@ function M.resolve_buffer_path(bufnr, fallback_cwd)
 		-- Standard repo diffview URI: <root>/.git/<rev>/<rel> or <root>/.git//<rel>
 		local repo_root, rest = stripped:match("^(.-)/%.git/(.+)$")
 		if repo_root and rest then
-			local rel = rest:match("^/(.+)$") or rest:match("^[^/]+/(.+)$") or rest
+			local rev, rel = rest:match("^([^/]+)/(.+)$")
+			if not rel then
+				rev = ""
+				rel = rest:match("^/(.+)$") or rest
+			end
+			local diff_side = (rev ~= "" and rev ~= nil) and "old" or nil
 			if repo_root ~= "" and rel ~= "" then
 				return {
 					file = cli.normalize_path(repo_root .. "/" .. rel),
 					is_diffview = true,
+					diff_rev = rev ~= "" and rev or nil,
+					diff_side = diff_side,
 					raw_name = raw,
 				}
 			end
 		end
 
-		return { file = cli.normalize_path(stripped), is_diffview = true, raw_name = raw }
+		return { file = cli.normalize_path(stripped), is_diffview = true, diff_rev = nil, diff_side = nil, raw_name = raw }
 	end
 
-	return { file = cli.normalize_path(raw), is_diffview = false, raw_name = raw }
+	return { file = cli.normalize_path(raw), is_diffview = false, diff_rev = nil, diff_side = nil, raw_name = raw }
 end
 
 function M.clear_git_cache()
 	git_cache = {}
 end
+
+local GIT_CACHE_TTL_SEC = 10
 
 local function git_stdout(dir, args)
 	local cmd = vim.list_extend({ "git", "-C", dir }, args)
@@ -108,8 +156,10 @@ local function resolve_git_context(abs_file, fallback_cwd)
 	if dir == "" then
 		return { root = "", repo = "workspace", branch = "" }
 	end
-	if git_cache[dir] then
-		return git_cache[dir]
+	local cached = git_cache[dir]
+	local now = os.time()
+	if cached and (now - (cached._ts or 0)) < GIT_CACHE_TTL_SEC then
+		return cached
 	end
 
 	local top = ""
@@ -128,7 +178,7 @@ local function resolve_git_context(abs_file, fallback_cwd)
 	if repo == "" then
 		repo = vim.fs.basename(root)
 	end
-	local info = { root = root, repo = repo ~= "" and repo or "workspace", branch = cli.short_branch(branch) }
+	local info = { root = root, repo = repo ~= "" and repo or "workspace", branch = cli.short_branch(branch), _ts = now }
 	git_cache[dir] = info
 	return info
 end
@@ -211,7 +261,7 @@ local function attach_extmark(comment, bufnr)
 	local preview = one_line_preview(comment.text)
 	local virt = "  " .. sign .. " " .. preview
 
-	local ok, mark_id = pcall(vim.api.nvim_buf_set_extmark, bufnr, M.NS, s_row, 0, {
+	local ext_opts = {
 		end_row = e_row,
 		end_col = 0,
 		right_gravity = true,
@@ -221,7 +271,11 @@ local function attach_extmark(comment, bufnr)
 		virt_text = { { virt, "OrcaCommentVirt" } },
 		virt_text_pos = "eol",
 		priority = 200,
-	})
+	}
+	if config.highlight_line ~= false then
+		ext_opts.line_hl_group = "OrcaCommentLine"
+	end
+	local ok, mark_id = pcall(vim.api.nvim_buf_set_extmark, bufnr, M.NS, s_row, 0, ext_opts)
 	if ok and mark_id then
 		comment.marks[bufnr] = mark_id
 	end
@@ -243,7 +297,12 @@ local function refresh_comment_marks(comment)
 	for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
 		if vim.api.nvim_buf_is_loaded(bufnr) then
 			local info = M.resolve_buffer_path(bufnr)
-			if info.file ~= "" and info.file == comment.file then
+			if comment.diff_side == "old" then
+				-- Old-revision diff comments belong only to that exact revision buffer.
+				if info.raw_name ~= "" and info.raw_name == comment.source_raw_name then
+					attach_extmark(comment, bufnr)
+				end
+			elseif info.file ~= "" and info.file == comment.file and info.diff_side ~= "old" then
 				attach_extmark(comment, bufnr)
 			end
 		end
@@ -251,6 +310,19 @@ local function refresh_comment_marks(comment)
 end
 
 local function read_lines_for_comment(comment)
+	-- Old-revision diff comments keep their captured old-side snippet unless that exact buffer is still loaded.
+	if comment.diff_side == "old" then
+		for bufnr in pairs(comment.marks or {}) do
+			if vim.api.nvim_buf_is_valid(bufnr) and vim.api.nvim_buf_is_loaded(bufnr) then
+				local ok, lines = pcall(vim.api.nvim_buf_get_lines, bufnr, 0, -1, false)
+				if ok and type(lines) == "table" then
+					return lines
+				end
+			end
+		end
+		return nil
+	end
+
 	-- Prefer a loaded non-diffview buffer, then any attached buffer, then disk file.
 	local primary_buf = nil
 	local fallback_buf = nil
@@ -329,17 +401,29 @@ function M.reattach_buffer(bufnr)
 		return
 	end
 	for _, c in ipairs(comments) do
-		if c.file == info.file and not (c.marks and c.marks[bufnr]) then
+		local matches = false
+		if c.diff_side == "old" then
+			matches = info.raw_name ~= "" and info.raw_name == c.source_raw_name
+		else
+			matches = c.file == info.file and info.diff_side ~= "old"
+		end
+		if matches and not (c.marks and c.marks[bufnr]) then
 			attach_extmark(c, bufnr)
 		end
 	end
 end
 
-local function format_loc(display_path, start_line, end_line)
+local function format_loc(display_path, start_line, end_line, diff_rev)
+	local base
 	if start_line == end_line or not end_line then
-		return string.format("%s:%d", display_path, start_line)
+		base = string.format("%s:%d", display_path, start_line)
+	else
+		base = string.format("%s:L%d-L%d", display_path, start_line, end_line)
 	end
-	return string.format("%s:L%d-L%d", display_path, start_line, end_line)
+	if type(diff_rev) == "string" and diff_rev ~= "" then
+		return string.format("%s (diff %s)", base, diff_rev)
+	end
+	return base
 end
 
 local function open_comment_input(opts, on_submit)
@@ -428,6 +512,9 @@ local function create_comment_record(bufnr, start_line, end_line, text)
 		filetype = ft,
 		marks = {},
 		diffview = info.is_diffview,
+		diff_rev = info.diff_rev,
+		diff_side = info.diff_side,
+		source_raw_name = info.raw_name,
 		created_at = os.time(),
 	}
 	next_id = next_id + 1
@@ -536,6 +623,23 @@ function M.delete(id)
 	return true
 end
 
+--- Delete a specific set of comment ids (used to clear only the batch actually sent).
+function M.delete_many(ids)
+	local id_set = {}
+	for _, id in ipairs(ids or {}) do
+		id_set[id] = true
+	end
+	local kept = {}
+	for _, c in ipairs(comments) do
+		if id_set[c.id] then
+			detach_all_extmarks(c)
+		else
+			table.insert(kept, c)
+		end
+	end
+	comments = kept
+end
+
 --- Clear all queued comments and remove all extmarks.
 function M.clear()
 	for _, c in ipairs(comments) do
@@ -555,6 +659,18 @@ function M.get_all()
 		table.insert(out, c)
 	end
 	return out
+end
+
+local function safe_fence(snip_lines)
+	local max_ticks = 2
+	for _, l in ipairs(snip_lines or {}) do
+		for run in tostring(l):gmatch("`+") do
+			if #run > max_ticks then
+				max_ticks = #run
+			end
+		end
+	end
+	return string.rep("`", math.max(3, max_ticks + 1))
 end
 
 --- Format comments into a structured markdown batch grouped by repo/branch with file:L1-L2 + 3-line snippet.
@@ -602,20 +718,21 @@ function M.format_batch(list)
 
 		for _, c in ipairs(g.items) do
 			num = num + 1
-			local loc = format_loc(c.display_path or c.file, c.start_line, c.end_line)
+			local loc = format_loc(c.display_path or c.file, c.start_line, c.end_line, c.diff_rev)
 			table.insert(lines, "")
 			table.insert(lines, string.format("%d. `%s`", num, loc))
 
 			local snip = c.snippet
 			if type(snip) == "table" and type(snip.lines) == "table" and #snip.lines > 0 then
-				table.insert(lines, "```" .. (c.filetype or ""))
+				local fence = safe_fence(snip.lines)
+				table.insert(lines, fence .. (c.filetype or ""))
 				for _, sl in ipairs(snip.lines) do
 					table.insert(lines, sl)
 				end
 				if type(snip.truncated) == "number" and snip.truncated > 0 then
 					table.insert(lines, string.format("... (+%d more lines)", snip.truncated))
 				end
-				table.insert(lines, "```")
+				table.insert(lines, fence)
 			end
 
 			table.insert(lines, "Comment: " .. (c.text or ""))
@@ -765,12 +882,12 @@ function M.list()
 	end)
 end
 
-local function deliver_to_bot(payload, force_pick, cb)
+local function deliver_to_bot(payload, sent_ids, force_pick, cb)
 	local cwd = vim.uv.cwd() or ""
 	local function send_session(sid, label)
 		chat.send_to_session(sid, label, payload, function(ok)
 			if ok then
-				M.clear()
+				M.delete_many(sent_ids)
 			end
 			if cb then
 				cb(ok)
@@ -792,7 +909,7 @@ local function deliver_to_bot(payload, force_pick, cb)
 	end)
 end
 
-local function deliver_to_terminal(payload, submit, cb)
+local function deliver_to_terminal(payload, sent_ids, submit, cb)
 	local cwd = vim.uv.cwd() or ""
 	chat.list_agent_terminals(cwd, function(terms)
 		chat.pick_terminal_target(
@@ -801,7 +918,7 @@ local function deliver_to_terminal(payload, submit, cb)
 			function(term, label)
 				chat.send_to_terminal(term.handle, label, payload, submit, function(ok)
 					if ok then
-						M.clear()
+						M.delete_many(sent_ids)
 					end
 					if cb then
 						cb(ok)
@@ -813,7 +930,7 @@ local function deliver_to_terminal(payload, submit, cb)
 end
 
 --- Action 3: Send formatted comment batch to tree Bot Home chat or terminal agent (paste vs submit),
---- clearing the queue only on successful delivery.
+--- clearing ONLY the comments included in the sent batch on successful delivery.
 function M.send(opts)
 	opts = opts or {}
 	M.sync_positions()
@@ -822,24 +939,30 @@ function M.send(opts)
 		return
 	end
 
-	local payload = M.format_batch(comments)
+	local snapshot = {}
+	local sent_ids = {}
+	for _, c in ipairs(comments) do
+		table.insert(snapshot, c)
+		table.insert(sent_ids, c.id)
+	end
+	local payload = M.format_batch(snapshot)
 	local target = opts.target
 
 	if target == "bot" then
-		deliver_to_bot(payload, false, opts.on_done)
+		deliver_to_bot(payload, sent_ids, false, opts.on_done)
 		return
 	elseif target == "bot_pick" then
-		deliver_to_bot(payload, true, opts.on_done)
+		deliver_to_bot(payload, sent_ids, true, opts.on_done)
 		return
 	elseif target == "terminal_paste" or target == "paste" then
-		deliver_to_terminal(payload, false, opts.on_done)
+		deliver_to_terminal(payload, sent_ids, false, opts.on_done)
 		return
 	elseif target == "terminal_submit" or target == "submit" then
-		deliver_to_terminal(payload, true, opts.on_done)
+		deliver_to_terminal(payload, sent_ids, true, opts.on_done)
 		return
 	elseif target == "clipboard" then
 		pcall(vim.fn.setreg, "+", payload)
-		cli.notify(string.format("Copied %d review comments to clipboard", #comments))
+		cli.notify(string.format("Copied %d review comments to clipboard", #snapshot))
 		if opts.on_done then
 			opts.on_done(true)
 		end
@@ -855,7 +978,7 @@ function M.send(opts)
 	}
 
 	vim.ui.select(choices, {
-		prompt = string.format("Send %d review comment(s) to:", #comments),
+		prompt = string.format("Send %d review comment(s) to:", #snapshot),
 		format_item = function(item)
 			return item.label
 		end,
@@ -880,6 +1003,12 @@ function M.setup(opts)
 		group = augroup,
 		callback = function(ev)
 			M.reattach_buffer(ev.buf)
+		end,
+	})
+	vim.api.nvim_create_autocmd({ "DirChanged", "FocusGained" }, {
+		group = augroup,
+		callback = function()
+			M.clear_git_cache()
 		end,
 	})
 end

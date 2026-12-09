@@ -81,7 +81,7 @@ async function focusSession(item: NvimSessionItem): Promise<void> {
 
 async function restartCurrent(): Promise<void> {
   const snap = read(snapshot)
-  const target = snap?.sessions.find((s) => s.isCurrent) ?? snap?.sessions.find((s) => s.running)
+  const target = snap?.sessions.find((s) => s.isCurrent && s.running)
   if (!target) return
   set(busyId, target.workspaceId)
   set(feedback, null)
@@ -133,6 +133,7 @@ export default function SwitcherPanel() {
   const inactive = read(inactiveSessions)
   const totalRunning = snap ? snap.sessions.filter((s) => s.running).length : 0
   const totalInactive = snap ? snap.sessions.filter((s) => !s.running).length : 0
+  const currentRunning = snap ? snap.sessions.some((s) => s.isCurrent && s.running) : false
 
   return (
     <Stack gap="sm">
@@ -213,7 +214,7 @@ export default function SwitcherPanel() {
             size="xs"
             variant="ghost"
             icon="refresh"
-            disabled={activeBusy !== null}
+            disabled={activeBusy !== null || !currentRunning}
             onPress={restartCurrent}
           >
             Restart current

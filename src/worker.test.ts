@@ -1,5 +1,17 @@
+import { spawn } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
-import { buildLaunchCommand, createWorker, resolveTreeFromPs, socketPathFor } from './worker'
+import {
+  buildLaunchCommand,
+  createWorker,
+  findNvimTerminal,
+  resolveTreeFromPs,
+  rpcOpenPathReal,
+  socketPathFor,
+  vimSingleQuote
+} from './worker'
 import type { RuntimeDeps } from './worker'
 
 const CAPABILITIES = ['workspace:read', 'workspace:write', 'terminal:send', 'storage:own', 'settings:own'] as const
@@ -15,6 +27,7 @@ function makeDeps(overrides: Partial<RuntimeDeps> = {}): RuntimeDeps {
   return {
     resolveTree: async (id) => ({ rootId: id, targetPath: null }),
     rpcOpenPath: async () => true,
+    rpcHasModifiedBuffers: async () => false,
     cleanupStaleSocket: () => {},
     socketExists: () => true,
     openPanel: async () => true,
@@ -322,4 +335,168 @@ test('panel requests list running Neovim sessions across trees, focus another tr
 
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
+})
+
+test('findNvimTerminal requires rememberedId or exact tabTitle match (never matches agent tabs)', () => {
+  const terms = [
+    { id: 't-agent-1', title: 'orca-neovim review' },
+    { id: 't-agent-2', title: 'Fix nvim-tree config' },
+    { id: 't-shell', title: 'zsh' }
+  ]
+  assert.equal(findNvimTerminal(terms, undefined, 'nvim'), null)
+  assert.deepEqual(
+    findNvimTerminal([...terms, { id: 't-real', title: 'nvim' }], undefined, 'nvim'),
+    { id: 't-real', title: 'nvim' }
+  )
+  assert.deepEqual(findNvimTerminal(terms, 't-agent-1', 'nvim'), { id: 't-agent-1', title: 'orca-neovim review' })
+})
+
+test('restart refuses when Neovim reports unsaved modified buffers', async () => {
+  const host = mockHost({
+    capabilities: CAPABILITIES,
+    settings: SETTINGS,
+    storage: { nvimTerminals: { 'ws-1': 't-old' } },
+    results: {
+      'workspace.readContext': {
+        workspaceId: 'ws-1',
+        branch: 'feat/demo',
+        displayName: 'demo',
+        terminals: [{ id: 't-old', title: 'nvim' }]
+      }
+    }
+  })
+
+  const worker = await mountWorker(
+    { default: createWorker(makeDeps({ rpcHasModifiedBuffers: async () => true })) },
+    { host }
+  )
+  const result = await worker.command('restart')
+  assert.match(String(result), /unsaved buffers/i)
+  assert.equal(host.callsOf('terminal.close').length, 0)
+  assert.equal(host.callsOf('terminal.create').length, 0)
+  await worker.deactivate()
+})
+
+test('focusOther jumps back to child origin terminal after singlePerTree jump, and focusNextTree cycles 3 trees', async () => {
+  let activeWs = 'child-wt'
+  const host = mockHost({
+    capabilities: CAPABILITIES,
+    settings: SETTINGS,
+    storage: {
+      nvimTerminals: {
+        'root-a': 't-nvim-a',
+        'root-b': 't-nvim-b',
+        'root-c': 't-nvim-c'
+      }
+    },
+    results: {
+      'workspace.readContext': () => {
+        if (activeWs === 'child-wt') {
+          return {
+            workspaceId: 'child-wt',
+            branch: 'feat/child',
+            displayName: 'child',
+            terminals: [{ id: 't-child-claude', title: 'Claude Code' }]
+          }
+        }
+        return {
+          workspaceId: activeWs,
+          branch: 'main',
+          displayName: activeWs,
+          terminals: [{ id: `t-nvim-${activeWs.slice(-1)}`, title: 'nvim' }]
+        }
+      },
+      'workspace.list': {
+        workspaces: [
+          { id: 'root-a', kind: 'folder', name: 'tree-a', project: 'Bots', path: '/a', branch: null, hostId: 'local' },
+          { id: 'root-b', kind: 'folder', name: 'tree-b', project: 'Bots', path: '/b', branch: null, hostId: 'local' },
+          { id: 'root-c', kind: 'folder', name: 'tree-c', project: 'Bots', path: '/c', branch: null, hostId: 'local' }
+        ],
+        truncated: false
+      },
+      'terminal.list': ({ workspaceId }: { workspaceId: string }) => {
+        if (workspaceId === 'child-wt') {
+          return { terminals: [{ id: 't-child-claude', title: 'Claude Code' }], truncated: false }
+        }
+        return { terminals: [{ id: `t-nvim-${workspaceId.slice(-1)}`, title: 'nvim' }], truncated: false }
+      },
+      'terminal.focus': { focused: true },
+      'statusBar.update': { ok: true }
+    }
+  })
+
+  const deps = makeDeps({
+    resolveTree: async (id) =>
+      id === 'child-wt' ? { rootId: 'root-a', targetPath: '/repo/child' } : { rootId: id, targetPath: null }
+  })
+  const worker = await mountWorker({ default: createWorker(deps) }, { host })
+
+  // Jump from child-wt -> root-a nvim
+  await worker.command('open')
+  assert.deepEqual(host.callsOf('terminal.focus').at(-1), { terminalId: 't-nvim-a' })
+
+  // Now focused on root-a: focusOther jumps straight back to child-wt's Claude Code terminal
+  activeWs = 'root-a'
+  const back = await worker.command('focusOther')
+  assert.equal(back, 'Focused Claude Code')
+  assert.deepEqual(host.callsOf('terminal.focus').at(-1), { terminalId: 't-child-claude' })
+
+  // focusNextTree cycles across all 3 trees: root-a -> root-b -> root-c -> root-a
+  activeWs = 'root-a'
+  assert.equal(await worker.command('focusNextTree'), 'Focused nvim in tree-b')
+  activeWs = 'root-b'
+  assert.equal(await worker.command('focusNextTree'), 'Focused nvim in tree-c')
+  activeWs = 'root-c'
+  assert.equal(await worker.command('focusNextTree'), 'Focused nvim in tree-a')
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('vimSingleQuote and real rpcOpenPath handle quotes/spaces safely and block Vimscript injection', async () => {
+  assert.equal(vimSingleQuote("it's\\path"), "'it''s\\path'")
+
+  const base = mkdtempSync(join(tmpdir(), 'orca-rpc-test-'))
+  const quotedDir = join(base, "it's a dir")
+  const pocFile = join(base, 'should-not-exist')
+  const sockPath = join(base, 'nvim.sock')
+  mkdirSync(quotedDir, { recursive: true })
+
+  const proc = spawn(
+    'nvim',
+    [
+      '--headless',
+      '-u',
+      'NONE',
+      '--listen',
+      sockPath,
+      '--cmd',
+      `set rtp^=${process.cwd().replace(/ /g, '\\ ')}`,
+      '--cmd',
+      'lua require("orca").setup({ prefix = false, worktrees = { picker = "none" } })'
+    ],
+    { stdio: 'ignore' }
+  )
+
+  try {
+    const deadline = Date.now() + 4000
+    while (!existsSync(sockPath) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 50))
+    }
+    assert.ok(existsSync(sockPath), 'headless nvim socket should exist')
+
+    // Path with single quote and space succeeds
+    const ok = await rpcOpenPathReal(sockPath, quotedDir)
+    assert.equal(ok, true)
+
+    // Injection attempt fails cleanly without executing Vimscript
+    const injected = `x'.writefile([1],'${pocFile}').'`
+    const bad = await rpcOpenPathReal(sockPath, injected)
+    assert.equal(bad, false)
+    assert.equal(existsSync(pocFile), false)
+  } finally {
+    proc.kill('SIGTERM')
+    await new Promise((r) => setTimeout(r, 100))
+    rmSync(base, { recursive: true, force: true })
+  }
 })

@@ -133,7 +133,7 @@ end
 
 function M.send_to_session(session_id, label, text, cb)
 	local addr = cli.session_address(session_id)
-	cli.run({ "agent", "send", addr, text, "--json" }, function(res, err)
+	cli.run({ "agent", "send", "--id", addr, "--text=" .. tostring(text or ""), "--json" }, function(res, err)
 		if err then
 			cli.notify("Failed to send to " .. label .. ": " .. err, vim.log.levels.ERROR)
 			if cb then
@@ -150,15 +150,16 @@ function M.send_to_session(session_id, label, text, cb)
 end
 
 --- Wait in the background for an `agent send` requestId to complete, then invoke cb().
+--- Returns the vim.SystemObj handle so callers can cancel it when closing a view.
 function M.wait_request(request_id, cb)
 	if type(request_id) ~= "string" or request_id == "" then
-		return
+		return nil
 	end
-	cli.run({ "agent", "wait", request_id, "--timeout", "180", "--json" }, function()
+	return cli.run({ "agent", "wait", request_id, "--timeout", "180", "--json" }, function()
 		if cb then
 			cb()
 		end
-	end)
+	end, { timeout = 190000 })
 end
 
 local function prompt_and_send(session_id, label, context_block, wt_info)
@@ -323,6 +324,8 @@ function M.open_reader(session_id, label)
 	local addr = cli.session_address(session_id)
 	local buf, win = nil, nil
 	local timer = nil
+	local active_wait = nil
+	local closed = false
 	local in_flight = false
 	local last_sig = ""
 	local grace_polls = 0
@@ -335,10 +338,24 @@ function M.open_reader(session_id, label)
 		end
 	end
 
+	local function cancel_wait()
+		if active_wait then
+			pcall(active_wait.kill, active_wait, 15)
+			active_wait = nil
+		end
+	end
+
+	local function mark_closed()
+		closed = true
+		stop_poll()
+		cancel_wait()
+	end
+
 	local fetch_and_render
 
 	local function is_visible()
-		return buf ~= nil
+		return not closed
+			and buf ~= nil
 			and win ~= nil
 			and vim.api.nvim_buf_is_valid(buf)
 			and vim.api.nvim_win_is_valid(win)
@@ -346,13 +363,13 @@ function M.open_reader(session_id, label)
 	end
 
 	local function start_poll()
-		if timer or not is_visible() then
+		if closed or timer or not is_visible() then
 			return
 		end
 		timer = vim.uv.new_timer()
 		timer:start(1200, 1200, function()
 			vim.schedule(function()
-				if not is_visible() then
+				if closed or not is_visible() then
 					stop_poll()
 					return
 				end
@@ -362,12 +379,15 @@ function M.open_reader(session_id, label)
 	end
 
 	fetch_and_render = function(is_poll)
-		if in_flight then
+		if closed or in_flight then
 			return
 		end
 		in_flight = true
 		cli.run({ "agent", "read", addr, "--limit", "12", "--json" }, function(res, err)
 			in_flight = false
+			if closed then
+				return
+			end
 			if err then
 				if not is_poll then
 					cli.notify("Failed to read " .. label .. ": " .. err, vim.log.levels.ERROR)
@@ -380,7 +400,11 @@ function M.open_reader(session_id, label)
 			local title = string.format("%s [%s]", label, live_tag)
 			local sig = state .. "\n" .. table.concat(lines, "\n")
 
-			if buf and vim.api.nvim_buf_is_valid(buf) then
+			if buf ~= nil then
+				if not vim.api.nvim_buf_is_valid(buf) then
+					mark_closed()
+					return
+				end
 				if sig ~= last_sig then
 					last_sig = sig
 					local prev_count = vim.api.nvim_buf_line_count(buf)
@@ -410,7 +434,7 @@ function M.open_reader(session_id, label)
 				vim.api.nvim_create_autocmd("BufWipeout", {
 					buffer = buf,
 					once = true,
-					callback = stop_poll,
+					callback = mark_closed,
 				})
 
 				vim.keymap.set("n", "R", function()
@@ -419,19 +443,25 @@ function M.open_reader(session_id, label)
 
 				vim.keymap.set("n", "m", function()
 					vim.ui.input({ prompt = "Reply to " .. label .. ": " }, function(input)
-						if not input or vim.trim(input) == "" then
+						if closed or not input or vim.trim(input) == "" then
 							return
 						end
 						M.send_to_session(session_id, label, vim.trim(input), function(ok, req_id)
-							if ok then
-								grace_polls = 8
-								start_poll()
-								fetch_and_render(false)
-								M.wait_request(req_id, function()
-									grace_polls = 0
-									fetch_and_render(false)
-								end)
+							if closed or not ok then
+								return
 							end
+							grace_polls = 8
+							start_poll()
+							fetch_and_render(false)
+							cancel_wait()
+							active_wait = M.wait_request(req_id, function()
+								active_wait = nil
+								if closed then
+									return
+								end
+								grace_polls = 0
+								fetch_and_render(false)
+							end)
 						end)
 					end)
 				end, { buffer = buf, nowait = true, silent = true })
@@ -515,9 +545,18 @@ local function format_location_ref(loc, base_dir)
 	return string.format("%s:%d-%d ", path, loc.start_line, loc.end_line)
 end
 
-local function is_nvim_term(term)
-	local title = type(term.title) == "string" and term.title:lower() or ""
-	return title == "nvim" or title:find("%f[%w]nvim%f[%W]") ~= nil or title:find("neovim", 1, true) ~= nil
+--- Strip unsafe ASCII control bytes (preserving newline and tab).
+function M.sanitize_terminal_text(text)
+	if type(text) ~= "string" then
+		return ""
+	end
+	local normalized = text:gsub("\r\n", "\n"):gsub("\r", "\n")
+	return (normalized:gsub("[%z\1-\8\11-\31\127]", ""))
+end
+
+--- Wrap text in standard bracketed paste escape sequences so multi-line text does not execute per-line.
+function M.wrap_bracketed_paste(text)
+	return "\27[200~" .. text .. "\27[201~"
 end
 
 local function list_agent_terminals(cwd, cb)
@@ -549,7 +588,7 @@ local function list_agent_terminals(cwd, cb)
 			local sel = cli.wt_selector(wt)
 			cli.run({ "terminal", "list", "--worktree", sel, "--json" }, function(res)
 				for _, t in ipairs(res and res.terminals or {}) do
-					if t.handle and t.writable ~= false and not is_nvim_term(t) then
+					if t.handle and t.writable ~= false and not cli.is_nvim_terminal(t) then
 						t._wt = wt
 						t._same_wt = current ~= nil and cli.wt_id(wt) == cli.wt_id(current)
 						table.insert(found, t)
@@ -575,9 +614,11 @@ local function list_agent_terminals(cwd, cb)
 	end)
 end
 
---- Send text to a live Orca terminal (enter=false pastes without submitting; enter=true submits).
+--- Send text to a live Orca terminal (submit=false bracketed-pastes multi-line text safely; submit=true submits).
 function M.send_to_terminal(handle, label, text, submit, cb)
-	local args = { "terminal", "send", "--terminal", handle, "--text", text, "--json" }
+	local clean = M.sanitize_terminal_text(text)
+	local payload = (not submit and clean:find("\n", 1, true)) and M.wrap_bracketed_paste(clean) or clean
+	local args = { "terminal", "send", "--terminal", handle, "--text=" .. payload, "--json" }
 	if submit then
 		table.insert(args, "--enter")
 	end
@@ -601,7 +642,8 @@ local function pick_terminal_target(terms, prompt_title, on_pick)
 		cli.notify("No writable non-nvim Orca terminals found in this tree", vim.log.levels.WARN)
 		return
 	end
-	if #terms == 1 then
+	-- Auto-pick ONLY when a single recognized agent terminal exists; never auto-pick a plain shell.
+	if #terms == 1 and type(terms[1].agentIdentity) == "string" and terms[1].agentIdentity ~= "" then
 		local t = terms[1]
 		on_pick(t, t.title or t.agentIdentity or "terminal")
 		return
