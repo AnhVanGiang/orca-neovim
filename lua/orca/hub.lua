@@ -21,12 +21,12 @@ local live_state = tree_mod.new_live_state()
 
 -- 6 crisp tabs: the left Orca sidebar tree replaces the redundant Worktrees tab.
 local TABS = {
-	{ id = "items", label = "1 Items" },
-	{ id = "mrs", label = "2 MRs" },
-	{ id = "chat", label = "3 Chat" },
-	{ id = "agents", label = "4 Agents" },
-	{ id = "bot", label = "5 Bot" },
-	{ id = "files", label = "6 Files" },
+	{ id = "items", label = "1 📋 Items" },
+	{ id = "mrs", label = "2 🔀 MRs" },
+	{ id = "chat", label = "3 💬 Chat" },
+	{ id = "agents", label = "4 🤖 Agents" },
+	{ id = "bot", label = "5 🧠 Bot" },
+	{ id = "files", label = "6 📄 Files" },
 }
 
 local TAB_INDEX = {}
@@ -348,6 +348,7 @@ local function open_help_float(tab_id)
 		chat = {
 			"## Chat View",
 			"- `i` / `m` — Focus inline reply box (`<CR>` sends, `<C-j>` newline, `<C-k>` back to transcript)",
+			"- `v` / `V` + `<CR>` (or `r`) — Quote selected response lines straight into the reply box",
 			"- `N` — Launch a new agent chat (pick agent, model, effort)",
 			"- `O` — Focus this chat session in Orca GUI",
 			"- `R` — Refresh latest messages",
@@ -559,6 +560,8 @@ function M.open(opts)
 	vim.wo[win].wrap = true
 	vim.wo[win].linebreak = true
 	vim.wo[win].breakindent = true
+	vim.wo[win].scrolloff = 0
+	vim.wo[win].fillchars = "eob: "
 
 	local function stop_timer(t)
 		if t then
@@ -945,7 +948,7 @@ function M.open(opts)
 				status_pill = " %#OrcaTreeDone#●%#WinBar#"
 			end
 		end
-		vim.wo[tree_win].winbar = "%#OrcaBrand# ◆ Orca %#WinBar#" .. status_pill .. "%=%#Comment# S:hide "
+		vim.wo[tree_win].winbar = "%#OrcaBrand# 🐋 Orca %#WinBar#" .. status_pill .. "%=%#Comment# S:hide "
 	end
 
 	local function update_sticky_winbar()
@@ -954,7 +957,7 @@ function M.open(opts)
 		end
 		local parts = {}
 		if not is_tree_open() then
-			table.insert(parts, "%#OrcaBrand# ◆ Orca %#WinBar# ")
+			table.insert(parts, "%#OrcaBrand# 🐋 Orca %#WinBar# ")
 		else
 			table.insert(parts, " ")
 		end
@@ -1333,7 +1336,7 @@ function M.open(opts)
 				or (st == "working" and "working ⟳ (live)" or (st ~= "" and st or "idle"))
 			local hdr_hl = pending_q and "DiagnosticWarn"
 				or (st == "working" and "DiagnosticInfo" or "OrcaHeader")
-			add_line(string.format("  CHAT · %s%s [%s]", target_label, meta_str, st_str), { { 0, -1, hdr_hl } })
+			add_line(string.format("  💬 CHAT · %s%s [%s]", target_label, meta_str, st_str), { { 0, -1, hdr_hl } })
 			add_line("  " .. string.rep("─", win_w), { { 0, -1, "OrcaDivider" } })
 			if state.chat_err then
 				add_line("  Error reading chat: " .. state.chat_err, { { 0, -1, "DiagnosticError" } })
@@ -1345,7 +1348,7 @@ function M.open(opts)
 				local md = chat.format_chat_entries(state.chat_data)
 				for _, l in ipairs(md) do
 					local hl = nil
-					if vim.startswith(l, "## ? ") then
+					if vim.startswith(l, "## ❓") or vim.startswith(l, "## ? ") then
 						hl = "DiagnosticWarn"
 					elseif vim.startswith(l, "## ") then
 						hl = "Title"
@@ -1581,6 +1584,7 @@ function M.open(opts)
 			if state.chat_data then
 				state.chat_just_entered = false
 			end
+			cli.clamp_scroll_bottom(win, buf)
 			refresh_chat_anim()
 		else
 			stop_chat_anim()
@@ -2844,6 +2848,30 @@ function M.open(opts)
 		})
 	end, map_opts)
 
+	for _, k in ipairs({ "zz", "zt" }) do
+		vim.keymap.set("n", k, function()
+			pcall(vim.cmd, "normal! " .. k)
+			if TABS[state.tab].id == "chat" then
+				cli.clamp_scroll_bottom(win, buf)
+			end
+		end, map_opts)
+	end
+	local function quote_chat_selection()
+		if TABS[state.tab].id ~= "chat" then
+			return
+		end
+		local quoted = chat.extract_visual_quote(buf, { strip_indent = 2 })
+		if #quoted == 0 then
+			return
+		end
+		sync_chat_input(false)
+		if chat_input_box and chat_input_box.is_alive() and chat_input_box.append_lines then
+			chat_input_box.append_lines(quoted, true)
+		end
+	end
+	vim.keymap.set("x", "<CR>", quote_chat_selection, map_opts)
+	vim.keymap.set("x", "r", quote_chat_selection, map_opts)
+
 	vim.keymap.set("n", "b", function()
 		local entry = current_row_entry()
 		if entry and entry.kind == "mr" and entry.mr.web_url ~= "" then
@@ -3194,6 +3222,14 @@ function M.open(opts)
 			if is_visible() then
 				start_bg_poll()
 				refresh_workspaces_bg(true)
+			end
+		end,
+	})
+	vim.api.nvim_create_autocmd("WinScrolled", {
+		group = au_group,
+		callback = function()
+			if is_visible() and TABS[state.tab].id == "chat" then
+				cli.clamp_scroll_bottom(win, buf)
 			end
 		end,
 	})

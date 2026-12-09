@@ -266,6 +266,7 @@ end)
 
 test("chat.format_chat_entries formats messages and groups tool calls", function()
 	local lines = chat.format_chat_entries({
+		agent = "claude",
 		entries = {
 			{ kind = "message", role = "user", text = "Check this" },
 			{ kind = "tool", name = "read_file", state = "completed" },
@@ -274,11 +275,16 @@ test("chat.format_chat_entries formats messages and groups tool calls", function
 		},
 	})
 	local joined = table.concat(lines, "\n")
-	contains(joined, "## You")
+	contains(joined, "## 👤 You")
 	contains(joined, "Check this")
-	contains(joined, "> _Tools: read_file, run_test (running)_")
-	contains(joined, "## Bot / Agent")
+	contains(joined, "> 🔧 _Tools: read_file, run_test (running)_")
+	contains(joined, "## ✨ Claude")
 	contains(joined, "Line 2")
+
+	local fallback = table.concat(chat.format_chat_entries({
+		entries = { { kind = "message", role = "assistant", text = "Hi" } },
+	}), "\n")
+	contains(fallback, "## 🤖")
 
 	eq(chat.format_chat_entries({ entries = {} }), { "_No messages yet._" })
 end)
@@ -1470,7 +1476,7 @@ test("chat.format_chat_entries and has_pending_question render Orca question pro
 	}
 	eq(chat.has_pending_question(pending_res), "Which layout do you prefer?")
 	local lines = table.concat(chat.format_chat_entries(pending_res), "\n")
-	contains(lines, "## ? Waiting for your answer (in Orca)")
+	contains(lines, "## ❓ Waiting for your answer (in Orca)")
 	contains(lines, "> Which layout do you prefer?")
 	contains(lines, "press `O` to answer in Orca GUI")
 
@@ -1489,7 +1495,7 @@ test("chat.format_chat_entries and has_pending_question render Orca question pro
 	}
 	eq(chat.has_pending_question(answered_res), nil)
 	local answered_lines = table.concat(chat.format_chat_entries(answered_res), "\n")
-	contains(answered_lines, "## ? Question")
+	contains(answered_lines, "## 💬 Question")
 	contains(answered_lines, "1. Staging")
 	contains(answered_lines, "2. Production")
 	contains(answered_lines, "_Answer: Staging_")
@@ -1699,6 +1705,30 @@ test("tree applies live workspace.status.snapshot push events without CLI pollin
 	eq(by_name.beta.unread, true)
 	-- wt-c transitioned to inactive/0 terminals in the snapshot so it tucked into collapsed SLEEPING
 	eq(by_name.gamma, nil)
+end)
+
+test("chat.format_quote_lines formats multi-line selections and cli.clamp_scroll_bottom prevents zz overscroll", function()
+	local q = chat.format_quote_lines({ "", "  first line", "  ", "  second line", "" }, { strip_indent = 2 })
+	eq(q, { "> first line", ">", "> second line" })
+
+	-- Overscroll clamp: scrolling last line to top (zt/zz) gets pulled back so bottom sits flush
+	local buf = vim.api.nvim_create_buf(false, true)
+	local lines = {}
+	for i = 1, 60 do
+		table.insert(lines, "line " .. tostring(i))
+	end
+	vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+	local win = vim.api.nvim_open_win(buf, true, { split = "below", height = 10 })
+	vim.wo[win].wrap = false
+	vim.api.nvim_win_set_cursor(win, { 60, 0 })
+	vim.cmd("normal! zt")
+	local before_top = vim.fn.winsaveview().topline
+	ok(before_top > 51, "expected zt on line 60 to overscroll topline past 51")
+	cli.clamp_scroll_bottom(win, buf)
+	local after_top = vim.fn.winsaveview().topline
+	eq(after_top, 51)
+	vim.api.nvim_win_close(win, true)
+	vim.api.nvim_buf_delete(buf, { force = true })
 end)
 
 -- Cleanup temp directories

@@ -420,16 +420,112 @@ local function append_option_list(lines, list)
 	end
 end
 
+local AGENT_ICONS = {
+	antigravity = "🪐",
+	claude = "✨",
+	["claude-agent-teams"] = "✨",
+	codex = "⚡",
+	gemini = "✦",
+	cursor = "🖱️",
+	aider = "🛠️",
+	opencode = "🧩",
+	pi = "🥧",
+	omp = "🔮",
+}
+
+local function agent_icon(agent_id)
+	if type(agent_id) ~= "string" or agent_id == "" then
+		return "🤖"
+	end
+	return AGENT_ICONS[agent_id:lower()] or "🤖"
+end
+
+local function format_agent_header(res)
+	local ag = type(res) == "table" and type(res.agent) == "string" and res.agent ~= "" and res.agent or nil
+	local icon = agent_icon(ag)
+	if not ag then
+		return "## " .. icon
+	end
+	local pretty = ag:sub(1, 1):upper() .. ag:sub(2)
+	return "## " .. icon .. " " .. pretty
+end
+
+--- Prefix selected lines as a clean Markdown blockquote (trimming outer blank lines & optional hub margin).
+local function format_quote_lines(raw_lines, opts)
+	opts = opts or {}
+	if type(raw_lines) ~= "table" or #raw_lines == 0 then
+		return {}
+	end
+	local strip = tonumber(opts.strip_indent) or 0
+	local cleaned = {}
+	for _, l in ipairs(raw_lines) do
+		local s = tostring(l or "")
+		if strip > 0 and s:sub(1, strip) == string.rep(" ", strip) then
+			s = s:sub(strip + 1)
+		end
+		table.insert(cleaned, s)
+	end
+	local first_i, last_i = 1, #cleaned
+	while first_i <= last_i and vim.trim(cleaned[first_i]) == "" do
+		first_i = first_i + 1
+	end
+	while last_i >= first_i and vim.trim(cleaned[last_i]) == "" do
+		last_i = last_i - 1
+	end
+	if first_i > last_i then
+		return {}
+	end
+	local out = {}
+	for i = first_i, last_i do
+		local l = cleaned[i]
+		if vim.trim(l) == "" then
+			table.insert(out, ">")
+		else
+			table.insert(out, "> " .. l)
+		end
+	end
+	return out
+end
+
+--- Capture the active Visual selection in `buf` as quoted Markdown lines and exit Visual mode.
+local function extract_visual_quote(buf, opts)
+	if not buf or not vim.api.nvim_buf_is_valid(buf) then
+		return {}
+	end
+	local mode = vim.fn.mode()
+	local p1 = vim.fn.getpos("v")
+	local p2 = vim.fn.getpos(".")
+	local s_row, s_col = p1[2], p1[3]
+	local e_row, e_col = p2[2], p2[3]
+	if s_row > e_row or (s_row == e_row and s_col > e_col) then
+		s_row, e_row = e_row, s_row
+		s_col, e_col = e_col, s_col
+	end
+	local raw = vim.api.nvim_buf_get_lines(buf, math.max(0, s_row - 1), e_row, false)
+	if mode == "v" and #raw > 0 then
+		if #raw == 1 then
+			raw[1] = raw[1]:sub(math.max(1, s_col), e_col)
+		else
+			raw[1] = raw[1]:sub(math.max(1, s_col))
+			raw[#raw] = raw[#raw]:sub(1, e_col)
+		end
+	end
+	local esc = vim.api.nvim_replace_termcodes("<Esc>", true, false, true)
+	vim.api.nvim_feedkeys(esc, "nx", false)
+	return format_quote_lines(raw, opts)
+end
+
 local function format_chat_entries(res)
 	local lines = {}
 	local entries = res and res.entries or {}
 	local tools = {}
+	local agent_hdr = format_agent_header(res)
 
 	local function flush_tools()
 		if #tools == 0 then
 			return
 		end
-		table.insert(lines, "> _Tools: " .. table.concat(tools, ", ") .. "_")
+		table.insert(lines, "> 🔧 _Tools: " .. table.concat(tools, ", ") .. "_")
 		table.insert(lines, "")
 		tools = {}
 	end
@@ -442,7 +538,7 @@ local function format_chat_entries(res)
 			)
 		elseif e.kind == "message" and type(e.text) == "string" and vim.trim(e.text) ~= "" then
 			flush_tools()
-			local header = e.role == "user" and "## You" or "## Bot / Agent"
+			local header = e.role == "user" and "## 👤 You" or agent_hdr
 			table.insert(lines, header)
 			table.insert(lines, "")
 			for _, l in ipairs(vim.split(e.text, "\n", { plain = true })) do
@@ -454,7 +550,7 @@ local function format_chat_entries(res)
 		elseif e.kind == "question" then
 			flush_tools()
 			local is_pending = e.pending == true
-			table.insert(lines, is_pending and "## ? Waiting for your answer (in Orca)" or "## ? Question")
+			table.insert(lines, is_pending and "## ❓ Waiting for your answer (in Orca)" or "## 💬 Question")
 			table.insert(lines, "")
 			if type(e.text) == "string" and vim.trim(e.text) ~= "" then
 				for _, l in ipairs(vim.split(e.text, "\n", { plain = true })) do
@@ -1237,6 +1333,8 @@ function M.open_dock(opts)
 	vim.wo[win].signcolumn = "no"
 	vim.wo[win].foldcolumn = "0"
 	vim.wo[win].cursorline = false
+	vim.wo[win].scrolloff = 0
+	vim.wo[win].fillchars = "eob: "
 	vim.wo[win].winfixwidth = true
 	pcall(function()
 		vim.wo[win].winfixbuf = true
@@ -1347,12 +1445,12 @@ function M.open_dock(opts)
 		local meta_txt = (type(state.meta_badge) == "string" and state.meta_badge ~= "")
 				and (" %#Comment#(" .. esc_wb(state.meta_badge) .. ")%#WinBar#")
 			or ""
-		vim.wo[win].winbar = "%#OrcaBrand# ◆ Chat %#WinBar# "
+		vim.wo[win].winbar = "%#OrcaBrand# 💬 Chat %#WinBar# "
 			.. esc_wb(lbl)
 			.. meta_txt
 			.. st_hl
 			.. esc_wb(st_txt)
-			.. "%<%#WinBar#%=%#Comment# i:reply · O:Orca · /:switch · q:close "
+			.. "%<%#WinBar#%=%#Comment# i:reply · v+<CR>:quote · O:Orca · q:close "
 		if input_box and input_box.is_alive() then
 			input_box.set_label(lbl, has_pending and "Prompt pending in Orca" or false)
 		end
@@ -1422,6 +1520,7 @@ function M.open_dock(opts)
 		if at_bottom then
 			pcall(vim.api.nvim_win_set_cursor, win, { math.max(1, #safe), 0 })
 		end
+		cli.clamp_scroll_bottom(win, buf)
 	end
 
 	local fetch_and_render
@@ -1766,8 +1865,34 @@ function M.open_dock(opts)
 	vim.keymap.set("n", "<C-h>", function()
 		vim.cmd("wincmd h")
 	end, m)
+	for _, k in ipairs({ "zz", "zt" }) do
+		vim.keymap.set("n", k, function()
+			pcall(vim.cmd, "normal! " .. k)
+			cli.clamp_scroll_bottom(win, buf)
+		end, m)
+	end
+	local function quote_selection_to_reply()
+		local quoted = extract_visual_quote(buf)
+		if #quoted == 0 then
+			return
+		end
+		local box = ensure_input_box(false)
+		if box and box.is_alive() and box.append_lines then
+			box.append_lines(quoted, true)
+		end
+	end
+	vim.keymap.set("x", "<CR>", quote_selection_to_reply, m)
+	vim.keymap.set("x", "r", quote_selection_to_reply, m)
 
 	local au = vim.api.nvim_create_augroup("orca_chat_dock_" .. buf, { clear = true })
+	vim.api.nvim_create_autocmd("WinScrolled", {
+		group = au,
+		callback = function()
+			if is_visible() then
+				cli.clamp_scroll_bottom(win, buf)
+			end
+		end,
+	})
 	vim.api.nvim_create_autocmd("TabLeave", {
 		group = au,
 		callback = function()
@@ -2228,6 +2353,9 @@ function M.launch_agent(opts)
 end
 
 M.SPINNER_FRAMES = SPINNER_FRAMES
+M.agent_icon = agent_icon
+M.format_quote_lines = format_quote_lines
+M.extract_visual_quote = extract_visual_quote
 M.remember_session_meta = remember_session_meta
 M.active_running_tool = active_running_tool
 M.format_session_meta = format_session_meta

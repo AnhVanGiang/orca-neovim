@@ -793,7 +793,7 @@ function M.build_tab_switch_items(raw_wts)
 		tabpage = hub_tab,
 		is_current = hub_is_cur,
 		tag = hub_tab and "[open]" or "[hub]",
-		glyph = "◆",
+		glyph = "🐋",
 		glyph_hl = "Special",
 		repo = "Orca",
 		name = "Main Orca Hub",

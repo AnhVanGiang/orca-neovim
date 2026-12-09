@@ -508,6 +508,64 @@ function M.configure_input_buffer(buf, ft)
 	end)
 end
 
+local clamping_wins = {}
+
+--- Prevent a window from scrolling past the bottom of its buffer into empty `~` void (e.g. via `zz`/`zt`/`<C-e>`).
+--- Wrap-aware so long markdown paragraphs never leave blank rows at the bottom when more content exists above.
+function M.clamp_scroll_bottom(win, buf)
+	if not win or not vim.api.nvim_win_is_valid(win) or not buf or not vim.api.nvim_buf_is_valid(buf) then
+		return
+	end
+	if clamping_wins[win] then
+		return
+	end
+	clamping_wins[win] = true
+	pcall(vim.api.nvim_win_call, win, function()
+		local total = vim.api.nvim_buf_line_count(buf)
+		if total <= 1 then
+			return
+		end
+		local view = vim.fn.winsaveview()
+		if (view.topline or 1) <= 1 then
+			return
+		end
+		local win_h = vim.api.nvim_win_get_height(win)
+		local info = vim.fn.getwininfo(win)[1]
+		local text_w = math.max(1, info and (info.width - (info.textoff or 0)) or vim.api.nvim_win_get_width(win))
+		local wrap = vim.wo[win].wrap
+		local function line_rows(s)
+			if not wrap then
+				return 1
+			end
+			local dw = vim.fn.strdisplaywidth(s or "")
+			return math.max(1, math.ceil(dw / text_w))
+		end
+
+		local used = 0
+		local tail = vim.api.nvim_buf_get_lines(buf, view.topline - 1, total, false)
+		for _, l in ipairs(tail) do
+			used = used + line_rows(l)
+			if used >= win_h then
+				return
+			end
+		end
+
+		local need = win_h - used
+		local new_top = view.topline
+		while new_top > 1 and need > 0 do
+			new_top = new_top - 1
+			local l = vim.api.nvim_buf_get_lines(buf, new_top - 1, new_top, false)[1] or ""
+			need = need - line_rows(l)
+		end
+		if new_top ~= view.topline then
+			view.topline = new_top
+			view.topfill = 0
+			vim.fn.winrestview(view)
+		end
+	end)
+	clamping_wins[win] = nil
+end
+
 --- Open a docked inline reply box directly below `parent_win` (no floating pane, zero autocomplete popups).
 --- `<CR>` (Insert & Normal) and `<C-s>` submit; `<C-j>` / `<S-CR>` insert a newline; `<C-k>` focuses transcript.
 function M.open_inline_input(parent_win, opts)
@@ -575,13 +633,13 @@ function M.open_inline_input(parent_win, opts)
 			return
 		end
 		if current_notice then
-			vim.wo[win].winbar = "%#DiagnosticWarn# ⚠ "
+			vim.wo[win].winbar = "%#DiagnosticWarn# ⚠️ "
 				.. esc_wb(current_notice)
 				.. " %#WinBar# "
 				.. esc_wb(current_label)
 				.. "%<%#WinBar#%=%#Comment# <C-k>+O:Orca · <CR>:queue "
 		else
-			vim.wo[win].winbar = "%#OrcaBrand# ▸ Reply %#WinBar# "
+			vim.wo[win].winbar = "%#OrcaBrand# ✏️ Reply %#WinBar# "
 				.. esc_wb(current_label)
 				.. "%<%#WinBar#%=%#Comment# <CR>:send · <C-j>:nl · <C-k>:chat "
 		end
@@ -604,6 +662,34 @@ function M.open_inline_input(parent_win, opts)
 			return
 		end
 		vim.api.nvim_set_current_win(win)
+		if enter_insert ~= false and #vim.api.nvim_list_uis() > 0 then
+			vim.cmd("startinsert!")
+		end
+	end
+
+	local function append_lines(extra, enter_insert)
+		if not is_alive() or type(extra) ~= "table" or #extra == 0 then
+			return
+		end
+		local safe = M.sanitize_lines(extra)
+		local existing = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+		local is_empty = #existing == 0 or (#existing == 1 and vim.trim(existing[1] or "") == "")
+		local merged = {}
+		if not is_empty then
+			for _, l in ipairs(existing) do
+				table.insert(merged, l)
+			end
+			if vim.trim(merged[#merged] or "") ~= "" then
+				table.insert(merged, "")
+			end
+		end
+		for _, l in ipairs(safe) do
+			table.insert(merged, l)
+		end
+		table.insert(merged, "")
+		vim.api.nvim_buf_set_lines(buf, 0, -1, false, merged)
+		vim.api.nvim_set_current_win(win)
+		pcall(vim.api.nvim_win_set_cursor, win, { #merged, 0 })
 		if enter_insert ~= false and #vim.api.nvim_list_uis() > 0 then
 			vim.cmd("startinsert!")
 		end
@@ -686,6 +772,7 @@ function M.open_inline_input(parent_win, opts)
 		win = win,
 		is_alive = is_alive,
 		set_label = set_label,
+		append_lines = append_lines,
 		focus = focus,
 		clear = clear,
 		close = close,

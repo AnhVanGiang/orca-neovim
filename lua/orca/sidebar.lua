@@ -114,7 +114,7 @@ function M.open(opts)
 			return
 		end
 		local gs = state.global_status or { needs = 0, working = 0 }
-		local parts = { "%#OrcaBrand# ◆ Orca %#WinBar#" }
+		local parts = { "%#OrcaBrand# 🐋 Orca %#WinBar#" }
 		if (gs.needs or 0) > 0 then
 			table.insert(parts, " %#OrcaTreeNeedsYou#!" .. gs.needs .. "%#WinBar#")
 		end

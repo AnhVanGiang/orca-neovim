@@ -2,6 +2,8 @@
 
 ## Unreleased
 ### Added
+- **Visual quote-reply (`v`/`V` + `<CR>` or `r`) & scroll-bottom clamping:** Visually selecting any lines in docked Workspace Chat or `:Orca` Tab `3 Chat` and pressing `<CR>` (or `r`) automatically quotes them (`> ...`) into the inline reply box ready to type. Added wrap-aware `cli.clamp_scroll_bottom` so `zz`/`zt`/`<C-e>` never overscrolls past the bottom of chat transcripts into empty space.
+- **Lively icons across chat, hub & sidebars:** Replaced plain `Bot / Agent` headers with per-agent icons (`🪐 Antigravity`, `✨ Claude`, `⚡ Codex`, `✦ Gemini`, `🤖` fallback, `👤 You`, `🔧 Tools`, `❓`/`💬` prompts) and added crisp icons across `🐋 Orca` headers, the 6 hub tabs (`📋`, `🔀`, `💬`, `🤖`, `🧠`, `📄`), sidebar sections (`📌`, `🤖`, `🌿`, `💤`), and `:OrcaTabs`.
 - **2-pane `:Orca` hub & persistent 3-pane worktree tabs:** Added Orca-GUI-modeled left Bots & Workspaces sidebar (`lua/orca/tree.lua`, `lua/orca/sidebar.lua`) with hierarchical status rollup, active vs. collapsed `SLEEPING` workspaces, `S`/`<C-b>`/`<leader>oS`/`:OrcaSidebar` toggle, and `W` workspaces-section fold memory.
 - **In-place Chat & 50:50 worktree code tabs:** Pressing `<CR>` on a worktree/bot in `:Orca`'s left tree opens Tab `3 Chat` with a persistent 4-line inline bottom reply box (no floating composer, `blink.cmp`/`nvim-cmp` popups disabled). Pressing `e` opens a full 3-pane worktree tab (`[Orca Sidebar | 50% Dir Tree | 50% Live Chat + Inline Reply]`), reusing existing tabs without disturbing hidden panes or custom widths.
 - **Unified Quick Switcher (`<leader>ot` / `:OrcaTabs`):** Single fuzzy picker pinning `◆ Main Orca Hub` at `#1`, currently open worktree/diff tabs next, and remaining Orca workspaces below sorted by urgency (with `<C-x>` tab close).

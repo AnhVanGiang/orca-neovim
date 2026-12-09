@@ -620,7 +620,7 @@ function M.build_rows(all_wts, opts)
 		table.insert(rows, {
 			id = sec_id,
 			kind = "section",
-			label = string.format("PINNED (%d)", #pinned),
+			label = string.format("📌 PINNED (%d)", #pinned),
 			depth = 0,
 			prefix = "",
 			has_children = true,
@@ -660,7 +660,7 @@ function M.build_rows(all_wts, opts)
 		table.insert(rows, {
 			id = sec_id,
 			kind = "section",
-			label = string.format("BOTS (%d)", #bot_roots),
+			label = string.format("🤖 BOTS (%d)", #bot_roots),
 			depth = 0,
 			prefix = "",
 			has_children = true,
@@ -875,7 +875,7 @@ function M.build_rows(all_wts, opts)
 			table.insert(rows, {
 				id = sec_id,
 				kind = "section",
-				label = string.format("WORKSPACES (%d)", active_ws_count),
+				label = string.format("🌿 WORKSPACES (%d)", active_ws_count),
 				depth = 0,
 				prefix = "",
 				has_children = true,
@@ -893,7 +893,7 @@ function M.build_rows(all_wts, opts)
 			table.insert(rows, {
 				id = sec_id,
 				kind = "section",
-				label = string.format("SLEEPING (%d)", sleeping_ws_count),
+				label = string.format("💤 SLEEPING (%d)", sleeping_ws_count),
 				depth = 0,
 				prefix = "",
 				has_children = true,
