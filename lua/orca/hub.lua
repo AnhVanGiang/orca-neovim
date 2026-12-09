@@ -7,6 +7,7 @@ local bot_mod = require("orca.bot")
 local files_mod = require("orca.files")
 local tree_mod = require("orca.tree")
 local mru_mod = require("orca.mru")
+local seen_mod = require("orca.seen")
 local sidebar_mod = require("orca.sidebar")
 local notify_mod = require("orca.notify")
 local usage_mod = require("orca.usage")
@@ -1961,6 +1962,13 @@ function M.open(opts)
 			end
 			state.chat_err = nil
 			res = chat.merge_session_history(target_sid, res)
+			if is_visible() and TABS[state.tab].id == "chat" then
+				local seen_wt = state.selected_wt or state.family_root
+				if seen_wt and seen_mod.mark_seen(seen_wt) then
+					render_tree()
+					sidebar_mod.refresh_all()
+				end
+			end
 			local pending_q = chat.has_pending_question(res)
 			local st = res and res.state or ""
 			local lines = chat.format_chat_entries(res, { session_id = target_sid })
@@ -2251,6 +2259,11 @@ function M.open(opts)
 			stop_chat_poll()
 		else
 			state.chat_just_entered = true
+			local seen_wt = state.selected_wt or state.family_root
+			if seen_wt and seen_mod.mark_seen(seen_wt) then
+				render_tree()
+				sidebar_mod.refresh_all()
+			end
 		end
 		state.tab = next_tab
 		render()
@@ -3511,6 +3524,16 @@ function M.open(opts)
 				local pinned = mru_mod.toggle_pin(row.wt)
 				cli.notify((pinned and "Pinned " or "Unpinned ") .. (row.wt.displayName or row.label) .. " in ⭐ FREQUENT")
 				render_tree()
+			end
+		end, tmap)
+		vim.keymap.set("n", "u", function()
+			local row = current_tree_row()
+			if row and row.wt then
+				local cur_unread = row.status and (row.status.state == "unread" or row.status.unread == true)
+				local now_unseen = seen_mod.toggle(row.wt, cur_unread)
+				cli.notify((now_unseen and "Marked unread: " or "Marked seen: ") .. (row.wt.displayName or row.label))
+				render_tree()
+				sidebar_mod.refresh_all()
 			end
 		end, tmap)
 		vim.keymap.set("n", "m", function()

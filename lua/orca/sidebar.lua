@@ -1,6 +1,7 @@
 local cli = require("orca.cli")
 local tree_mod = require("orca.tree")
 local mru_mod = require("orca.mru")
+local seen_mod = require("orca.seen")
 local items_mod = require("orca.items")
 
 local M = {}
@@ -317,6 +318,15 @@ function M.open(opts)
 			render()
 		end
 	end, m)
+	vim.keymap.set("n", "u", function()
+		local row = current_row()
+		if row and row.wt then
+			local cur_unread = row.status and (row.status.state == "unread" or row.status.unread == true)
+			local now_unseen = seen_mod.toggle(row.wt, cur_unread)
+			cli.notify((now_unseen and "Marked unread: " or "Marked seen: ") .. (row.wt.displayName or row.label))
+			render()
+		end
+	end, m)
 	for slot = 1, 5 do
 		vim.keymap.set("n", tostring(slot), function()
 			require("orca").jump_frequent(slot)
@@ -471,6 +481,19 @@ function M.toggle(opts)
 	end
 	M.open(opts)
 	return true
+end
+
+--- Re-render all visible per-tab sidebars (e.g. after marking a workspace seen/unseen).
+function M.refresh_all()
+	for tp, h in pairs(sidebar_by_tab) do
+		if h and h.is_alive() then
+			if h.is_visible() then
+				h.render()
+			end
+		else
+			sidebar_by_tab[tp] = nil
+		end
+	end
 end
 
 --- Forward real-time Orca push events to any open per-tab sidebars.

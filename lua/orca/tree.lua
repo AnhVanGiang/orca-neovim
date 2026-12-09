@@ -1,4 +1,5 @@
 local cli = require("orca.cli")
+local seen_mod = require("orca.seen")
 
 local M = {}
 
@@ -264,7 +265,19 @@ function M.evaluate_worktree_status(wt, live_agents, bot_needs_count, live_ws_st
 	end
 
 	local needs = needs_agents + (tonumber(bot_needs_count) or 0)
-	local unread = ws_snap and (ws_snap.unread == true) or (wt.unread == true)
+	local activity_ms = math.max(
+		ws_snap and to_epoch_ms(ws_snap.lastActivityAt) or 0,
+		to_epoch_ms(wt.lastActivityAt),
+		to_epoch_ms(wt.updatedAt)
+	)
+	for _, entry in pairs(agent_map) do
+		activity_ms = math.max(activity_ms, entry.updated_ms or 0)
+	end
+	local orca_unread = ws_snap and (ws_snap.unread == true) or (wt.unread == true)
+	local unread = seen_mod.is_unseen(wt, {
+		orca_unread = orca_unread,
+		activity_ms = activity_ms,
+	})
 	local is_awake
 	if ws_snap then
 		is_awake = ws_snap.state == "active"
@@ -1059,9 +1072,15 @@ function M.apply_event(live, evt)
 			updatedAt = to_epoch_ms(evt.receivedAt or (os.time() * 1000)),
 			monotonicAt = vim.uv.now(),
 		}
+		local next_norm = normalize_agent_state(state)
 		for _, ws_id in ipairs(ws_ids) do
 			live.agents[ws_id] = live.agents[ws_id] or {}
+			local prev_entry = live.agents[ws_id][pane_key]
+			local prev_norm = prev_entry and normalize_agent_state(prev_entry.state) or nil
 			live.agents[ws_id][pane_key] = entry
+			if prev_norm == "working" and next_norm == "done" then
+				seen_mod.mark_unseen(ws_id, entry.updatedAt)
+			end
 		end
 		return {
 			changed = true,

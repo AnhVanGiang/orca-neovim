@@ -2835,6 +2835,18 @@ function M.open_dock(opts)
 			state.in_flight = false
 			res = merge_session_history(tgt.session_id, res)
 			state.last_res = res
+			if is_visible() then
+				local seen_wt = state.wt or (type(tgt) == "table" and tgt.wt) or nil
+				if seen_wt then
+					local ok_seen, seen_mod = pcall(require, "orca.seen")
+					if ok_seen and seen_mod.mark_seen(seen_wt) then
+						local ok_sb, sb = pcall(require, "orca.sidebar")
+						if ok_sb and sb.refresh_all then
+							sb.refresh_all()
+						end
+					end
+				end
+			end
 			local pending_q = has_pending_question(res)
 			state.pending_question = pending_q
 			state.running_tool = active_running_tool(res)

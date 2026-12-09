@@ -15,14 +15,17 @@ local items_mod = require("orca.items")
 local hub = require("orca.hub")
 local tree_mod = require("orca.tree")
 local mru_mod = require("orca.mru")
+local seen_mod = require("orca.seen")
 local notify_mod = require("orca.notify")
 local comments = require("orca.comments")
 local health = require("orca.health")
 local orca = require("orca")
 
--- Keep test MRU writes isolated from user state
+-- Keep test MRU & seen writes isolated from user state
 mru_mod._set_store_path(vim.fn.tempname() .. "_orca_test_mru.json")
 mru_mod.reset()
+seen_mod._set_store_path(vim.fn.tempname() .. "_orca_test_seen.json")
+seen_mod.reset()
 
 local passed = 0
 local failed = 0
@@ -2363,6 +2366,46 @@ test("tree.render_lines makes waiting-for-reply, unread, working, and done agent
 
 	local ny_hl = vim.api.nvim_get_hl(0, { name = "OrcaTreeNeedsYouName", link = false })
 	eq(ny_hl.bold, true)
+end)
+
+test("seen tracker marks workspaces unseen on working->done, clears on read in Neovim, and supports u toggle", function()
+	local dir = make_tmp_dir("seen-test")
+	local path = dir .. "/seen.json"
+	seen_mod._set_store_path(path)
+	seen_mod.reset()
+
+	local wt = { worktreeId = "wt-msg-1", workspaceKind = "git", repo = "acme", displayName = "chat-wt", unread = true, lastActivityAt = 1000 }
+	-- Unread from Orca starts UNSEEN
+	local st1 = tree_mod.evaluate_worktree_status(wt, {}, 0, nil)
+	eq(st1.state, "unread")
+	eq(st1.unread, true)
+
+	-- Opening/reading in Neovim marks it SEEN immediately (even though Orca still says unread = true)
+	seen_mod.mark_seen(wt)
+	local st2 = tree_mod.evaluate_worktree_status(wt, {}, 0, nil)
+	eq(st2.unread, false)
+
+	-- Persistence across reload
+	seen_mod._set_store_path(path)
+	local st2_reloaded = tree_mod.evaluate_worktree_status(wt, {}, 0, nil)
+	eq(st2_reloaded.unread, false)
+
+	-- Live working -> done transition flips workspace back to UNSEEN automatically
+	local live = tree_mod.new_live_state()
+	tree_mod.apply_event(live, { type = "agent.status.changed", workspaceId = "wt-msg-1", paneKey = "p1", state = "working" })
+	tree_mod.apply_event(live, { type = "agent.status.changed", workspaceId = "wt-msg-1", paneKey = "p1", state = "done" })
+	local st3 = tree_mod.evaluate_worktree_status(wt, live.agents, 0, nil)
+	eq(st3.state, "unread")
+	eq(st3.unread, true)
+
+	-- Manual toggle (`u`) marks SEEN, then UNSEEN again
+	eq(seen_mod.toggle(wt, true), false)
+	eq(tree_mod.evaluate_worktree_status(wt, {}, 0, nil).unread, false)
+	eq(seen_mod.toggle(wt, false), true)
+	eq(tree_mod.evaluate_worktree_status(wt, {}, 0, nil).unread, true)
+
+	seen_mod._set_store_path(vim.fn.tempname() .. "_orca_test_seen.json")
+	seen_mod.reset()
 end)
 
 -- Cleanup temp directories
