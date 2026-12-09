@@ -1266,6 +1266,55 @@ test("P0 regressions: best agent selection, poll reconciliation, per-bot statusl
 	cache.clear()
 end)
 
+test("items.open_item_detail handles multi-line descriptions and question.decisions cleanly", function()
+	local orig_run = cli.run
+	cli.run = function(args, cb)
+		if args[1] == "bot" and args[2] == "item" and args[3] == "show" then
+			cb({
+				item = {
+					number = 42,
+					title = "Split service by region",
+					status = "needs_you",
+					owner = { name = "demo-pm" },
+					doneMeans = "Each region has its own deployment",
+					description = "Line one of description\nLine two\n\n- bullet A\n- bullet B",
+					question = {
+						text = "Draft review ask:\nLine 2 of question",
+						decisions = {
+							{
+								question = "Post the review ask?",
+								replies = {
+									{ label = "Yes, post it", recommended = true },
+									{ label = "Skip" },
+								},
+							},
+						},
+					},
+					chat = { id = "chat-42" },
+				},
+				events = {},
+			}, nil)
+			return
+		end
+		cb({}, nil)
+	end
+
+	items_mod.open_item_detail(42, "demo-pm")
+	local buf = vim.api.nvim_get_current_buf()
+	local text = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
+	contains(text, "# #42 Split service by region")
+	contains(text, "Needs Your Decision")
+	contains(text, "Line 2 of question")
+	contains(text, "Post the review ask?")
+	contains(text, "Yes, post it _(recommended)_")
+	contains(text, "Line two")
+	eq(vim.fn.maparg("a", "n", false, true).buffer, 1)
+	eq(vim.fn.maparg("O", "n", false, true).buffer, 1)
+
+	vim.api.nvim_feedkeys("q", "x", false)
+	cli.run = orig_run
+end)
+
 -- Cleanup temp directories
 for _, d in ipairs(tmp_dirs) do
 	vim.fn.delete(d, "rf")

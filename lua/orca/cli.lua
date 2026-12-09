@@ -431,9 +431,25 @@ function M.session_address(session_id)
 	return "orca_session_id:" .. session_id
 end
 
+--- Split any strings containing CR/LF into flat single-line entries safe for `nvim_buf_set_lines`.
+function M.sanitize_lines(lines)
+	local out = {}
+	for _, raw in ipairs(lines or {}) do
+		local s = tostring(raw or ""):gsub("\r\n", "\n"):gsub("\r", "\n")
+		if s:find("\n", 1, true) then
+			for _, sub in ipairs(vim.split(s, "\n", { plain = true })) do
+				table.insert(out, sub)
+			end
+		else
+			table.insert(out, s)
+		end
+	end
+	return out
+end
+
 --- Open a centered scratch markdown floating window.
 function M.open_float(opts)
-	local lines = opts.lines or {}
+	local lines = M.sanitize_lines(opts.lines or {})
 	local buf = vim.api.nvim_create_buf(false, true)
 	vim.bo[buf].buftype = "nofile"
 	vim.bo[buf].bufhidden = "wipe"
@@ -481,7 +497,7 @@ function M.open_composer(opts)
 	vim.bo[buf].swapfile = false
 	vim.bo[buf].filetype = opts.ft or "markdown"
 	if type(opts.initial_lines) == "table" and #opts.initial_lines > 0 then
-		vim.api.nvim_buf_set_lines(buf, 0, -1, false, opts.initial_lines)
+		vim.api.nvim_buf_set_lines(buf, 0, -1, false, M.sanitize_lines(opts.initial_lines))
 	end
 
 	local width = math.min(opts.width or 76, math.floor(vim.o.columns * 0.8))

@@ -60,56 +60,129 @@ local function latest_ask_from_events(events)
 	return nil
 end
 
+local function append_multiline(lines, text)
+	if type(text) ~= "string" or text == "" then
+		return
+	end
+	for _, sub in ipairs(cli.sanitize_lines({ text })) do
+		table.insert(lines, sub)
+	end
+end
+
+--- Normalize both Orca item question schemas into a unified `{ context, questions = { { prompt, options = { { label, detail, recommended } } } } }`.
+--- Supports:
+---   1) `item.question = { text, gist, decisions = { { question, replies = { { label, detail, recommended } } } } }`
+---   2) `ask = { context, questions = { { prompt, options = { { label, detail } }, recommended = 0|1 } } }`
+local function normalize_ask(raw_question, events)
+	local raw = (type(raw_question) == "table" and raw_question) or latest_ask_from_events(events)
+	if type(raw) ~= "table" then
+		return nil
+	end
+	local out = {
+		context = (type(raw.text) == "string" and raw.text ~= "" and raw.text)
+			or (type(raw.context) == "string" and raw.context ~= "" and raw.context)
+			or (type(raw.gist) == "string" and raw.gist ~= "" and raw.gist)
+			or nil,
+		questions = {},
+	}
+	if type(raw.decisions) == "table" and #raw.decisions > 0 then
+		for _, d in ipairs(raw.decisions) do
+			local opts = {}
+			for _, rep in ipairs(d.replies or {}) do
+				table.insert(opts, {
+					label = rep.label or "",
+					detail = rep.detail,
+					recommended = rep.recommended == true,
+				})
+			end
+			table.insert(out.questions, {
+				prompt = d.question or d.prompt or "",
+				options = opts,
+			})
+		end
+	elseif type(raw.questions) == "table" and #raw.questions > 0 then
+		for _, q in ipairs(raw.questions) do
+			local opts = {}
+			local raw_rec = q.recommended
+			for oi, opt in ipairs(q.options or {}) do
+				-- Orca emits 0-based `recommended` in events (e.g. 0 = first option); support boolean on option too.
+				local is_rec = opt.recommended == true
+					or (type(raw_rec) == "number" and ((raw_rec == 0 and oi == 1) or raw_rec == oi - 1))
+				table.insert(opts, {
+					label = opt.label or "",
+					detail = opt.detail,
+					recommended = is_rec,
+				})
+			end
+			table.insert(out.questions, {
+				prompt = q.prompt or q.question or "",
+				options = opts,
+			})
+		end
+	end
+	if not out.context and #out.questions == 0 then
+		return nil
+	end
+	return out
+end
+
 local function format_item_preview(item)
 	local lines = {
-		string.format("# #%d %s", item.number or 0, item.title or ""),
+		string.format("# #%d %s", item.number or 0, (item.title or ""):gsub("[\r\n]+", " ")),
 		"",
 		string.format("- **Bot:** %s", item._botName or (item.owner and item.owner.name) or ""),
 		string.format("- **Status:** `%s`", item.status or ""),
 	}
 	if type(item.doneMeans) == "string" and item.doneMeans ~= "" then
-		table.insert(lines, "- **Done means:** " .. item.doneMeans)
+		append_multiline(lines, "- **Done means:** " .. item.doneMeans)
 	end
 	if type(item.wait) == "table" and type(item.wait.text) == "string" and item.wait.text ~= "" then
-		table.insert(lines, "- **Waiting on:** " .. item.wait.text)
-	end
-	if type(item.description) == "string" and item.description ~= "" then
-		table.insert(lines, "")
-		table.insert(lines, item.description)
-	end
-	if type(item.links) == "table" and #item.links > 0 then
-		table.insert(lines, "")
-		table.insert(lines, "## Links")
-		for _, lk in ipairs(item.links) do
-			local title = lk.title or lk.ref or lk.kind or "link"
-			local state = lk.state and (" [" .. lk.state .. "]") or ""
-			table.insert(lines, string.format("- **%s**%s", title, state))
-			if type(lk.report) == "table" and type(lk.report.subject) == "string" then
-				table.insert(lines, "  - " .. lk.report.subject)
-			end
-		end
+		append_multiline(lines, "- **Waiting on:** " .. item.wait.text)
 	end
 	return lines
 end
 
 local function format_item_detail(item, events)
 	local lines = format_item_preview(item)
-	local ask = (type(item.question) == "table" and item.question) or latest_ask_from_events(events)
+	local ask = normalize_ask(item.question, events)
 
-	if ask and type(ask.questions) == "table" and #ask.questions > 0 then
+	-- Show active question/decisions first so the user immediately sees what needs a decision
+	if ask then
 		table.insert(lines, "")
-		table.insert(lines, "## Questions for you (press `a` to answer)")
+		table.insert(lines, "## Needs Your Decision (press `a` to answer)")
 		if type(ask.context) == "string" and ask.context ~= "" then
 			table.insert(lines, "")
-			table.insert(lines, ask.context)
+			append_multiline(lines, ask.context)
 		end
-		for idx, q in ipairs(ask.questions) do
-			table.insert(lines, "")
-			table.insert(lines, string.format("%d. **%s**", idx, q.prompt or ""))
-			for oi, opt in ipairs(q.options or {}) do
-				local rec = q.recommended == oi and " _(recommended)_" or ""
-				local detail = (type(opt.detail) == "string" and opt.detail ~= "") and (" — " .. opt.detail) or ""
-				table.insert(lines, string.format("   - %s%s%s", opt.label or "", detail, rec))
+		if #ask.questions > 0 then
+			for idx, q in ipairs(ask.questions) do
+				table.insert(lines, "")
+				table.insert(lines, string.format("%d. **%s**", idx, (q.prompt or ""):gsub("[\r\n]+", " ")))
+				for _, opt in ipairs(q.options or {}) do
+					local rec = opt.recommended and " _(recommended)_" or ""
+					local detail = (type(opt.detail) == "string" and opt.detail ~= "") and (" — " .. opt.detail) or ""
+					append_multiline(lines, string.format("   - %s%s%s", opt.label or "", detail, rec))
+				end
+			end
+		end
+	end
+
+	if type(item.description) == "string" and item.description ~= "" then
+		table.insert(lines, "")
+		table.insert(lines, "## Description")
+		table.insert(lines, "")
+		append_multiline(lines, item.description)
+	end
+
+	if type(item.links) == "table" and #item.links > 0 then
+		table.insert(lines, "")
+		table.insert(lines, "## Links")
+		for _, lk in ipairs(item.links) do
+			local title = (lk.title or lk.ref or lk.kind or "link"):gsub("[\r\n]+", " ")
+			local state = lk.state and (" [" .. lk.state .. "]") or ""
+			table.insert(lines, string.format("- **%s**%s", title, state))
+			if type(lk.report) == "table" and type(lk.report.subject) == "string" then
+				append_multiline(lines, "  - " .. lk.report.subject)
 			end
 		end
 	end
@@ -123,7 +196,7 @@ local function format_item_detail(item, events)
 			local actor = (ev.actor and ev.actor.kind) or "event"
 			local text = ev.data and (ev.data.text or ev.data.status or ev.data.title) or ""
 			if text ~= "" then
-				table.insert(lines, string.format("- **[%s / %s]** %s", actor, ev.kind or "", text:gsub("\n", " "):sub(1, 220)))
+				table.insert(lines, string.format("- **[%s / %s]** %s", actor, ev.kind or "", text:gsub("[\r\n]+", " "):sub(1, 220)))
 			end
 		end
 	end
@@ -178,7 +251,7 @@ local function answer_item(item, ask, opts)
 		for oi, opt in ipairs(q.options or {}) do
 			local label = opt.label or ""
 			local detail = (type(opt.detail) == "string" and opt.detail ~= "") and (" — " .. opt.detail) or ""
-			local rec = q.recommended == oi and " (Recommended)" or ""
+			local rec = (opt.recommended == true or q.recommended == oi) and " (Recommended)" or ""
 			table.insert(choices, { label = label, display = label .. detail .. rec })
 		end
 		table.insert(choices, { label = "__custom__", display = "Custom multi-line reply..." })
@@ -366,7 +439,7 @@ local function show_items_picker(all_items, opts)
 			item = it,
 			badge = badge,
 			bot_name = bname,
-			preview = { text = table.concat(format_item_preview(it), "\n"), ft = "markdown" },
+			preview = { text = table.concat((format_item_detail(it, nil)), "\n"), ft = "markdown" },
 		})
 	end
 

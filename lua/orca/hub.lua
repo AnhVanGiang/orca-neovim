@@ -943,7 +943,8 @@ function M.open(opts)
 		state.tree_row_map = {}
 
 		local function push_line(text, segs, row)
-			table.insert(lines, text)
+			local safe = tostring(text or ""):gsub("[\r\n]+", " ")
+			table.insert(lines, safe)
 			local lnum = #lines
 			if row then
 				state.tree_row_map[lnum] = row
@@ -1127,7 +1128,8 @@ function M.open(opts)
 		state.row_map = {}
 
 		local function add_line(text, segments, entry)
-			table.insert(lines, text)
+			local safe = tostring(text or ""):gsub("[\r\n]+", " ")
+			table.insert(lines, safe)
 			local row_idx = #lines
 			if entry then
 				state.row_map[row_idx] = entry
