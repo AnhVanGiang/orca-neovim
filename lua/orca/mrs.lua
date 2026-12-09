@@ -79,17 +79,21 @@ local function resolve_base_ref(path, target_branch, cb)
 end
 
 --- Open diffview.nvim for a worktree's branch diff in a new Neovim tab :tcd'd to that worktree.
-function M.open_diffview(path, target_branch)
+---@param path string
+---@param target_branch string|nil
+---@param head_ref string|nil Optional head ref (defaults to "HEAD")
+function M.open_diffview(path, target_branch, head_ref)
 	if type(path) ~= "string" or path == "" then
 		cli.notify("No path for this workspace", vim.log.levels.WARN)
 		return
 	end
+	local head = (type(head_ref) == "string" and head_ref ~= "") and head_ref or "HEAD"
 	resolve_base_ref(path, target_branch, function(base_ref)
 		local ok, err = pcall(function()
 			vim.cmd.tabnew()
 			local scratch_tab = vim.api.nvim_get_current_tabpage()
 			vim.cmd.tcd(vim.fn.fnameescape(path))
-			vim.cmd("DiffviewOpen " .. vim.fn.fnameescape(base_ref .. "...HEAD"))
+			vim.cmd("DiffviewOpen " .. vim.fn.fnameescape(base_ref .. "..." .. head))
 			-- DiffviewOpen creates its own tabpage; clean up the empty scratch tab if it did.
 			if vim.api.nvim_get_current_tabpage() ~= scratch_tab and vim.api.nvim_tabpage_is_valid(scratch_tab) then
 				local wins = vim.api.nvim_tabpage_list_wins(scratch_tab)
@@ -104,6 +108,165 @@ function M.open_diffview(path, target_branch)
 		if not ok then
 			cli.notify("DiffviewOpen failed: " .. tostring(err), vim.log.levels.ERROR)
 		end
+	end)
+end
+
+local function normalize_repo_slug(s)
+	if type(s) ~= "string" then
+		return ""
+	end
+	local cleaned = s:gsub("%.git$", ""):gsub("^/+", ""):gsub("/+$", ""):lower()
+	return cleaned
+end
+
+--- Pick the best local git worktree for an MR/PR (`exact_branch` match preferred, else matching repo).
+---@param wts table[]
+---@param mr_info table { repo?, repo_path?, source_branch?, target_branch? }
+---@return table|nil wt, boolean exact_branch
+function M.find_worktree_for_mr(wts, mr_info)
+	if type(wts) ~= "table" or type(mr_info) ~= "table" then
+		return nil, false
+	end
+	local src = type(mr_info.source_branch) == "string" and cli.short_branch(mr_info.source_branch) or ""
+	local want_repo = normalize_repo_slug(mr_info.repo)
+	local want_path = normalize_repo_slug(mr_info.repo_path)
+	local want_tail = want_path ~= "" and want_path:match("([^/]+)$") or want_repo
+
+	local function repo_matches(wt)
+		if want_repo == "" and want_tail == "" then
+			return true
+		end
+		local wt_repo = normalize_repo_slug(cli.repo_label(wt))
+		local wt_proj = normalize_repo_slug(wt.projectId)
+		local wt_base = type(wt.path) == "string" and normalize_repo_slug(vim.fs.basename(wt.path)) or ""
+		if want_repo ~= "" and (wt_repo == want_repo or wt_base == want_repo) then
+			return true
+		end
+		if want_tail ~= "" and (wt_repo == want_tail or wt_base == want_tail) then
+			return true
+		end
+		if want_path ~= "" and wt_proj ~= "" and wt_proj:find(want_path, 1, true) then
+			return true
+		end
+		return false
+	end
+
+	local repo_fallback = nil
+	local branch_fallback = nil
+	for _, wt in ipairs(wts) do
+		if type(wt) == "table" and not cli.is_folder_workspace(wt) and type(wt.path) == "string" and wt.path ~= "" then
+			local br = cli.short_branch(wt.branch)
+			local r_ok = repo_matches(wt)
+			if src ~= "" and br == src then
+				if r_ok then
+					return wt, true
+				elseif not branch_fallback then
+					branch_fallback = wt
+				end
+			end
+			if r_ok and not repo_fallback then
+				repo_fallback = wt
+			end
+		end
+	end
+	if branch_fallback then
+		return branch_fallback, true
+	end
+	return repo_fallback, false
+end
+
+--- Open native Neovim DiffviewOpen for an MR/PR (uses checked-out worktree if present, else fetches MR ref into local repo without touching working tree).
+function M.open_mr_diffview(mr_info)
+	if type(mr_info) ~= "table" then
+		return
+	end
+	local label = (mr_info.repo or "MR") .. " " .. (mr_info.ref or (mr_info.number and ("!" .. tostring(mr_info.number)) or ""))
+	cli.list_workspaces(function(wts, err)
+		if err or type(wts) ~= "table" then
+			cli.notify("Could not list Orca workspaces to locate repo for " .. label, vim.log.levels.WARN)
+			return
+		end
+		local active_wts = vim.tbl_filter(function(w)
+			return type(w) == "table" and not w.isArchived and type(w.path) == "string" and vim.uv.fs_stat(w.path) ~= nil
+		end, wts)
+		local wt, exact_branch = M.find_worktree_for_mr(active_wts, mr_info)
+		if not wt then
+			cli.notify(
+				"No local git worktree found for " .. label .. " — press d for unified diff or b for browser",
+				vim.log.levels.WARN
+			)
+			return
+		end
+		local target = (type(mr_info.target_branch) == "string" and mr_info.target_branch ~= "") and mr_info.target_branch or "main"
+		if exact_branch then
+			M.open_diffview(wt.path, target, "HEAD")
+			return
+		end
+
+		-- Matching local repo found on a different branch: fetch MR/branch ref non-destructively and open DiffviewOpen!
+		local src = type(mr_info.source_branch) == "string" and cli.short_branch(mr_info.source_branch) or ""
+		local num = tonumber(mr_info.number)
+		local fetch_specs = {}
+		if target ~= "" then
+			table.insert(fetch_specs, target)
+		end
+		local head_ref = nil
+		if src ~= "" then
+			table.insert(fetch_specs, src)
+			head_ref = "origin/" .. src
+		elseif num and mr_info.forge == "gitlab" then
+			local mr_ref = "refs/remotes/origin/orca-mr-" .. tostring(num)
+			table.insert(fetch_specs, string.format("merge-requests/%d/head:%s", num, mr_ref))
+			head_ref = mr_ref
+		elseif num and mr_info.forge == "github" then
+			local pr_ref = "refs/remotes/origin/orca-pr-" .. tostring(num)
+			table.insert(fetch_specs, string.format("pull/%d/head:%s", num, pr_ref))
+			head_ref = pr_ref
+		end
+		if not head_ref then
+			M.open_diffview(wt.path, target, "HEAD")
+			return
+		end
+
+		cli.notify("Fetching git refs for " .. label .. "…")
+		local cmd = { "git", "-C", wt.path, "fetch", "--quiet", "origin" }
+		for _, spec in ipairs(fetch_specs) do
+			table.insert(cmd, spec)
+		end
+		vim.system(cmd, { text = true, timeout = 20000 }, function(res)
+			vim.schedule(function()
+				if res.code == 0 then
+					M.open_diffview(wt.path, target, head_ref)
+					return
+				end
+				-- Fallback: fetch by MR/PR ref directly (works for fork MRs or deleted source branches)
+				if num then
+					local fallback_ref = mr_info.forge == "github"
+							and string.format("pull/%d/head:refs/remotes/origin/orca-pr-%d", num, num)
+						or string.format("merge-requests/%d/head:refs/remotes/origin/orca-mr-%d", num, num)
+					local resolved_head = mr_info.forge == "github"
+							and ("refs/remotes/origin/orca-pr-" .. tostring(num))
+						or ("refs/remotes/origin/orca-mr-" .. tostring(num))
+					vim.system({ "git", "-C", wt.path, "fetch", "--quiet", "origin", target, fallback_ref }, { text = true, timeout = 20000 }, function(res2)
+						vim.schedule(function()
+							if res2.code == 0 then
+								M.open_diffview(wt.path, target, resolved_head)
+							else
+								cli.notify(
+									"Could not fetch git ref for " .. label .. ": " .. vim.trim(res2.stderr or res.stderr or "git fetch failed"),
+									vim.log.levels.WARN
+								)
+							end
+						end)
+					end)
+				else
+					cli.notify(
+						"Could not fetch branch `" .. src .. "` for " .. label .. ": " .. vim.trim(res.stderr or "git fetch failed"),
+						vim.log.levels.WARN
+					)
+				end
+			end)
+		end)
 	end)
 end
 

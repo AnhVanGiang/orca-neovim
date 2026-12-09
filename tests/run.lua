@@ -2051,6 +2051,86 @@ test("usage parses Orca rateLimits, formats bottom statusbar, and renders 1-line
 	usage_mod._set_cached_raw(nil)
 end)
 
+test("items caches MR view/diff and mrs.find_worktree_for_mr resolves exact branch or local repo for D DiffviewOpen", function()
+	cache.clear()
+	local orig_system = vim.system
+	local orig_exec = vim.fn.executable
+	local calls = 0
+
+	vim.fn.executable = function(bin)
+		if bin == "glab" then
+			return 1
+		end
+		return orig_exec(bin)
+	end
+	vim.system = function(cmd, _opts, cb)
+		calls = calls + 1
+		local is_diff = cmd[3] == "diff"
+		vim.schedule(function()
+			cb({
+				code = 0,
+				stdout = is_diff and "diff --git a/a.lua b/a.lua\n+local x = 1\n"
+					or '{"title":"Demo MR","state":"opened","source_branch":"feat/demo","target_branch":"main"}',
+				stderr = "",
+			})
+		end)
+	end
+
+	local att = {
+		kind = "mr",
+		forge = "gitlab",
+		repo = "acme-api",
+		repo_path = "group/acme-api",
+		number = 42,
+		ref = "!42",
+		url = "https://gitlab.example.com/group/acme-api/-/merge_requests/42",
+	}
+
+	local diff1, diff2, diff3 = nil, nil, nil
+	items_mod.fetch_mr_diff(att, function(lines)
+		diff1 = lines
+	end)
+	vim.wait(1000, function()
+		return diff1 ~= nil
+	end)
+	eq(calls, 1)
+	contains(table.concat(diff1, "\n"), "+local x = 1")
+
+	-- Second call hits cache synchronously without invoking vim.system again
+	items_mod.fetch_mr_diff(att, function(lines)
+		diff2 = lines
+	end)
+	eq(diff2 ~= nil, true)
+	eq(calls, 1)
+
+	-- Explicit force = true bypasses cache and re-fetches
+	items_mod.fetch_mr_diff(att, function(lines)
+		diff3 = lines
+	end, { force = true })
+	vim.wait(1000, function()
+		return diff3 ~= nil
+	end)
+	eq(calls, 2)
+
+	vim.system = orig_system
+	vim.fn.executable = orig_exec
+	cache.clear()
+
+	-- mrs.find_worktree_for_mr prefers exact branch match, else falls back to local repo worktree
+	local wts = {
+		{ worktreeId = "wt-main", workspaceKind = "git", repo = "acme-api", branch = "main", path = "/tmp/acme-main" },
+		{ worktreeId = "wt-feat", workspaceKind = "git", repo = "acme-api", branch = "feat/demo", path = "/tmp/acme-feat" },
+		{ worktreeId = "wt-other", workspaceKind = "git", repo = "other-repo", branch = "main", path = "/tmp/other" },
+	}
+	local matched, exact = mrs.find_worktree_for_mr(wts, { repo = "acme-api", repo_path = "group/acme-api", source_branch = "feat/demo" })
+	eq(matched.worktreeId, "wt-feat")
+	eq(exact, true)
+
+	local fallback, exact2 = mrs.find_worktree_for_mr(wts, { repo = "acme-api", repo_path = "group/acme-api", source_branch = "feat/unfetched" })
+	eq(fallback.worktreeId, "wt-main")
+	eq(exact2, false)
+end)
+
 -- Cleanup temp directories
 for _, d in ipairs(tmp_dirs) do
 	vim.fn.delete(d, "rf")

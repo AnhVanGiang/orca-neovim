@@ -3166,6 +3166,15 @@ function M.open(opts)
 		end
 	end, map_opts)
 
+	vim.keymap.set("n", "D", function()
+		local entry = current_row_entry()
+		if entry and entry.kind == "item" then
+			items_mod.pick_attachments(entry.item, nil, { only_kind = "mr", native_diff = true })
+		elseif entry and entry.kind == "mr" and entry.mr and entry.mr.wt then
+			mrs_mod.open_diffview(entry.mr.wt.path, entry.mr.target_branch)
+		end
+	end, map_opts)
+
 	vim.keymap.set("n", "b", function()
 		local entry = current_row_entry()
 		if entry and entry.kind == "mr" and entry.mr.web_url ~= "" then

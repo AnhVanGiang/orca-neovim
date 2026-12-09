@@ -1,6 +1,7 @@
 local cli = require("orca.cli")
 local chat = require("orca.chat")
 local cache = require("orca.cache")
+local mrs_mod = require("orca.mrs")
 
 local M = {
 	last_needs_you_count = 0,
@@ -383,89 +384,16 @@ local function open_scratch_tab(uri, title_bar, lines, ft)
 	return buf, win
 end
 
---- Open an attached MR/PR in a new Neovim tab with live details (`glab`/`gh`), `d` diff split, and `b` browser.
-local function open_mr_tab(att)
-	local label = (att.repo or "MR") .. " " .. (att.ref or "")
-	local uri = "orca://mr/" .. (att.repo or "repo"):gsub("[^%w%-%._]", "_") .. "_" .. tostring(att.number or "0")
-	local wb = "%#OrcaBrand# 🔀 "
-		.. label:gsub("%%", "%%%%")
-		.. " %#WinBar#%%=%#Comment# d:diff · b:browser · q:close "
-	local buf, win = open_scratch_tab(uri, wb, {
-		"# 🔀 " .. label,
-		"",
-		"- **URL:** " .. tostring(att.url or ""),
-		"",
-		"_Loading MR/PR details..._",
-	}, "markdown")
-
-	local function set_buf_lines(new_lines)
-		if not vim.api.nvim_buf_is_valid(buf) then
-			return
-		end
-		vim.bo[buf].modifiable = true
-		vim.api.nvim_buf_set_lines(buf, 0, -1, false, cli.sanitize_lines(new_lines))
-		vim.bo[buf].modifiable = false
+local function mr_cache_id(att)
+	if type(att) ~= "table" then
+		return ""
 	end
+	return tostring(att.url or ((att.repo_path or att.repo or "repo") .. "#" .. tostring(att.number or "0")))
+end
 
-	vim.keymap.set("n", "b", function()
-		if att.url then
-			vim.ui.open(att.url)
-		end
-	end, { buffer = buf, nowait = true, silent = true })
-
-	vim.keymap.set("n", "d", function()
-		local diff_cmd = nil
-		if att.forge == "gitlab" and vim.fn.executable("glab") == 1 and att.number and att.repo_path then
-			diff_cmd = { "glab", "mr", "diff", tostring(att.number), "--repo", att.repo_path }
-		elseif att.forge == "github" and vim.fn.executable("gh") == 1 and att.url then
-			diff_cmd = { "gh", "pr", "diff", att.url }
-		end
-		if not diff_cmd then
-			cli.notify("No glab/gh CLI available for MR diff — opening in browser", vim.log.levels.INFO)
-			if att.url then
-				vim.ui.open(att.url)
-			end
-			return
-		end
-		cli.notify("Loading diff for " .. label .. "…")
-		vim.system(diff_cmd, { text = true, timeout = 20000 }, function(res)
-			vim.schedule(function()
-				if res.code ~= 0 then
-					cli.notify("Failed to load diff: " .. vim.trim(res.stderr or "error"), vim.log.levels.WARN)
-					return
-				end
-				local diff_lines = cli.sanitize_lines({ res.stdout or "" })
-				if #diff_lines == 0 then
-					diff_lines = { "# Empty diff" }
-				end
-				local dbuf = vim.api.nvim_create_buf(false, true)
-				vim.bo[dbuf].buftype = "nofile"
-				vim.bo[dbuf].bufhidden = "wipe"
-				vim.bo[dbuf].swapfile = false
-				vim.bo[dbuf].filetype = "diff"
-				pcall(vim.api.nvim_buf_set_name, dbuf, uri .. "/diff")
-				vim.api.nvim_buf_set_lines(dbuf, 0, -1, false, diff_lines)
-				vim.bo[dbuf].modifiable = false
-				local target_win = vim.api.nvim_win_is_valid(win) and win or vim.api.nvim_get_current_win()
-				local dwin = vim.api.nvim_open_win(dbuf, true, { split = "right", win = target_win })
-				vim.wo[dwin].wrap = false
-				vim.wo[dwin].winbar = "%#OrcaBrand# 🔀 Diff · "
-					.. label:gsub("%%", "%%%%")
-					.. " %#WinBar#%%=%#Comment# b:browser · q:close "
-				vim.keymap.set("n", "q", function()
-					if vim.api.nvim_win_is_valid(dwin) then
-						pcall(vim.api.nvim_win_close, dwin, true)
-					end
-				end, { buffer = dbuf, nowait = true, silent = true })
-				vim.keymap.set("n", "b", function()
-					if att.url then
-						vim.ui.open(att.url)
-					end
-				end, { buffer = dbuf, nowait = true, silent = true })
-			end)
-		end)
-	end, { buffer = buf, nowait = true, silent = true })
-
+--- Cached MR/PR metadata fetch (`glab mr view` / `gh pr view`) backed by `orca.cache`.
+local function fetch_mr_view(att, cb, opts)
+	opts = opts or {}
 	local view_cmd = nil
 	if att.forge == "gitlab" and vim.fn.executable("glab") == 1 and att.number and att.repo_path then
 		view_cmd = { "glab", "mr", "view", tostring(att.number), "--repo", att.repo_path, "--output", "json" }
@@ -480,84 +408,312 @@ local function open_mr_tab(att)
 		}
 	end
 	if not view_cmd then
-		set_buf_lines({
-			"# 🔀 " .. label,
-			"",
-			"- **URL:** " .. tostring(att.url or ""),
-			"",
-			"_Install `glab` (GitLab) or `gh` (GitHub) to preview MR details & diffs inside Neovim. Press `b` to open in browser._",
-		})
+		cb(nil, "no_cli")
 		return
 	end
+	local key = "mr_view:" .. mr_cache_id(att)
+	cache.fetch(key, {
+		ttl = 120,
+		force = opts.force == true,
+		on_refresh = opts.on_refresh,
+	}, function(done)
+		vim.system(view_cmd, { text = true, timeout = 15000 }, function(res)
+			vim.schedule(function()
+				if res.code ~= 0 or not res.stdout or vim.trim(res.stdout) == "" then
+					done(nil, vim.trim(res.stderr or "CLI error"))
+					return
+				end
+				local ok_json, data = pcall(vim.json.decode, res.stdout)
+				if not ok_json or type(data) ~= "table" then
+					done(nil, "Invalid JSON from forge CLI")
+					return
+				end
+				done(cli.strip_nil(data), nil)
+			end)
+		end)
+	end, function(data, err, info)
+		cb(data, err, info)
+	end)
+end
 
-	vim.system(view_cmd, { text = true, timeout = 15000 }, function(res)
-		vim.schedule(function()
+--- Cached MR/PR unified diff fetch (`glab mr diff` / `gh pr diff`) backed by `orca.cache`.
+local function fetch_mr_diff(att, cb, opts)
+	opts = opts or {}
+	local diff_cmd = nil
+	if att.forge == "gitlab" and vim.fn.executable("glab") == 1 and att.number and att.repo_path then
+		diff_cmd = { "glab", "mr", "diff", tostring(att.number), "--repo", att.repo_path }
+	elseif att.forge == "github" and vim.fn.executable("gh") == 1 and att.url then
+		diff_cmd = { "gh", "pr", "diff", att.url }
+	end
+	if not diff_cmd then
+		cb(nil, "no_cli")
+		return
+	end
+	local key = "mr_diff:" .. mr_cache_id(att)
+	cache.fetch(key, {
+		ttl = 120,
+		force = opts.force == true,
+		on_refresh = opts.on_refresh,
+	}, function(done)
+		vim.system(diff_cmd, { text = true, timeout = 20000 }, function(res)
+			vim.schedule(function()
+				if res.code ~= 0 then
+					done(nil, vim.trim(res.stderr or "CLI error"))
+					return
+				end
+				local lines = cli.sanitize_lines({ res.stdout or "" })
+				if #lines == 0 then
+					lines = { "# Empty diff" }
+				end
+				done(lines, nil)
+			end)
+		end)
+	end, function(lines, err, info)
+		cb(lines, err, info)
+	end)
+end
+
+--- Open native Neovim DiffviewOpen for an attached MR (resolves branches from cached MR view if needed).
+local function open_mr_native_diff(att, mr_data)
+	local function launch(data)
+		local src = type(data) == "table" and (data.source_branch or data.headRefName) or att.source_branch
+		local tgt = type(data) == "table" and (data.target_branch or data.baseRefName) or att.target_branch
+		mrs_mod.open_mr_diffview({
+			repo = att.repo,
+			repo_path = att.repo_path,
+			ref = att.ref,
+			number = att.number,
+			forge = att.forge,
+			url = att.url,
+			source_branch = src,
+			target_branch = tgt,
+		})
+	end
+	if type(mr_data) == "table" and (mr_data.source_branch or mr_data.headRefName) then
+		launch(mr_data)
+		return
+	end
+	fetch_mr_view(att, function(data)
+		launch(data)
+	end)
+end
+
+--- Open an attached MR/PR in a new Neovim tab with cached details (`glab`/`gh`), `d` cached diff split, `D` native DiffviewOpen, `r` refresh, and `b` browser.
+local function open_mr_tab(att)
+	local label = (att.repo or "MR") .. " " .. (att.ref or "")
+	local uri = "orca://mr/" .. (att.repo or "repo"):gsub("[^%w%-%._]", "_") .. "_" .. tostring(att.number or "0")
+	local wb = "%#OrcaBrand# 🔀 "
+		.. label:gsub("%%", "%%%%")
+		.. " %#WinBar#%%=%#Comment# d:diff · D:git diffview · r:refresh · b:browser · q:close "
+	local buf, win = open_scratch_tab(uri, wb, {
+		"# 🔀 " .. label,
+		"",
+		"- **URL:** " .. tostring(att.url or ""),
+		"",
+		"_Loading MR/PR details..._",
+	}, "markdown")
+
+	local latest_mr_data = nil
+	local diff_buf = nil
+	local diff_win = nil
+
+	local function set_buf_lines(target_buf, new_lines)
+		if not (target_buf and vim.api.nvim_buf_is_valid(target_buf)) then
+			return
+		end
+		vim.bo[target_buf].modifiable = true
+		vim.api.nvim_buf_set_lines(target_buf, 0, -1, false, cli.sanitize_lines(new_lines))
+		vim.bo[target_buf].modifiable = false
+	end
+
+	local function render_mr_data(data)
+		latest_mr_data = data
+		local title = data.title or label
+		local state = data.state or ""
+		local draft = (data.draft == true or data.isDraft == true) and " [Draft]" or ""
+		local author = type(data.author) == "table" and (data.author.username or data.author.login or data.author.name) or ""
+		local src = data.source_branch or data.headRefName or ""
+		local tgt = data.target_branch or data.baseRefName or ""
+		local desc = data.description or data.body or ""
+		local out_lines = {
+			"# 🔀 " .. (att.ref or "") .. " " .. tostring(title) .. draft,
+			"",
+			"- **State:** `" .. tostring(state) .. "`"
+				.. (author ~= "" and (" · **Author:** @" .. author) or ""),
+			(src ~= "" and tgt ~= "") and ("- **Branch:** `" .. src .. "` → `" .. tgt .. "`") or nil,
+			"- **URL:** " .. tostring(data.web_url or data.url or att.url or ""),
+			"- **Actions:** `d` cached unified diff · `D` native Neovim DiffviewOpen · `r` refresh · `b` browser · `q` close",
+			"",
+			"---",
+			"",
+		}
+		local clean_out = {}
+		for _, l in ipairs(out_lines) do
+			if l ~= nil then
+				table.insert(clean_out, l)
+			end
+		end
+		if type(desc) == "string" and vim.trim(desc) ~= "" then
+			append_multiline(clean_out, desc)
+		else
+			table.insert(clean_out, "_No description._")
+		end
+		if type(data.files) == "table" and #data.files > 0 then
+			table.insert(clean_out, "")
+			table.insert(clean_out, "## Changed files (" .. tostring(#data.files) .. ")")
+			for _, f in ipairs(data.files) do
+				local p = type(f) == "table" and f.path or tostring(f)
+				local add = type(f) == "table" and tonumber(f.additions) or nil
+				local del = type(f) == "table" and tonumber(f.deletions) or nil
+				local stat = (add and del) and string.format(" (+%d -%d)", add, del) or ""
+				table.insert(clean_out, "- `" .. p .. "`" .. stat)
+			end
+		end
+		set_buf_lines(buf, clean_out)
+	end
+
+	local function show_diff_split(force)
+		local function open_or_update(diff_lines)
+			if diff_win and vim.api.nvim_win_is_valid(diff_win) and diff_buf and vim.api.nvim_buf_is_valid(diff_buf) then
+				set_buf_lines(diff_buf, diff_lines)
+				vim.api.nvim_set_current_win(diff_win)
+				return
+			end
+			local dbuf = vim.api.nvim_create_buf(false, true)
+			vim.bo[dbuf].buftype = "nofile"
+			vim.bo[dbuf].bufhidden = "wipe"
+			vim.bo[dbuf].swapfile = false
+			vim.bo[dbuf].filetype = "diff"
+			pcall(vim.api.nvim_buf_set_name, dbuf, uri .. "/diff")
+			vim.api.nvim_buf_set_lines(dbuf, 0, -1, false, diff_lines)
+			vim.bo[dbuf].modifiable = false
+			local target_win = vim.api.nvim_win_is_valid(win) and win or vim.api.nvim_get_current_win()
+			local dwin = vim.api.nvim_open_win(dbuf, true, { split = "right", win = target_win })
+			vim.wo[dwin].wrap = false
+			vim.wo[dwin].winbar = "%#OrcaBrand# 🔀 Diff · "
+				.. label:gsub("%%", "%%%%")
+				.. " %#WinBar#%%=%#Comment# D:git diffview · r:refresh · b:browser · q:close "
+			diff_buf = dbuf
+			diff_win = dwin
+			vim.keymap.set("n", "q", function()
+				if vim.api.nvim_win_is_valid(dwin) then
+					pcall(vim.api.nvim_win_close, dwin, true)
+				end
+			end, { buffer = dbuf, nowait = true, silent = true })
+			vim.keymap.set("n", "D", function()
+				open_mr_native_diff(att, latest_mr_data)
+			end, { buffer = dbuf, nowait = true, silent = true })
+			vim.keymap.set("n", "r", function()
+				show_diff_split(true)
+			end, { buffer = dbuf, nowait = true, silent = true })
+			vim.keymap.set("n", "R", function()
+				show_diff_split(true)
+			end, { buffer = dbuf, nowait = true, silent = true })
+			vim.keymap.set("n", "b", function()
+				if att.url then
+					vim.ui.open(att.url)
+				end
+			end, { buffer = dbuf, nowait = true, silent = true })
+		end
+
+		if not force and not cache.get("mr_diff:" .. mr_cache_id(att)) then
+			cli.notify("Loading diff for " .. label .. "…")
+		elseif force then
+			cli.notify("Refreshing diff for " .. label .. "…")
+		end
+		fetch_mr_diff(att, function(diff_lines, err)
+			if err == "no_cli" then
+				cli.notify("No glab/gh CLI available for MR diff — opening in browser", vim.log.levels.INFO)
+				if att.url then
+					vim.ui.open(att.url)
+				end
+				return
+			end
+			if err or not diff_lines then
+				cli.notify("Failed to load diff: " .. tostring(err or "error"), vim.log.levels.WARN)
+				return
+			end
+			open_or_update(diff_lines)
+		end, {
+			force = force == true,
+			on_refresh = function(fresh_lines)
+				if diff_buf and vim.api.nvim_buf_is_valid(diff_buf) and type(fresh_lines) == "table" then
+					set_buf_lines(diff_buf, fresh_lines)
+				end
+			end,
+		})
+	end
+
+	local function load_mr_view(force)
+		fetch_mr_view(att, function(data, err)
 			if not vim.api.nvim_buf_is_valid(buf) then
 				return
 			end
-			if res.code ~= 0 or not res.stdout or vim.trim(res.stdout) == "" then
-				set_buf_lines({
+			if err == "no_cli" then
+				set_buf_lines(buf, {
 					"# 🔀 " .. label,
 					"",
 					"- **URL:** " .. tostring(att.url or ""),
 					"",
-					"_Could not fetch MR details: " .. vim.trim(res.stderr or "CLI error") .. ". Press `b` to open in browser._",
+					"_Install `glab` (GitLab) or `gh` (GitHub) to preview MR details & diffs inside Neovim. Press `D` for native git DiffviewOpen or `b` to open in browser._",
 				})
 				return
 			end
-			local ok_json, data = pcall(vim.json.decode, res.stdout)
-			if not ok_json or type(data) ~= "table" then
-				set_buf_lines({ "# 🔀 " .. label, "", "- **URL:** " .. tostring(att.url or "") })
+			if err or type(data) ~= "table" then
+				set_buf_lines(buf, {
+					"# 🔀 " .. label,
+					"",
+					"- **URL:** " .. tostring(att.url or ""),
+					"",
+					"_Could not fetch MR details: " .. tostring(err or "CLI error") .. ". Press `D` for native git DiffviewOpen or `b` to open in browser._",
+				})
 				return
 			end
-			data = cli.strip_nil(data)
-			local title = data.title or label
-			local state = data.state or ""
-			local draft = (data.draft == true or data.isDraft == true) and " [Draft]" or ""
-			local author = type(data.author) == "table" and (data.author.username or data.author.login or data.author.name) or ""
-			local src = data.source_branch or data.headRefName or ""
-			local tgt = data.target_branch or data.baseRefName or ""
-			local desc = data.description or data.body or ""
-			local out_lines = {
-				"# 🔀 " .. (att.ref or "") .. " " .. tostring(title) .. draft,
-				"",
-				"- **State:** `" .. tostring(state) .. "`"
-					.. (author ~= "" and (" · **Author:** @" .. author) or ""),
-				(src ~= "" and tgt ~= "") and ("- **Branch:** `" .. src .. "` → `" .. tgt .. "`") or nil,
-				"- **URL:** " .. tostring(data.web_url or data.url or att.url or ""),
-				"- **Actions:** press `d` to view full unified diff · `b` to open in browser · `q` to close tab",
-				"",
-				"---",
-				"",
-			}
-			local clean_out = {}
-			for _, l in ipairs(out_lines) do
-				if l ~= nil then
-					table.insert(clean_out, l)
+			render_mr_data(data)
+		end, {
+			force = force == true,
+			on_refresh = function(fresh)
+				if vim.api.nvim_buf_is_valid(buf) and type(fresh) == "table" then
+					render_mr_data(fresh)
 				end
-			end
-			if type(desc) == "string" and vim.trim(desc) ~= "" then
-				append_multiline(clean_out, desc)
-			else
-				table.insert(clean_out, "_No description._")
-			end
-			if type(data.files) == "table" and #data.files > 0 then
-				table.insert(clean_out, "")
-				table.insert(clean_out, "## Changed files (" .. tostring(#data.files) .. ")")
-				for _, f in ipairs(data.files) do
-					local p = type(f) == "table" and f.path or tostring(f)
-					local add = type(f) == "table" and tonumber(f.additions) or nil
-					local del = type(f) == "table" and tonumber(f.deletions) or nil
-					local stat = (add and del) and string.format(" (+%d -%d)", add, del) or ""
-					table.insert(clean_out, "- `" .. p .. "`" .. stat)
-				end
-			end
-			set_buf_lines(clean_out)
-		end)
-	end)
+			end,
+		})
+	end
+
+	vim.keymap.set("n", "b", function()
+		if att.url then
+			vim.ui.open(att.url)
+		end
+	end, { buffer = buf, nowait = true, silent = true })
+
+	vim.keymap.set("n", "d", function()
+		show_diff_split(false)
+	end, { buffer = buf, nowait = true, silent = true })
+
+	vim.keymap.set("n", "D", function()
+		open_mr_native_diff(att, latest_mr_data)
+	end, { buffer = buf, nowait = true, silent = true })
+
+	vim.keymap.set("n", "r", function()
+		cli.notify("Refreshing " .. label .. "…")
+		load_mr_view(true)
+		if diff_win and vim.api.nvim_win_is_valid(diff_win) then
+			show_diff_split(true)
+		end
+	end, { buffer = buf, nowait = true, silent = true })
+
+	vim.keymap.set("n", "R", function()
+		cli.notify("Refreshing " .. label .. "…")
+		load_mr_view(true)
+		if diff_win and vim.api.nvim_win_is_valid(diff_win) then
+			show_diff_split(true)
+		end
+	end, { buffer = buf, nowait = true, silent = true })
+
+	load_mr_view(false)
 end
 
---- Open a single item attachment (MR in new tab, markdown/code file in new tab, worker report in new tab, or URL in browser).
+--- Open a single item attachment (MR in new tab, native git diffview, markdown/code file in new tab, worker report in new tab, or URL in browser).
 local function open_attachment(att, opts)
 	opts = opts or {}
 	if type(att) ~= "table" then
@@ -566,6 +722,8 @@ local function open_attachment(att, opts)
 	if att.kind == "mr" then
 		if opts.browser == true then
 			vim.ui.open(att.url)
+		elseif opts.native_diff == true then
+			open_mr_native_diff(att)
 		else
 			open_mr_tab(att)
 		end
@@ -708,7 +866,7 @@ local function format_item_detail(item, events)
 
 	if #atts > 0 then
 		table.insert(lines, "")
-		table.insert(lines, "## 📎 Attachments (press `<CR>` on a line to open in new tab · `o` picker · `b` browser)")
+		table.insert(lines, "## 📎 Attachments (`<CR>` open in tab · `D` git DiffviewOpen · `o` picker · `b` browser)")
 		for _, a in ipairs(atts) do
 			local suffix = a.url and (" — `" .. a.url .. "`") or (a.path and (" — `" .. a.path .. "`") or "")
 			local label = (a.title or "attachment"):gsub("[\r\n]+", " ")
@@ -866,7 +1024,7 @@ function M.open_item_detail(item_number, bot_name, opts)
 		local buf, win, close = cli.open_float({
 			lines = lines,
 			title = string.format("📋 %s · Item #%d [%s]", item._botName or "Bot", item.number, item.status or ""),
-			footer = "a: answer · <CR>/o: open MR/doc · b: browser · r: chat · O: Orca GUI · q: close",
+			footer = "a: answer · <CR>/o: open MR/doc · D: git diff · b: browser · r: chat · O: GUI · q: close",
 			ft = "markdown",
 		})
 
@@ -885,6 +1043,18 @@ function M.open_item_detail(item_number, bot_name, opts)
 		vim.keymap.set("n", "o", function()
 			close()
 			pick_attachments(item, events)
+		end, { buffer = buf, nowait = true, silent = true })
+
+		vim.keymap.set("n", "D", function()
+			local row = vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_cursor(win)[1] or 1
+			local hovered = att_line_map[row]
+			if hovered and hovered.kind == "mr" then
+				close()
+				open_attachment(hovered, { native_diff = true })
+				return
+			end
+			close()
+			pick_attachments(item, events, { only_kind = "mr", native_diff = true })
 		end, { buffer = buf, nowait = true, silent = true })
 
 		vim.keymap.set("n", "b", function()
@@ -1196,6 +1366,9 @@ M.parse_mr_url = parse_mr_url
 M.extract_attachments = extract_attachments
 M.open_attachment = open_attachment
 M.pick_attachments = pick_attachments
+M.fetch_mr_view = fetch_mr_view
+M.fetch_mr_diff = fetch_mr_diff
+M.open_mr_native_diff = open_mr_native_diff
 M.fetch_items_for_bots = fetch_items_for_bots
 M.show_items_picker = show_items_picker
 
