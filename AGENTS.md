@@ -1,0 +1,45 @@
+# AGENTS.md
+
+Guide for contributors and coding agents working on `orca-neovim`.
+
+## Repository Layout
+
+Single-repo dual plugin:
+
+- **Orca desktop plugin** (`orca-plugin.json`, `src/`):
+  - `src/protocol.ts` — typed panel ↔ worker RPC & push event contract (`PluginRequests`, `PluginPanelEvents`).
+  - `src/worker.ts` — `trusted-worker` managing socket-backed Neovim per program tree (`--listen`), RPC tab switching (`open_path`), unsaved-buffer restart guard, cross-tree cycling, and status bar updates.
+  - `src/panel.tsx` — Orca right-sidebar `components` panel (`switcher`).
+  - `src/panel.check.ts` — deterministic scenarios for `orca plugin check`.
+  - `src/worker.test.ts`, `src/panel.test.tsx` — `orca/testing` suite (includes a live headless Neovim RPC test).
+- **Neovim plugin** (`plugin/`, `lua/orca/`, `doc/`):
+  - `plugin/orca.lua` — lazy user command bootstrap.
+  - `lua/orca/init.lua` — `setup()`, config defaults, non-overwriting keymaps, worktree/agent pickers, `open_path()` RPC entrypoint, `statusline()`.
+  - `lua/orca/cli.lua` — async `orca` CLI runner (with timeouts), workspace tree lineage helpers, shared terminal/socket helpers.
+  - `lua/orca/hub.lua` — sticky-winbar `:Orca` tabbed hub (`filetype = "orca"`, 6 views: Items, Worktrees, MRs, Chat, Agents, Bot).
+  - `lua/orca/comments.lua` — extmark-anchored batched code-review annotations (normal buffers + `DiffviewOpen`).
+  - `lua/orca/chat.lua` — bot/agent chat reader float, session messaging, safe bracketed-paste terminal sending.
+  - `lua/orca/items.lua`, `lua/orca/mrs.lua`, `lua/orca/bot.lua`, `lua/orca/files.lua` — feature modules.
+  - `lua/orca/health.lua` — `:checkhealth orca`.
+  - `tests/run.lua` — zero-dependency headless Neovim Lua test suite.
+  - `doc/orca.txt` — vimdoc (`:help orca`).
+
+## Verification Commands
+
+Run all four checks before committing or releasing:
+
+```sh
+orca plugin validate . --json
+orca plugin test . --json
+orca plugin check . --json
+nvim --headless -u NONE -l tests/run.lua
+```
+
+## Conventions & Safety Rules
+
+- **Neovim compatibility:** Target Neovim `>= 0.10`. Avoid deprecated APIs (`nvim_buf_add_highlight`, `termopen` on 0.11+).
+- **RPC safety:** Always quote values passed into Vimscript `--remote-expr` using `vimSingleQuote()` (`'` -> `''`, never Lua backslash escaping). Verify stdout === `'ok'`.
+- **Terminal matching:** Never substring-match terminal titles (e.g. `nvim` inside `"orca-neovim review"`). Match only by remembered terminal ID or exact `tabTitle`.
+- **Terminal paste:** Sanitize ASCII control bytes, wrap multi-line non-submit pastes in bracketed paste sequences, use `--text=...` to avoid flag ambiguity, and never auto-select plain shells without `agentIdentity`.
+- **Keymaps:** Default prefix is `<leader>o` (collision-free with LazyVim). Never overwrite existing user mappings unless `keymaps.force = true`.
+- **No personal paths or data:** Keep `README.md`, `AGENTS.md`, tests, and `docs/assets/` screenshots strictly free of machine-specific paths or private workspace/repo names.
