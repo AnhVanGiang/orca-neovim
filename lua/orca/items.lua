@@ -1110,7 +1110,7 @@ function M.open_item_detail(item_number, bot_name, opts)
 		local buf, win, close = cli.open_float({
 			lines = lines,
 			title = string.format("📋 %s · Item #%d [%s]", item._botName or "Bot", item.number, item.status or ""),
-			footer = "a: answer · s: status · <CR>/o: open MR/doc · D: git diff · b: browser · r: chat · O: GUI · q: close",
+			footer = "a: answer · gs: status · <CR>/o: open MR/doc · D: git diff · b: browser · r: chat · O: GUI · q: close",
 			ft = "markdown",
 		})
 
@@ -1171,7 +1171,7 @@ function M.open_item_detail(item_number, bot_name, opts)
 			})
 		end, { buffer = buf, nowait = true, silent = true })
 
-		vim.keymap.set("n", "s", function()
+		vim.keymap.set("n", "gs", function()
 			set_item_status(item, {
 				on_sent = function(sent_item)
 					close()

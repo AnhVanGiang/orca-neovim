@@ -3031,20 +3031,18 @@ function M.open_dock(opts)
 		state.limit = state.limit < 40 and 40 or 100
 		fetch_and_render(false, false)
 	end, m)
-	for _, k in ipairs({ "/", "s" }) do
-		vim.keymap.set("n", k, function()
-			pick_workspace_session(state.wt, function(picked)
-				if not is_alive() then
-					return
-				end
-				state.seq = state.seq + 1
-				state.target = picked
-				state.last_sig = ""
-				state.last_state = ""
-				fetch_and_render(false, true)
-			end)
-		end, m)
-	end
+	vim.keymap.set("n", "/", function()
+		pick_workspace_session(state.wt, function(picked)
+			if not is_alive() then
+				return
+			end
+			state.seq = state.seq + 1
+			state.target = picked
+			state.last_sig = ""
+			state.last_state = ""
+			fetch_and_render(false, true)
+		end)
+	end, m)
 	vim.keymap.set("n", "O", function()
 		if state.target and state.target.ag then
 			M.focus_agent_gui(state.target.ag)
@@ -3052,7 +3050,7 @@ function M.open_dock(opts)
 			require("orca").activate_worktree_gui(state.wt, state.wt.displayName or state.wt.bot)
 		end
 	end, m)
-	vim.keymap.set("n", "S", function()
+	vim.keymap.set("n", "<C-b>", function()
 		require("orca").toggle_sidebar()
 	end, m)
 	vim.keymap.set("n", "N", function()

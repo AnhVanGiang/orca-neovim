@@ -3166,7 +3166,7 @@ function M.open(opts)
 	vim.keymap.set("x", "<CR>", quote_chat_selection, map_opts)
 	vim.keymap.set("x", "r", quote_chat_selection, map_opts)
 
-	vim.keymap.set("n", "s", function()
+	vim.keymap.set("n", "gs", function()
 		local entry = current_row_entry()
 		if entry and entry.kind == "item" then
 			items_mod.set_item_status(entry.item, {
