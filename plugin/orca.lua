@@ -20,11 +20,21 @@ local commands = {
 			local orca = ensure_setup()
 			local sub = vim.trim(cmd_opts.args or ""):lower()
 			if sub == "" then
-				orca.open_hub("items")
-			elseif sub == "items" or sub == "worktrees" or sub == "mrs" or sub == "chat" or sub == "agents" or sub == "bot" then
+				orca.open_hub()
+			elseif sub == "tree" then
+				orca.open_hub(nil, { focus = "tree" })
+			elseif sub == "docs" then
+				orca.open_hub("files", { files_docs_only = true })
+			elseif
+				sub == "items"
+				or sub == "worktrees"
+				or sub == "mrs"
+				or sub == "chat"
+				or sub == "agents"
+				or sub == "bot"
+				or sub == "files"
+			then
 				orca.open_hub(sub)
-			elseif sub == "files" then
-				orca.pick_touched_files({ scope = cmd_opts.bang and "tree" or "current" })
 			elseif sub == "comments" then
 				orca.list_comments()
 			elseif sub == "message" then
@@ -193,6 +203,15 @@ local commands = {
 		opts = { desc = "Clear Orca in-memory cache" },
 		run = function()
 			ensure_setup().cache.clear()
+		end,
+	},
+	{
+		name = "OrcaNotifyTest",
+		opts = { nargs = "?", desc = "Preview an Orca in-editor agent notification toast" },
+		run = function(cmd_opts)
+			ensure_setup()
+			local kind = vim.trim(cmd_opts.args or ""):lower()
+			require("orca.notify").test(kind ~= "" and kind or "needs_you")
 		end,
 	},
 }

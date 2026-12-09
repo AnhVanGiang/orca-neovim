@@ -14,6 +14,7 @@ local files = require("orca.files")
 local items_mod = require("orca.items")
 local hub = require("orca.hub")
 local tree_mod = require("orca.tree")
+local notify_mod = require("orca.notify")
 local comments = require("orca.comments")
 local health = require("orca.health")
 local orca = require("orca")
@@ -1088,6 +1089,62 @@ test("files classifies docs vs code, scans bot folders, and renders in hub Tab 7
 	cli.resolve_current_bot = orig_resolve
 	cli.list_bots = orig_bots
 	cli.run = orig_run
+	cache.clear()
+end)
+
+test("notify emits in-editor toasts on needs_you and working->done transitions with cooldown", function()
+	cache.clear()
+	notify_mod.reset()
+	notify_mod.setup({ enabled = true, on_needs_you = true, on_done = true, cooldown_ms = 5000 })
+	hub.reset_live_state()
+
+	cache.set("workspaces", {
+		{
+			worktreeId = "wt-demo",
+			workspaceKind = "git",
+			repo = "acme-api",
+			displayName = "feat-auth",
+		},
+	})
+
+	local captured = {}
+	local orig_notify = vim.notify
+	vim.notify = function(msg, level, opts)
+		table.insert(captured, { msg = msg, level = level, title = opts and opts.title })
+	end
+
+	-- 1) Initial idle `done` (prev=nil) must NOT spam a toast
+	orca.on_event({ type = "agent.status.changed", workspaceId = "wt-demo", paneKey = "p1", state = "done", title = "Claude" })
+	eq(#captured, 0)
+
+	-- 2) Transition into `working` is silent (shown in statusline/tree)
+	orca.on_event({ type = "agent.status.changed", workspaceId = "wt-demo", paneKey = "p1", state = "working", title = "Claude" })
+	eq(#captured, 0)
+
+	-- 3) Transition `working` -> `blocked` fires WARN toast with resolved repo/workspace label
+	orca.on_event({ type = "agent.status.changed", workspaceId = "wt-demo", paneKey = "p1", state = "blocked", title = "Approve deploy" })
+	eq(#captured, 1)
+	eq(captured[1].level, vim.log.levels.WARN)
+	eq(captured[1].title, "Orca")
+	contains(captured[1].msg, "! Needs you")
+	contains(captured[1].msg, "acme-api/feat-auth")
+	contains(captured[1].msg, "Approve deploy")
+
+	-- 4) Repeated identical `blocked` event is suppressed
+	orca.on_event({ type = "agent.status.changed", workspaceId = "wt-demo", paneKey = "p1", state = "blocked", title = "Approve deploy" })
+	eq(#captured, 1)
+
+	-- 5) `working` -> `done` fires INFO toast
+	orca.on_event({ type = "agent.status.changed", workspaceId = "wt-demo", paneKey = "p1", state = "working", title = "Run tests" })
+	orca.on_event({ type = "agent.status.changed", workspaceId = "wt-demo", paneKey = "p1", state = "done", title = "Run tests" })
+	eq(#captured, 2)
+	eq(captured[2].level, vim.log.levels.INFO)
+	contains(captured[2].msg, "✓ Agent done")
+	contains(captured[2].msg, "acme-api/feat-auth")
+
+	vim.notify = orig_notify
+	hub.reset_live_state()
+	notify_mod.reset()
 	cache.clear()
 end)
 

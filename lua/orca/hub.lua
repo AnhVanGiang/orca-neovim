@@ -6,6 +6,7 @@ local mrs_mod = require("orca.mrs")
 local bot_mod = require("orca.bot")
 local files_mod = require("orca.files")
 local tree_mod = require("orca.tree")
+local notify_mod = require("orca.notify")
 
 local M = {}
 
@@ -220,12 +221,36 @@ function M.reset_live_state()
 	live_state = tree_mod.new_live_state()
 end
 
+local function prev_agent_state_for(evt)
+	if type(evt) ~= "table" or evt.type ~= "agent.status.changed" then
+		return nil
+	end
+	local pane_key = (type(evt.paneKey) == "string" and evt.paneKey ~= "") and evt.paneKey
+		or (type(evt.sessionId) == "string" and evt.sessionId ~= "") and evt.sessionId
+		or "default"
+	for _, ws_id in ipairs({ evt.workspaceId, evt.workspaceListId }) do
+		if type(ws_id) == "string" and ws_id ~= "" then
+			local panes = live_state.agents[ws_id]
+			if type(panes) == "table" and panes[pane_key] then
+				return panes[pane_key].state
+			end
+		end
+	end
+	return nil
+end
+
 --- Receive real-time push events from the Orca desktop plugin worker over msgpack-RPC.
 function M.on_event(evt)
+	local prev_state = prev_agent_state_for(evt)
 	local res = tree_mod.apply_event(live_state, evt)
 	if res.changed then
 		pcall(vim.cmd.redrawstatus)
 	end
+	local hub_visible = active_hub ~= nil
+		and active_hub.is_alive()
+		and active_hub.tabpage ~= nil
+		and vim.api.nvim_get_current_tabpage() == active_hub.tabpage
+	notify_mod.on_agent_event(evt, prev_state, { hub_visible = hub_visible })
 	if active_hub and active_hub.is_alive() and active_hub.handle_event then
 		active_hub.handle_event(evt, res)
 	end

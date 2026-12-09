@@ -6,6 +6,7 @@ local mrs = require("orca.mrs")
 local bot = require("orca.bot")
 local files = require("orca.files")
 local comments = require("orca.comments")
+local notify = require("orca.notify")
 local hub = require("orca.hub")
 
 local DEFAULT_CONFIG = {
@@ -37,6 +38,13 @@ local DEFAULT_CONFIG = {
 		enabled = true, -- eager async background warm-up after startup (0ms startup impact)
 		delay_ms = 400, -- wait briefly after VimEnter/setup before warming caches
 		mrs = true, -- warm current tree's MRs/PRs in background
+	},
+	notifications = {
+		enabled = true, -- in-editor vim.notify toasts on live agent status transitions
+		on_needs_you = true, -- alert when an agent becomes blocked / waiting
+		on_done = true, -- notify when a working agent finishes
+		only_outside_hub = false, -- set true to suppress toasts while viewing the :Orca tab
+		cooldown_ms = 3000, -- minimum interval per pane+state to avoid duplicate spam
 	},
 	comments = {
 		sign_text = "◆",
@@ -986,6 +994,7 @@ function M.setup(opts)
 	M._setup_done = true
 	cache.configure(M.config.cache)
 	comments.setup(M.config.comments)
+	notify.setup(M.config.notifications)
 	register_keymaps(M.config.keymaps)
 
 	-- Schedule non-blocking eager background preload once on interactive Neovim startup
@@ -1170,6 +1179,19 @@ function M.setup(opts)
 		cache.clear()
 		cli.notify("Cleared Orca in-memory cache", vim.log.levels.INFO)
 	end, { desc = "Clear Orca in-memory resource cache" })
+
+	vim.api.nvim_create_user_command("OrcaNotifyTest", function(cmd_opts)
+		local kind = vim.trim(cmd_opts.args or ""):lower()
+		notify.test(kind ~= "" and kind or "needs_you")
+	end, {
+		nargs = "?",
+		complete = function(arg_lead)
+			return vim.tbl_filter(function(s)
+				return vim.startswith(s, arg_lead)
+			end, { "needs_you", "done" })
+		end,
+		desc = "Preview an Orca in-editor agent notification toast (needs_you | done)",
+	})
 end
 
 return M
