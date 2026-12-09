@@ -186,7 +186,11 @@ local function open_worktree_dir_tree(path, left_win, dock_handle, half_width)
 	if has_snacks and snacks.explorer then
 		local picker = snacks.explorer({
 			cwd = path,
-			layout = { layout = { width = half_width } },
+			layout = {
+				preset = "sidebar",
+				preview = false,
+				layout = { position = "left", width = half_width },
+			},
 			win = {
 				list = {
 					keys = {
@@ -424,10 +428,10 @@ function M.open_worktree_tab(wt, display_name, opts)
 							focus = false,
 						})
 					end
-					rebalance_worktree_panes(sb_handle, side_w, picker, dock_handle, half_width)
 					if want_usage_bar then
 						usage.open_bar()
 					end
+					rebalance_worktree_panes(sb_handle, side_w, picker, dock_handle, half_width)
 				elseif opts.session_id and want_dock then
 					-- Explicit session deep-link: retarget or open dock without disturbing existing widths/sidebar
 					chat.open_dock({
@@ -473,10 +477,10 @@ function M.open_worktree_tab(wt, display_name, opts)
 			focus = false,
 		})
 	end
-	rebalance_worktree_panes(sb_handle, side_w, picker, dock_handle, half_width)
 	if want_usage_bar then
 		usage.open_bar()
 	end
+	rebalance_worktree_panes(sb_handle, side_w, picker, dock_handle, half_width)
 end
 
 function M.open_worktree(wt, display_name, opts)
