@@ -39,7 +39,7 @@ Copy-paste this into **Claude Code, Codex, Orca Chat, or any coding agent** to i
 Install and configure https://github.com/AnhVanGiang/orca-neovim in my Neovim setup:
 1. Inspect my Neovim config (usually ~/.config/nvim) to see my plugin manager (lazy.nvim, LazyVim, packer, etc.) and where plugin specs live.
 2. Add the plugin spec for "AnhVanGiang/orca-neovim" (with name = "orca.nvim", main = "orca", branch = "main", event = "VeryLazy", and default opts) in the right plugins folder, and wire require("orca").statusline() into my statusline if I use lualine.
-3. Sync/install the plugin and verify it loads cleanly with `nvim --headless "+checkhealth orca" +qa` (no errors).
+3. Sync/install the plugin (for lazy.nvim: `nvim --headless "+Lazy! sync" +qa`) and verify it loads cleanly with `nvim --headless "+doautocmd User VeryLazy" "+checkhealth orca" -c "lua print(table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), '\n'))" +qa` (confirm Neovim >= 0.10 and `orca` CLI are OK, with zero errors).
 4. Check if `orca` CLI is installed (`which orca`). If yes, ask me whether I want:
    - Standalone External Neovim ("Orca TUI") with live status push + Cmd+Opt+V (install Orca desktop plugin via `orca plugin install https://github.com/AnhVanGiang/orca-neovim --json`, then guide me to launch `nvim --listen /tmp/orca-nvim.sock` and set `externalSocket`), OR
    - Embedded Neovim inside Orca (`orca plugin install https://github.com/AnhVanGiang/orca-neovim --json`).
