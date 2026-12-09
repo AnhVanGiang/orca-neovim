@@ -4,13 +4,20 @@ import { accessSync, constants, existsSync, unlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
+import {
+  rpcHasModifiedBuffers as rpcHasModifiedBuffersDirect,
+  rpcOpenPath as rpcOpenPathDirect,
+  rpcPing as rpcPingDirect,
+  type RpcOpenResult
+} from './nvim-rpc'
 import type { NvimSessionItem, NvimSessionsSnapshot } from './protocol'
+
+export type { RpcOpenResult }
 
 const STORAGE_KEY = 'nvimTerminals'
 const STATUS_BAR_ID = 'nvim'
 const PANEL_ID = 'switcher'
 const ORCA_BIN_FALLBACK = '/Applications/Orca.app/Contents/Resources/bin/orca'
-const NVIM_BIN_FALLBACK = '/opt/homebrew/bin/nvim'
 const SHORTCUT_HINT = process.platform === 'darwin' ? 'Cmd+Opt+V' : 'Ctrl+Alt+V'
 
 type TerminalEntry = { id: string; title?: string }
@@ -44,16 +51,11 @@ type TreeResolution = {
   targetPath: string | null
 }
 
-export type RpcOpenResult = {
-  ok: boolean
-  output?: string
-  error?: string
-}
-
 export type RuntimeDeps = {
   resolveTree: (workspaceId: string) => Promise<TreeResolution>
-  rpcOpenPath: (socketPath: string, targetPath: string) => Promise<boolean>
+  rpcOpenPath: (socketPath: string, targetPath: string) => Promise<RpcOpenResult>
   rpcHasModifiedBuffers: (socketPath: string) => Promise<boolean>
+  rpcPing: (socketPath: string) => Promise<boolean>
   cleanupStaleSocket: (socketPath: string) => void
   socketExists: (socketPath: string) => boolean
   openPanel: (panelId: string) => Promise<boolean>
@@ -186,37 +188,9 @@ export function resolveBin(name: string, fallback: string): string {
   return name
 }
 
-export async function rpcOpenPathReal(socketPath: string, targetPath: string): Promise<boolean> {
-  if (!existsSync(socketPath)) return false
-  const nvimBin = resolveBin('nvim', NVIM_BIN_FALLBACK)
-  const expr = `luaeval('require("orca").open_path(_A)', ${vimSingleQuote(targetPath)})`
-  try {
-    const out = await execFileAsync(nvimBin, ['--server', socketPath, '--remote-expr', expr], 2500)
-    return out.trim() === 'ok'
-  } catch {
-    // If nvim is mid-prompt or insert mode, escape to normal mode and retry once.
-    try {
-      await execFileAsync(nvimBin, ['--server', socketPath, '--remote-send', '<C-\\><C-n>'], 1500)
-      const out = await execFileAsync(nvimBin, ['--server', socketPath, '--remote-expr', expr], 2500)
-      return out.trim() === 'ok'
-    } catch {
-      return false
-    }
-  }
-}
-
-export async function rpcHasModifiedBuffersReal(socketPath: string): Promise<boolean> {
-  if (!existsSync(socketPath)) return false
-  const nvimBin = resolveBin('nvim', NVIM_BIN_FALLBACK)
-  const expr = 'len(filter(getbufinfo({"bufmodified": 1}), "v:val.listed"))'
-  try {
-    const out = await execFileAsync(nvimBin, ['--server', socketPath, '--remote-expr', expr], 1500)
-    const count = Number.parseInt(out.trim(), 10)
-    return Number.isFinite(count) && count > 0
-  } catch {
-    return false
-  }
-}
+export const rpcOpenPathReal = rpcOpenPathDirect
+export const rpcHasModifiedBuffersReal = rpcHasModifiedBuffersDirect
+export const rpcPingReal = rpcPingDirect
 
 const defaultDeps: RuntimeDeps = {
   async resolveTree(workspaceId: string): Promise<TreeResolution> {
@@ -232,8 +206,9 @@ const defaultDeps: RuntimeDeps = {
     }
   },
 
-  rpcOpenPath: rpcOpenPathReal,
-  rpcHasModifiedBuffers: rpcHasModifiedBuffersReal,
+  rpcOpenPath: rpcOpenPathDirect,
+  rpcHasModifiedBuffers: rpcHasModifiedBuffersDirect,
+  rpcPing: rpcPingDirect,
 
   cleanupStaleSocket(socketPath: string): void {
     try {
@@ -359,14 +334,18 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
     }
 
     async function waitAndRpcOpen(socketPath: string, targetPath: string): Promise<boolean> {
-      for (let attempt = 0; attempt < 12; attempt++) {
+      for (let attempt = 0; attempt < 15; attempt++) {
         if (deps.socketExists(socketPath)) {
-          const ok = await deps.rpcOpenPath(socketPath, targetPath)
-          if (ok) return true
+          const res = await deps.rpcOpenPath(socketPath, targetPath)
+          if (res.ok) return true
+          if (res.status === 'failed') {
+            orca.log(`RPC open_path failed for ${targetPath}: ${res.error ?? 'unknown'}`)
+            return false
+          }
         }
-        await new Promise((r) => setTimeout(r, 300))
+        await new Promise((r) => setTimeout(r, 200))
       }
-      orca.log(`RPC open_path timed out for ${targetPath} on ${socketPath}`)
+      orca.log(`RPC open_path timed out waiting for socket ${socketPath} (${targetPath})`)
       return false
     }
 
@@ -412,6 +391,8 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
             deps.socketExists(socketPathFor(ws.id))
           const terminals = shouldCheckTerms ? await getWorkspaceTerminals(ws.id, context) : []
           const existing = findNvimTerminal(terminals, remembered, config.tabTitle)
+          const sock = socketPathFor(ws.id)
+          const socketActive = existing !== null && deps.socketExists(sock) ? await deps.rpcPing(sock) : false
           return {
             workspaceId: ws.id,
             name: ws.name || ws.id,
@@ -421,7 +402,7 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
             terminalId: existing?.id ?? null,
             terminalTitle: existing?.title ?? null,
             running: existing !== null,
-            socketActive: deps.socketExists(socketPathFor(ws.id)),
+            socketActive,
             isCurrent: ws.id === activeId,
             lastActivityAt: ws.status?.lastActivityAt ?? null
           }
@@ -493,10 +474,10 @@ export function createWorker(deps: RuntimeDeps = defaultDeps) {
         if (created) {
           void waitAndRpcOpen(socketPath, resolved.targetPath)
         } else {
-          const ok = await deps.rpcOpenPath(socketPath, resolved.targetPath)
-          if (!ok) {
-            orca.log(`RPC open_path failed for ${resolved.targetPath} on ${socketPath}`)
-            return `Focused ${config.tabTitle} (RPC tab switch failed; check :checkhealth orca)`
+          const rpc = await deps.rpcOpenPath(socketPath, resolved.targetPath)
+          if (!rpc.ok) {
+            orca.log(`RPC open_path (${rpc.status}) for ${resolved.targetPath}: ${rpc.error ?? 'unknown'}`)
+            return `Focused ${config.tabTitle} (RPC ${rpc.status}: ${rpc.error ?? 'tab switch failed'})`
           }
         }
       }

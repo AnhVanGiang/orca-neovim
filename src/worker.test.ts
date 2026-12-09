@@ -26,8 +26,9 @@ const SETTINGS = {
 function makeDeps(overrides: Partial<RuntimeDeps> = {}): RuntimeDeps {
   return {
     resolveTree: async (id) => ({ rootId: id, targetPath: null }),
-    rpcOpenPath: async () => true,
+    rpcOpenPath: async () => ({ ok: true, status: 'ok' }),
     rpcHasModifiedBuffers: async () => false,
+    rpcPing: async () => true,
     cleanupStaleSocket: () => {},
     socketExists: () => true,
     openPanel: async () => true,
@@ -94,7 +95,7 @@ test('open from a child worktree reuses the tree root nvim and calls RPC open_pa
     }),
     rpcOpenPath: async (sock, path) => {
       rpcCalls.push({ sock, path })
-      return true
+      return { ok: true, status: 'ok' }
     }
   })
 
@@ -486,13 +487,15 @@ test('vimSingleQuote and real rpcOpenPath handle quotes/spaces safely and block 
     assert.ok(existsSync(sockPath), 'headless nvim socket should exist')
 
     // Path with single quote and space succeeds
-    const ok = await rpcOpenPathReal(sockPath, quotedDir)
-    assert.equal(ok, true)
+    const res = await rpcOpenPathReal(sockPath, quotedDir)
+    assert.equal(res.ok, true)
+    assert.equal(res.status, 'ok')
 
     // Injection attempt fails cleanly without executing Vimscript
     const injected = `x'.writefile([1],'${pocFile}').'`
     const bad = await rpcOpenPathReal(sockPath, injected)
-    assert.equal(bad, false)
+    assert.equal(bad.ok, false)
+    assert.equal(bad.status, 'failed')
     assert.equal(existsSync(pocFile), false)
   } finally {
     proc.kill('SIGTERM')

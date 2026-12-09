@@ -8,10 +8,11 @@ Single-repo dual plugin:
 
 - **Orca desktop plugin** (`orca-plugin.json`, `src/`):
   - `src/protocol.ts` — typed panel ↔ worker RPC & push event contract (`PluginRequests`, `PluginPanelEvents`).
-  - `src/worker.ts` — `trusted-worker` managing socket-backed Neovim per program tree (`--listen`), RPC tab switching (`open_path`), unsaved-buffer restart guard, cross-tree cycling, and status bar updates.
+  - `src/nvim-rpc.ts` — zero-dependency Node `net` + msgpack-RPC client for direct Neovim socket calls (`nvim_exec_lua`, `nvim_input`, `rpcPing`, distinct `ok`/`refused`/`timeout`/`failed` states).
+  - `src/worker.ts` — `trusted-worker` managing socket-backed Neovim per program tree (`--listen`), direct msgpack-RPC tab switching (`open_path`), unsaved-buffer restart guard, cross-tree cycling, and status bar updates.
   - `src/panel.tsx` — Orca right-sidebar `components` panel (`switcher`).
   - `src/panel.check.ts` — deterministic scenarios for `orca plugin check`.
-  - `src/worker.test.ts`, `src/panel.test.tsx` — `orca/testing` suite (includes a live headless Neovim RPC test).
+  - `src/nvim-rpc.test.ts`, `src/worker.test.ts`, `src/panel.test.tsx` — `orca/testing` suite (includes live headless Neovim msgpack-RPC tests).
 - **Neovim plugin** (`plugin/`, `lua/orca/`, `doc/`):
   - `plugin/orca.lua` — lazy user command bootstrap.
   - `lua/orca/init.lua` — `setup()`, config defaults, non-overwriting keymaps, worktree/agent pickers, `open_path()` RPC entrypoint, `statusline()`.
@@ -39,7 +40,7 @@ nvim --headless -u NONE -l tests/run.lua
 ## Conventions & Safety Rules
 
 - **Neovim compatibility:** Target Neovim `>= 0.10`. Avoid deprecated APIs (`nvim_buf_add_highlight`, `termopen` on 0.11+).
-- **RPC safety:** Always quote values passed into Vimscript `--remote-expr` using `vimSingleQuote()` (`'` -> `''`, never Lua backslash escaping). Verify stdout === `'ok'`.
+- **RPC safety:** Always pass arguments as native msgpack data via `nvim_exec_lua` (`src/nvim-rpc.ts`) rather than interpolating paths into Vimscript or Lua strings. Distinguish `refused`, `timeout`, and `failed` states and verify `open_path` returns `'ok'`.
 - **Terminal matching:** Never substring-match terminal titles (e.g. `nvim` inside `"orca-neovim review"`). Match only by remembered terminal ID or exact `tabTitle`.
 - **Terminal paste:** Sanitize ASCII control bytes, wrap multi-line non-submit pastes in bracketed paste sequences, use `--text=...` to avoid flag ambiguity, and never auto-select plain shells without `agentIdentity`.
 - **Keymaps:** Default prefix is `<leader>o` (collision-free with LazyVim). Never overwrite existing user mappings unless `keymaps.force = true`.
