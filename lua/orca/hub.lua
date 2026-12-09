@@ -305,7 +305,7 @@ function M.open(opts)
 	vim.bo[buf].filetype = "orca"
 	vim.bo[buf].modifiable = false
 	vim.b[buf].barbecue_entries = nil
-	pcall(vim.api.nvim_buf_set_name, buf, "Orca")
+	pcall(vim.api.nvim_buf_set_name, buf, "orca://hub")
 
 	local win, tabpage
 	if layout == "float" then

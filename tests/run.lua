@@ -623,6 +623,8 @@ test("hub renders errors cleanly on CLI failure and avoids g vs g? conflict", fu
 	local text = table.concat(vim.api.nvim_buf_get_lines(hbuf, 0, -1, false), "\n")
 	contains(text, "Error loading items: orca daemon unavailable")
 	eq(vim.bo[hbuf].filetype, "orca")
+	eq(vim.api.nvim_buf_get_name(hbuf), "orca://hub")
+	eq(vim.fn.isdirectory(vim.api.nvim_buf_get_name(hbuf)), 0)
 
 	-- Buffer must NOT bind single `g` (so `g?` and `gg` work without conflict)
 	local g_map = vim.fn.maparg("g", "n", false, true)
