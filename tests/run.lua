@@ -996,18 +996,34 @@ test("hub 2-pane sidebar renders tree, toggles with <C-b>, and reacts to live pu
 	contains(updated_tree, "[1!]")
 	eq(orca.statusline(), "Orca ! 1")
 
-	-- Toggle sidebar closed and back open via S (tmux-safe) and <C-b>
+	-- Toggle sidebar closed and back open via S (tmux-safe) and <C-b> (with bottom usage bar persistent)
 	local wins_before = #vim.api.nvim_tabpage_list_wins(0)
-	eq(wins_before, 2)
+	eq(wins_before, 3)
 	vim.api.nvim_feedkeys("S", "x", false)
-	eq(#vim.api.nvim_tabpage_list_wins(0), 1)
+	eq(#vim.api.nvim_tabpage_list_wins(0), 2)
 	eq(vim.bo[vim.api.nvim_get_current_buf()].filetype, "orca")
 	vim.api.nvim_feedkeys("S", "x", false)
-	eq(#vim.api.nvim_tabpage_list_wins(0), 2)
-	vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-b>", true, false, true), "x", false)
-	eq(#vim.api.nvim_tabpage_list_wins(0), 1)
+	eq(#vim.api.nvim_tabpage_list_wins(0), 3)
 	vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-b>", true, false, true), "x", false)
 	eq(#vim.api.nvim_tabpage_list_wins(0), 2)
+	vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-b>", true, false, true), "x", false)
+	eq(#vim.api.nvim_tabpage_list_wins(0), 3)
+
+	-- Switching to Tab 3 Chat opens inline reply box, and pressing `1` in Normal mode from reply box switches back to Tab 1
+	vim.api.nvim_feedkeys("3", "x", false)
+	local input_win = nil
+	for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+		local b = vim.api.nvim_win_get_buf(w)
+		if vim.api.nvim_buf_get_name(b) == "orca://hub-input" then
+			input_win = w
+			break
+		end
+	end
+	ok(input_win ~= nil, "expected orca://hub-input on Tab 3 Chat")
+	vim.api.nvim_set_current_win(input_win)
+	vim.api.nvim_feedkeys("1", "x", false)
+	eq(vim.bo[vim.api.nvim_get_current_buf()].filetype, "orca")
+	eq(#vim.api.nvim_tabpage_list_wins(0), 3) -- tree + hub + persistent usage bar
 
 	-- Close cleanly
 	vim.api.nvim_feedkeys("q", "x", false)
