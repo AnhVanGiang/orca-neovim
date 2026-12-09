@@ -21,6 +21,8 @@ local commands = {
 			local sub = vim.trim(cmd_opts.args or ""):lower()
 			if sub == "" then
 				orca.open_hub()
+			elseif sub == "tabs" then
+				orca.pick_tabs()
 			elseif sub == "tree" then
 				orca.open_hub(nil, { focus = "tree" })
 			elseif sub == "sidebar" then
@@ -48,6 +50,13 @@ local commands = {
 			elseif sub == "diff" then
 				orca.diff_current_file()
 			end
+		end,
+	},
+	{
+		name = "OrcaTabs",
+		opts = { bang = true, desc = "Quick-switch between Main Orca Hub, open worktree tabs, and workspaces" },
+		run = function(cmd_opts)
+			ensure_setup().pick_tabs({ force = cmd_opts.bang })
 		end,
 	},
 	{

@@ -7,6 +7,7 @@ local bot = require("orca.bot")
 local files = require("orca.files")
 local comments = require("orca.comments")
 local notify = require("orca.notify")
+local tree = require("orca.tree")
 local sidebar = require("orca.sidebar")
 local hub = require("orca.hub")
 
@@ -64,6 +65,7 @@ local DEFAULT_CONFIG = {
 		prefix = "<leader>o", -- string | false (collision-free with LazyVim; remap in one line or set false)
 		force = false, -- never overwrite existing user/LazyVim mappings unless explicitly true
 		hub = "O",
+		tabs = "t",
 		jump = "j",
 		worktrees = "w",
 		worktrees_all = "W",
@@ -732,6 +734,261 @@ function M.pick_worktrees(opts)
 	end, { force = force })
 end
 
+local function tab_active_file_label(tp)
+	for _, w in ipairs(vim.api.nvim_tabpage_list_wins(tp)) do
+		local b = vim.api.nvim_win_get_buf(w)
+		local name = vim.api.nvim_buf_get_name(b)
+		local ft = vim.bo[b].filetype or ""
+		if
+			name ~= ""
+			and not vim.startswith(name, "orca://")
+			and not vim.startswith(name, "diffview://")
+			and not vim.startswith(ft, "snacks_")
+			and vim.bo[b].buftype == ""
+		then
+			return vim.fs.basename(name)
+		end
+	end
+	return ""
+end
+
+--- Build unified quick-switcher entries: Main Orca Hub -> open Neovim tabs -> remaining Orca workspaces.
+function M.build_tab_switch_items(raw_wts)
+	local items_list = {}
+	local hub_tab = hub.get_tabpage and hub.get_tabpage() or nil
+	local cur_tp = vim.api.nvim_get_current_tabpage()
+	local live = hub.get_live_state and hub.get_live_state() or tree.new_live_state()
+	local live_sum = tree.live_summary(live)
+	local bot_needs = items.bot_needs_counts or {}
+	local total_needs = (items.last_needs_you_count or 0) + (live_sum.needs or 0)
+
+	local visible_wts = {}
+	local wt_by_path = {}
+	for _, wt in ipairs(raw_wts or {}) do
+		if not wt.isArchived then
+			table.insert(visible_wts, wt)
+			if type(wt.path) == "string" and wt.path ~= "" then
+				wt_by_path[cli.normalize_path(wt.path)] = wt
+			end
+		end
+	end
+
+	-- 1. Main Orca Hub (always pinned at #1)
+	local hub_badges = {}
+	if total_needs > 0 then
+		table.insert(hub_badges, "!" .. total_needs)
+	end
+	if (live_sum.working or 0) > 0 then
+		table.insert(hub_badges, "●" .. live_sum.working)
+	end
+	local hub_status_txt = table.concat(hub_badges, " ")
+	local hub_is_cur = hub_tab ~= nil and hub_tab == cur_tp
+	table.insert(items_list, {
+		kind = "hub",
+		tabpage = hub_tab,
+		is_current = hub_is_cur,
+		tag = hub_tab and "[open]" or "[hub]",
+		glyph = "◆",
+		glyph_hl = "Special",
+		repo = "Orca",
+		name = "Main Orca Hub",
+		branch = hub_status_txt,
+		detail = hub_tab and "Items · MRs · Chat · Agents · Bot · Files" or "Open tabbed Orca hub",
+		text = "orca hub main dashboard items mrs chat agents bot files " .. (hub_tab and "open" or ""),
+		preview = {
+			text = "◆ Main Orca Hub\n\nAll Bots, Workspaces, Items, MRs, Chat, Agents, and Files.\nStatus: "
+				.. (hub_tab and "Open in tab" or "Closed (will open on <CR>)")
+				.. (hub_status_txt ~= "" and ("\nAlerts: " .. hub_status_txt) or ""),
+		},
+	})
+
+	-- 2. Currently open non-hub Neovim tabs
+	local open_wt_ids = {}
+	for idx, tp in ipairs(vim.api.nvim_list_tabpages()) do
+		if tp ~= hub_tab then
+			local tab_cwd = cli.normalize_path(vim.fn.getcwd(-1, idx))
+			local is_diff = is_diffview_tab(tp)
+			local wt = wt_by_path[tab_cwd]
+			if wt and not is_diff then
+				open_wt_ids[cli.wt_id(wt)] = true
+			end
+			local st = wt and tree.evaluate_worktree_status(wt, live.agents, wt.bot and bot_needs[wt.bot] or 0) or nil
+			local style = st and tree.status_style(st) or { glyph = "○", hl = "DiagnosticOk" }
+			local repo = wt and cli.repo_label(wt) or (is_diff and "Diffview" or "Tab")
+			local name = wt and (wt.displayName or cli.short_branch(wt.branch) or vim.fs.basename(tab_cwd))
+				or (tab_cwd ~= "" and vim.fs.basename(tab_cwd) or ("Tab " .. idx))
+			local branch = wt and cli.short_branch(wt.branch) or ""
+			local file_lbl = tab_active_file_label(tp)
+			local tag = is_diff and string.format("[diff %d]", idx) or string.format("[tab %d]", idx)
+			local preview_txt = wt and build_worktree_preview(wt)
+				or string.format("Tab %d\nCWD: %s%s", idx, tab_cwd, file_lbl ~= "" and ("\nFile: " .. file_lbl) or "")
+			table.insert(items_list, {
+				kind = "open_tab",
+				tabpage = tp,
+				tab_idx = idx,
+				wt = wt,
+				is_current = tp == cur_tp,
+				is_diff = is_diff,
+				tag = tag,
+				glyph = style.glyph,
+				glyph_hl = style.hl,
+				repo = repo,
+				name = name,
+				branch = branch,
+				detail = file_lbl,
+				text = table.concat({ "open", "tab", tag, repo, name, branch, file_lbl, tab_cwd }, " "),
+				preview = { text = preview_txt },
+			})
+		end
+	end
+
+	-- 3. Remaining Orca workspaces (not currently open in a worktree tab), ordered by live urgency
+	local unopened = {}
+	for _, wt in ipairs(visible_wts) do
+		local id = cli.wt_id(wt)
+		if not open_wt_ids[id] and type(wt.path) == "string" and wt.path ~= "" then
+			local st = tree.evaluate_worktree_status(wt, live.agents, wt.bot and bot_needs[wt.bot] or 0)
+			table.insert(unopened, { wt = wt, status = st })
+		end
+	end
+	table.sort(unopened, function(a, b)
+		if (a.status.rank or 0) ~= (b.status.rank or 0) then
+			return (a.status.rank or 0) > (b.status.rank or 0)
+		end
+		return (a.wt.lastActivityAt or 0) > (b.wt.lastActivityAt or 0)
+	end)
+
+	for _, entry in ipairs(unopened) do
+		local wt = entry.wt
+		local st = entry.status
+		local style = tree.status_style(st)
+		local repo = cli.repo_label(wt)
+		local name = wt.displayName or cli.short_branch(wt.branch) or vim.fs.basename(wt.path)
+		local branch = cli.short_branch(wt.branch)
+		local is_active = (st.rank or 0) >= (tree.STATUS_RANK.active or 2)
+		table.insert(items_list, {
+			kind = "worktree",
+			wt = wt,
+			is_current = false,
+			tag = is_active and "[active]" or "[sleep]",
+			glyph = style.glyph,
+			glyph_hl = style.hl,
+			repo = repo,
+			name = name,
+			branch = branch,
+			detail = "",
+			text = table.concat({ is_active and "active" or "sleeping", repo, name, branch, wt.bot or "", wt.path or "" }, " "),
+			preview = { text = build_worktree_preview(wt) },
+		})
+	end
+
+	return items_list
+end
+
+--- Unified quick-switcher for Main Orca Hub, currently open worktree tabs, and all Orca workspaces.
+function M.pick_tabs(opts)
+	opts = opts or {}
+	local force = opts.force == true
+
+	local function show_picker(raw_wts)
+		tree.ensure_highlights()
+		local list = M.build_tab_switch_items(raw_wts)
+		local title = "Orca Quick Switch · <CR> jump · <C-x> close tab · <C-g> Orca GUI · <C-r> refresh"
+
+		local function jump_to(item)
+			if not item then
+				return
+			end
+			if item.kind == "hub" then
+				M.open_hub()
+			elseif item.kind == "open_tab" and item.tabpage and vim.api.nvim_tabpage_is_valid(item.tabpage) then
+				vim.api.nvim_set_current_tabpage(item.tabpage)
+			elseif item.wt then
+				M.open_worktree(item.wt, item.name)
+			end
+		end
+
+		local has_snacks, snacks = pcall(require, "snacks")
+		if has_snacks and snacks.picker then
+			snacks.picker.pick({
+				title = title,
+				items = list,
+				preview = "preview",
+				format = function(item)
+					local ret = {}
+					table.insert(ret, { item.is_current and "* " or "  ", item.is_current and "DiagnosticOk" or "Comment" })
+					table.insert(ret, { item.glyph .. " ", item.glyph_hl or "Normal" })
+					local tag_hl = item.kind == "hub" and "Special"
+						or (item.kind == "open_tab" and (item.is_diff and "DiagnosticWarn" or "DiagnosticInfo") or "Comment")
+					table.insert(ret, { string.format("%-9s ", item.tag or ""), tag_hl })
+					table.insert(ret, { item.repo, item.kind == "hub" and "Special" or "Directory" })
+					table.insert(ret, { " / ", "Comment" })
+					table.insert(ret, { item.name, item.is_current and "Title" or "Normal" })
+					if item.branch and item.branch ~= "" and item.branch ~= item.name then
+						table.insert(ret, { "  (" .. item.branch .. ")", "DiagnosticInfo" })
+					end
+					if item.detail and item.detail ~= "" then
+						table.insert(ret, { "  " .. item.detail, "Comment" })
+					end
+					return ret
+				end,
+				confirm = function(picker, item)
+					picker:close()
+					jump_to(item)
+				end,
+				actions = {
+					close_tab = function(picker, item)
+						if not item or not item.tabpage or not vim.api.nvim_tabpage_is_valid(item.tabpage) then
+							return
+						end
+						if #vim.api.nvim_list_tabpages() <= 1 then
+							cli.notify("Cannot close the last remaining tab", vim.log.levels.WARN)
+							return
+						end
+						picker:close()
+						local tabnr = vim.api.nvim_tabpage_get_number(item.tabpage)
+						pcall(vim.cmd, tostring(tabnr) .. "tabclose")
+						M.pick_tabs({ force = false })
+					end,
+					open_gui = function(picker, item)
+						picker:close()
+						if item and item.wt then
+							activate_worktree_gui(item.wt, item.name)
+						end
+					end,
+					refresh_tabs = function(picker)
+						picker:close()
+						M.pick_tabs({ force = true })
+					end,
+				},
+				win = {
+					input = {
+						keys = {
+							["<C-x>"] = { "close_tab", mode = { "i", "n" } },
+							["<C-g>"] = { "open_gui", mode = { "i", "n" } },
+							["<C-r>"] = { "refresh_tabs", mode = { "i", "n" } },
+						},
+					},
+				},
+			})
+			return
+		end
+
+		vim.ui.select(list, {
+			prompt = "Orca Quick Switch:",
+			format_item = function(item)
+				local cur = item.is_current and "* " or "  "
+				local br = (item.branch and item.branch ~= "" and item.branch ~= item.name) and (" (" .. item.branch .. ")") or ""
+				return string.format("%s%s %-9s %s / %s%s", cur, item.glyph, item.tag or "", item.repo, item.name, br)
+			end,
+		}, jump_to)
+	end
+
+	cli.list_workspaces(function(raw)
+		show_picker(raw or {})
+	end, { force = force, silent = true })
+end
+
 local function show_agents_picker(agents, family_ids, family_root, requested_scope)
 	local has_family = family_ids ~= nil
 	local scoped = agents
@@ -1235,6 +1492,9 @@ local function register_keymaps(km)
 	bind("n", km.hub, function()
 		M.open_hub()
 	end, "Orca: Open tabbed hub (:Orca)")
+	bind("n", km.tabs, function()
+		M.pick_tabs()
+	end, "Orca: Quick-switch Orca hub & worktree tabs (:OrcaTabs)")
 	bind("n", km.jump, function()
 		M.jump_to_attention()
 	end, "Orca: Jump to latest needs-you agent or item (:OrcaJump)")
@@ -1428,6 +1688,7 @@ function M.setup(opts)
 	end
 
 	local hub_subcommands = {
+		"tabs",
 		"tree",
 		"sidebar",
 		"jump",
@@ -1448,6 +1709,8 @@ function M.setup(opts)
 		local sub = vim.trim(cmd_opts.args or ""):lower()
 		if sub == "" then
 			M.open_hub()
+		elseif sub == "tabs" then
+			M.pick_tabs()
 		elseif sub == "tree" then
 			M.open_hub(nil, { focus = "tree" })
 		elseif sub == "sidebar" then
@@ -1491,6 +1754,10 @@ function M.setup(opts)
 	vim.api.nvim_create_user_command("OrcaWorktrees", function(cmd_opts)
 		M.pick_worktrees({ include_archived = cmd_opts.bang, scope = "tree" })
 	end, { bang = true, desc = "Pick an Orca workspace in this tree (! includes archived)" })
+
+	vim.api.nvim_create_user_command("OrcaTabs", function(cmd_opts)
+		M.pick_tabs({ force = cmd_opts.bang })
+	end, { bang = true, desc = "Quick-switch between Main Orca Hub, open worktree tabs, and workspaces" })
 
 	vim.api.nvim_create_user_command("OrcaWorktreesAll", function(cmd_opts)
 		M.pick_worktrees({ include_archived = cmd_opts.bang, scope = "all" })

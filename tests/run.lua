@@ -1497,6 +1497,72 @@ test("chat.format_chat_entries and has_pending_question render Orca question pro
 	contains(answered_lines, "Approve running db migration")
 end)
 
+test("orca.build_tab_switch_items orders Main Orca Hub, open tabs, and remaining workspaces by urgency", function()
+	local dir_open = make_tmp_dir("tab_open")
+	local dir_working = make_tmp_dir("tab_working")
+	local dir_sleep = make_tmp_dir("tab_sleep")
+
+	-- Open a tab :tcd'd to dir_open
+	vim.cmd.tabnew()
+	vim.cmd.tcd(vim.fn.fnameescape(dir_open))
+	local open_tp = vim.api.nvim_get_current_tabpage()
+
+	local wts = {
+		{
+			worktreeId = "wt-open",
+			workspaceKind = "git",
+			repo = "acme-api",
+			displayName = "feat-open",
+			branch = "refs/heads/feat/open",
+			sidebarStatus = "active",
+			path = dir_open,
+		},
+		{
+			worktreeId = "wt-sleep",
+			workspaceKind = "git",
+			repo = "acme-legacy",
+			displayName = "old-sleep",
+			sidebarStatus = "inactive",
+			lastActivityAt = 100,
+			path = dir_sleep,
+		},
+		{
+			worktreeId = "wt-work",
+			workspaceKind = "git",
+			repo = "acme-web",
+			displayName = "hot-working",
+			sidebarStatus = "working",
+			agents = { { paneKey = "p1", state = "working" } },
+			lastActivityAt = 500,
+			path = dir_working,
+		},
+	}
+
+	local list = orca.build_tab_switch_items(wts)
+	-- #1 is always Main Orca Hub
+	eq(list[1].kind, "hub")
+	eq(list[1].name, "Main Orca Hub")
+
+	-- Open tab for wt-open appears as open_tab (and is NOT duplicated in unopened worktrees)
+	local found_open_tab = nil
+	local wt_names = {}
+	for _, it in ipairs(list) do
+		if it.kind == "open_tab" and it.tabpage == open_tp then
+			found_open_tab = it
+		elseif it.kind == "worktree" then
+			table.insert(wt_names, it.name)
+		end
+	end
+	ok(found_open_tab ~= nil, "expected open_tab entry for dir_open")
+	eq(found_open_tab.name, "feat-open")
+	eq(found_open_tab.is_current, true)
+	-- Unopened worktrees: working workspace ranks ahead of sleeping workspace, and feat-open is deduplicated
+	eq(wt_names, { "hot-working", "old-sleep" })
+
+	-- Cleanup tab
+	vim.cmd.tabclose()
+end)
+
 -- Cleanup temp directories
 for _, d in ipairs(tmp_dirs) do
 	vim.fn.delete(d, "rf")
