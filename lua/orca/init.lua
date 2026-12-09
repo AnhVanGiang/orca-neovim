@@ -1,7 +1,9 @@
 local cli = require("orca.cli")
+local cache = require("orca.cache")
 local chat = require("orca.chat")
 local items = require("orca.items")
 local mrs = require("orca.mrs")
+local bot = require("orca.bot")
 local files = require("orca.files")
 local comments = require("orca.comments")
 local hub = require("orca.hub")
@@ -17,6 +19,21 @@ local DEFAULT_CONFIG = {
 	nvim = {
 		command = "nvim", -- matches Orca plugin setting `command`
 		tab_title = "nvim", -- matches Orca plugin setting `tabTitle`
+	},
+	cache = {
+		enabled = true,
+		ttl = {
+			workspaces = 20,
+			items = 20,
+			mrs = 90,
+			agents = 8,
+			bot = 30,
+		},
+	},
+	preload = {
+		enabled = true, -- eager async background warm-up after startup (0ms startup impact)
+		delay_ms = 400, -- wait briefly after VimEnter/setup before warming caches
+		mrs = true, -- warm current tree's MRs/PRs in background
 	},
 	comments = {
 		sign_text = "◆",
@@ -50,9 +67,12 @@ local DEFAULT_CONFIG = {
 
 local M = {
 	config = vim.deepcopy(DEFAULT_CONFIG),
+	cache = cache,
 	comments = comments,
 	_setup_done = false,
 }
+
+local preload_scheduled = false
 
 local registered_keymaps = {}
 
@@ -226,15 +246,12 @@ function M.pick_worktrees(opts)
 	opts = opts or {}
 	local include_archived = opts.include_archived == true
 	local requested_scope = opts.scope or "tree"
+	local force = opts.force == true
 	local cwd = vim.uv.cwd() or ""
 
-	cli.list_workspaces(function(raw, err)
-		if err then
-			cli.notify("Failed to list workspaces: " .. err, vim.log.levels.ERROR)
-			return
-		end
+	local function render_picker(raw)
 		local all_visible = {}
-		for _, wt in ipairs(raw) do
+		for _, wt in ipairs(raw or {}) do
 			if include_archived or not wt.isArchived then
 				table.insert(all_visible, wt)
 			end
@@ -278,20 +295,20 @@ function M.pick_worktrees(opts)
 		local cr_lbl = (M.config.worktrees and M.config.worktrees.open == "orca_nvim") and "orca-nvim" or "tab"
 		if active_scope == "tree" and family_root then
 			title = string.format(
-				"Orca Tree: %s (%d) · <CR> %s · <C-o> orca-nvim · <C-d> diff · <C-l> lazygit · <C-a> all",
+				"Orca Tree: %s (%d) · <CR> %s · <C-o> orca-nvim · <C-d> diff · <C-l> lazygit · <C-r> refresh · <C-a> all",
 				family_root.displayName or cli.repo_label(family_root),
 				#list,
 				cr_lbl
 			)
 		elseif has_family then
 			title = string.format(
-				"Orca Workspaces (all: %d) · <CR> %s · <C-o> orca-nvim · <C-d> diff · <C-l> lazygit · <C-a> tree",
+				"Orca Workspaces (all: %d) · <CR> %s · <C-o> orca-nvim · <C-d> diff · <C-l> lazygit · <C-r> refresh · <C-a> tree",
 				#list,
 				cr_lbl
 			)
 		else
 			title = string.format(
-				"Orca Workspaces (%d) · <CR> %s · <C-o> orca-nvim · <C-d> diff · <C-l> lazygit",
+				"Orca Workspaces (%d) · <CR> %s · <C-o> orca-nvim · <C-d> diff · <C-l> lazygit · <C-r> refresh",
 				#list,
 				cr_lbl
 			)
@@ -368,6 +385,14 @@ function M.pick_worktrees(opts)
 							scope = active_scope == "tree" and "all" or "tree",
 						})
 					end,
+					refresh_worktrees = function(picker)
+						picker:close()
+						M.pick_worktrees({
+							include_archived = include_archived,
+							scope = active_scope,
+							force = true,
+						})
+					end,
 				},
 				win = {
 					input = {
@@ -378,6 +403,7 @@ function M.pick_worktrees(opts)
 							["<C-l>"] = { "open_lazygit", mode = { "i", "n" } },
 							["<C-d>"] = { "open_diffview", mode = { "i", "n" } },
 							["<C-a>"] = { "toggle_scope", mode = { "i", "n" } },
+							["<C-r>"] = { "refresh_worktrees", mode = { "i", "n" } },
 						},
 					},
 				},
@@ -395,7 +421,20 @@ function M.pick_worktrees(opts)
 				M.open_worktree(choice.wt, choice.name)
 			end
 		end)
-	end)
+	end
+
+	if type(opts.preloaded) == "table" and not force then
+		render_picker(opts.preloaded)
+		return
+	end
+
+	cli.list_workspaces(function(raw, err)
+		if err then
+			cli.notify("Failed to list workspaces: " .. err, vim.log.levels.ERROR)
+			return
+		end
+		render_picker(raw)
+	end, { force = force })
 end
 
 local function show_agents_picker(agents, family_ids, family_root, requested_scope)
@@ -447,14 +486,14 @@ local function show_agents_picker(agents, family_ids, family_root, requested_sco
 	local title
 	if active_scope == "tree" and family_root then
 		title = string.format(
-			"Orca Agents: %s (%d) · <CR> open · <C-r> read · <C-a> all",
+			"Orca Agents: %s (%d) · <CR> open · <C-r> read · <C-f> refresh · <C-a> all",
 			family_root.displayName or cli.repo_label(family_root),
 			#list
 		)
 	elseif has_family then
-		title = string.format("Orca Agents (all: %d) · <CR> open · <C-r> read · <C-a> tree", #list)
+		title = string.format("Orca Agents (all: %d) · <CR> open · <C-r> read · <C-f> refresh · <C-a> tree", #list)
 	else
-		title = string.format("Orca Agents (%d) · <CR> open · <C-r> read", #list)
+		title = string.format("Orca Agents (%d) · <CR> open · <C-r> read · <C-f> refresh", #list)
 	end
 
 	local has_snacks, snacks = pcall(require, "snacks")
@@ -492,12 +531,17 @@ local function show_agents_picker(agents, family_ids, family_root, requested_sco
 					picker:close()
 					show_agents_picker(agents, family_ids, family_root, active_scope == "tree" and "all" or "tree")
 				end,
+				refresh_agents = function(picker)
+					picker:close()
+					M.pick_agents({ scope = active_scope, force = true })
+				end,
 			},
 			win = {
 				input = {
 					keys = {
 						["<C-r>"] = { "read_chat", mode = { "i", "n" } },
 						["<C-a>"] = { "toggle_scope", mode = { "i", "n" } },
+						["<C-f>"] = { "refresh_agents", mode = { "i", "n" } },
 					},
 				},
 			},
@@ -527,34 +571,125 @@ end
 function M.pick_agents(opts)
 	opts = opts or {}
 	local requested_scope = opts.scope or "tree"
+	local force = opts.force == true
 	local cwd = vim.uv.cwd() or ""
 
-	cli.run({ "agent", "list", "--json" }, function(res, err)
-		if err then
-			cli.notify("Failed to list Orca agents: " .. err, vim.log.levels.ERROR)
-			return
-		end
-		local agents = res and res.agents or {}
+	local function open_with(agents, all_wts)
 		if #agents == 0 then
 			cli.notify("No active Orca agents", vim.log.levels.INFO)
 			return
 		end
-
-		cli.list_workspaces(function(all_wts)
-			local family_ids, family_root = nil, nil
-			local wts = all_wts or {}
-			local current_wt = cli.find_current_worktree(wts, cwd)
-			local family, root = cli.get_family_subtree(wts, current_wt)
-			if family and #family > 1 then
-				family_ids = {}
-				for _, wt in ipairs(family) do
-					family_ids[cli.wt_id(wt)] = true
-				end
-				family_root = root
+		local family_ids, family_root = nil, nil
+		local wts = all_wts or {}
+		local current_wt = cli.find_current_worktree(wts, cwd)
+		local family, root = cli.get_family_subtree(wts, current_wt)
+		if family and #family > 1 then
+			family_ids = {}
+			for _, wt in ipairs(family) do
+				family_ids[cli.wt_id(wt)] = true
 			end
-			show_agents_picker(agents, family_ids, family_root, requested_scope)
-		end)
-	end)
+			family_root = root
+		end
+		show_agents_picker(agents, family_ids, family_root, requested_scope)
+	end
+
+	if type(opts.preloaded) == "table" and not force then
+		open_with(opts.preloaded, opts.preloaded_wts)
+		return
+	end
+
+	cli.list_agents(function(agents, err)
+		if err then
+			cli.notify("Failed to list Orca agents: " .. err, vim.log.levels.ERROR)
+			return
+		end
+		cli.list_workspaces(function(all_wts)
+			open_with(agents or {}, all_wts)
+		end, { force = force })
+	end, { force = force })
+end
+
+--- Eagerly warm Orca resources (workspaces, bot/items, agents, and current tree's MRs) asynchronously
+--- in the background without blocking startup or showing errors if Orca isn't running.
+function M.preload(opts)
+	opts = opts or {}
+	if not opts.force and (not M.config.preload or M.config.preload.enabled == false) then
+		return false
+	end
+	if not opts.force and #vim.api.nvim_list_uis() == 0 then
+		return false
+	end
+	if not cli.orca_bin() then
+		return false
+	end
+
+	local cwd = opts.cwd or vim.uv.cwd() or ""
+	local preload_mrs = opts.mrs ~= nil and opts.mrs or (M.config.preload and M.config.preload.mrs ~= false)
+	local done_cb = opts.on_done
+
+	cli.list_workspaces(function(raw, err)
+		if err or type(raw) ~= "table" then
+			if done_cb then
+				done_cb(false)
+			end
+			return
+		end
+		local visible = vim.tbl_filter(function(w)
+			return not w.isArchived
+		end, raw)
+		local current = cli.find_current_worktree(visible, cwd)
+		local family, root = cli.get_family_subtree(visible, current)
+		local bot_name = (root and root.bot) or (current and current.bot)
+
+		local pending = 1 -- agents
+		local function finish_one()
+			pending = pending - 1
+			if pending == 0 and done_cb then
+				done_cb(true)
+			end
+		end
+
+		-- Warm agents cache
+		cli.list_agents(function()
+			finish_one()
+		end, { silent = true, force = opts.force })
+
+		-- Warm bot items + bot overview (also populates statusline needs-you count)
+		if type(bot_name) == "string" and bot_name ~= "" then
+			pending = pending + 2
+			items.fetch_items_for_bots({ bot_name }, function()
+				finish_one()
+			end, { silent = true, force = opts.force })
+
+			local bot_path = (root and cli.is_folder_workspace(root) and root.path)
+				or (current and cli.is_folder_workspace(current) and current.path)
+				or nil
+			local ws_id = (root and cli.is_folder_workspace(root) and cli.wt_id(root))
+				or (current and cli.is_folder_workspace(current) and cli.wt_id(current))
+				or nil
+			bot.load_overview({
+				bot_name = bot_name,
+				bot_path = bot_path,
+				workspace_id = ws_id,
+				auto_scope = "bot",
+				silent = true,
+				force = opts.force,
+			}, function()
+				finish_one()
+			end)
+		end
+
+		-- Warm current tree's MRs/PRs (slowest backend CLI calls)
+		local mr_targets = (family and #family > 1) and family or (current and { current } or {})
+		if preload_mrs and #mr_targets > 0 then
+			pending = pending + 1
+			mrs.fetch_mrs_parallel(mr_targets, function()
+				finish_one()
+			end, { force = opts.force })
+		end
+	end, { silent = true, force = opts.force })
+
+	return true
 end
 
 function M.pick_items(opts)
@@ -826,8 +961,28 @@ function M.setup(opts)
 
 	M.config = vim.tbl_deep_extend("force", vim.deepcopy(DEFAULT_CONFIG), normalized)
 	M._setup_done = true
+	cache.configure(M.config.cache)
 	comments.setup(M.config.comments)
 	register_keymaps(M.config.keymaps)
+
+	-- Schedule non-blocking eager background preload once on interactive Neovim startup
+	if not preload_scheduled and M.config.preload and M.config.preload.enabled ~= false and #vim.api.nvim_list_uis() > 0 then
+		preload_scheduled = true
+		local delay = tonumber(M.config.preload.delay_ms) or 400
+		local function kick_preload()
+			vim.defer_fn(function()
+				M.preload()
+			end, math.max(0, delay))
+		end
+		if vim.v.vim_did_enter == 1 then
+			kick_preload()
+		else
+			vim.api.nvim_create_autocmd("VimEnter", {
+				once = true,
+				callback = kick_preload,
+			})
+		end
+	end
 
 	local hub_subcommands = {
 		"items",
@@ -970,6 +1125,16 @@ function M.setup(opts)
 	vim.api.nvim_create_user_command("OrcaOpenChanged", function()
 		M.open_changed_files()
 	end, { desc = "Open all changed files in Orca diff view" })
+
+	vim.api.nvim_create_user_command("OrcaPreload", function(cmd_opts)
+		M.preload({ force = cmd_opts.bang or true })
+		cli.notify("Warming Orca caches in background...", vim.log.levels.INFO)
+	end, { bang = true, desc = "Warm Orca caches (workspaces, items, agents, MRs) in background" })
+
+	vim.api.nvim_create_user_command("OrcaCacheClear", function()
+		cache.clear()
+		cli.notify("Cleared Orca in-memory cache", vim.log.levels.INFO)
+	end, { desc = "Clear Orca in-memory resource cache" })
 end
 
 return M

@@ -6,6 +6,7 @@ local repo_root = vim.fs.dirname(vim.fs.dirname(vim.fn.fnamemodify(script_path, 
 vim.opt.rtp:prepend(repo_root)
 
 local cli = require("orca.cli")
+local cache = require("orca.cache")
 local chat = require("orca.chat")
 local bot = require("orca.bot")
 local mrs = require("orca.mrs")
@@ -647,6 +648,148 @@ test("health.check runs without error", function()
 	vim.health = orig_health
 	ok(#calls >= 4, "expected health check to report multiple checks")
 	eq(calls[1], "start:orca-neovim")
+end)
+
+test("cache.fetch handles fresh hit, in-flight dedup, stale-while-revalidate, force, and invalidation", function()
+	cache.clear()
+	cache.configure({ enabled = true, ttl = { test_bucket = 60 } })
+
+	-- 1) In-flight deduplication: two concurrent callers trigger only one fetcher call
+	local calls = 0
+	local pending_done = nil
+	local results = {}
+	local function fetcher(done)
+		calls = calls + 1
+		pending_done = done
+	end
+	cache.fetch("k1", { ttl = 60 }, fetcher, function(v) table.insert(results, v) end)
+	cache.fetch("k1", { ttl = 60 }, fetcher, function(v) table.insert(results, v) end)
+	eq(calls, 1)
+	pending_done("val-1", nil)
+	eq(results, { "val-1", "val-1" })
+
+	-- 2) Fresh hit returns immediately without calling fetcher
+	local hit_info = nil
+	local hit_val = nil
+	cache.fetch("k1", { ttl = 60 }, fetcher, function(v, _, info)
+		hit_val = v
+		hit_info = info
+	end)
+	eq(calls, 1)
+	eq(hit_val, "val-1")
+	eq(hit_info.cached, true)
+	eq(hit_info.stale, false)
+
+	-- 3) Stale-while-revalidate returns cached immediately and triggers background refresh
+	local swr_val = nil
+	local swr_info = nil
+	local refreshed_val = nil
+	cache.fetch("k1", {
+		ttl = 0,
+		swr = true,
+		on_refresh = function(v)
+			refreshed_val = v
+		end,
+	}, fetcher, function(v, _, info)
+		swr_val = v
+		swr_info = info
+	end)
+	eq(swr_val, "val-1")
+	eq(swr_info.cached, true)
+	eq(swr_info.stale, true)
+	eq(calls, 2)
+	pending_done("val-2", nil)
+	eq(refreshed_val, "val-2")
+	eq((cache.get("k1")), "val-2")
+
+	-- 4) Force refresh bypasses cache
+	local forced_val = nil
+	cache.fetch("k1", { ttl = 60, force = true }, fetcher, function(v) forced_val = v end)
+	eq(calls, 3)
+	pending_done("val-3", nil)
+	eq(forced_val, "val-3")
+
+	-- 5) Prefix invalidation clears matching keys only
+	cache.set("items:bot:a", { 1 })
+	cache.set("items:bot:b", { 2 })
+	cache.set("mrs:wt:1", { 3 })
+	cache.invalidate("items:")
+	eq(cache.get("items:bot:a"), nil)
+	eq(cache.get("items:bot:b"), nil)
+	eq((cache.get("mrs:wt:1")), { 3 })
+	cache.clear()
+end)
+
+test("orca.preload warms workspaces, agents, items, and updates statusline needs-you count", function()
+	cache.clear()
+	items_mod.last_needs_you_count = 0
+
+	local orig_run = cli.run
+	local orig_bin = cli.orca_bin
+	local ran_cmds = {}
+	cli.orca_bin = function()
+		return "/usr/local/bin/orca"
+	end
+	cli.run = function(args, cb)
+		table.insert(ran_cmds, table.concat(args, " "))
+		if args[1] == "worktree" and args[2] == "ps" then
+			cb({
+				worktrees = {
+					{
+						worktreeId = "folder:bot-demo",
+						workspaceKind = "folder-workspace",
+						displayName = "demo-pm",
+						bot = "demo-pm",
+						path = "/tmp/demo-pm",
+					},
+				},
+			}, nil)
+		elseif args[1] == "agent" and args[2] == "list" then
+			cb({ agents = { { orcaSessionId = "s1", state = "working", agent = "claude" } } }, nil)
+		elseif args[1] == "bot" and args[2] == "item" and args[3] == "list" then
+			cb({
+				botName = "demo-pm",
+				items = {
+					{ number = 1, status = "needs-you", title = "Confirm deploy" },
+					{ number = 2, status = "in_progress", title = "Run tests" },
+				},
+			}, nil)
+		elseif args[1] == "automations" then
+			cb({ automations = {} }, nil)
+		elseif args[1] == "bot" and args[2] == "tools" then
+			cb({ own = {}, inherited = {} }, nil)
+		else
+			cb({}, nil)
+		end
+	end
+
+	local finished = false
+	ok(orca.preload({
+		force = true,
+		cwd = "/tmp/demo-pm",
+		mrs = false,
+		on_done = function(res)
+			finished = res
+		end,
+	}))
+	eq(finished, true)
+	ok(cache.get("workspaces") ~= nil, "workspaces should be cached")
+	ok(cache.get("agents") ~= nil, "agents should be cached")
+	ok(cache.get("items:bot:demo-pm") ~= nil, "bot items should be cached")
+	eq(items_mod.last_needs_you_count, 1)
+	eq(orca.statusline(), "Orca ! 1")
+
+	-- Subsequent cached list_workspaces call must not re-invoke cli.run
+	local prev_count = #ran_cmds
+	local got_wts = nil
+	cli.list_workspaces(function(w) got_wts = w end)
+	eq(#ran_cmds, prev_count)
+	eq(#got_wts, 1)
+
+	cli.run = orig_run
+	cli.orca_bin = orig_bin
+	cache.clear()
+	items_mod.last_needs_you_count = 0
 end)
 
 test("orca.open_path opens directory in tab and file at line/col", function()

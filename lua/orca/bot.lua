@@ -1,4 +1,5 @@
 local cli = require("orca.cli")
+local cache = require("orca.cache")
 
 local M = {}
 
@@ -86,59 +87,69 @@ local function read_bot_id(bot_path)
 	return nil
 end
 
---- Load a bot's Soul/Memory files, memory facts, automations, and MCP tools.
+--- Load a bot's Soul/Memory files, memory facts, automations, and MCP tools (with shared SWR cache).
 function M.load_overview(opts, cb)
 	local bot_name = opts.bot_name
 	local bot_path = opts.bot_path
 	local workspace_id = opts.workspace_id
 	local auto_scope = opts.auto_scope or "bot"
 	local bot_id = read_bot_id(bot_path)
+	local key = "bot:overview:" .. (bot_name or "none") .. ":" .. auto_scope .. ":" .. (bot_path or "")
 
-	local files, facts = read_bot_files(bot_path)
-	local result = {
-		files = files,
-		facts = facts,
-		automations = {},
-		tools = nil,
-	}
+	cache.fetch(key, {
+		bucket = "bot",
+		force = opts.force,
+		swr = opts.swr,
+		on_refresh = opts.on_refresh,
+	}, function(done)
+		local files, facts = read_bot_files(bot_path)
+		local result = {
+			files = files,
+			facts = facts,
+			automations = {},
+			tools = nil,
+		}
 
-	local pending = bot_name and 2 or 1
-	local function finish_one()
-		pending = pending - 1
-		if pending == 0 then
-			cb(result)
+		local pending = bot_name and 2 or 1
+		local function finish_one()
+			pending = pending - 1
+			if pending == 0 then
+				done(result, nil)
+			end
 		end
-	end
 
-	cli.run({ "automations", "list", "--json" }, function(res)
-		local raw = (res and (res.automations or res)) or {}
-		if type(raw) == "table" then
-			for _, a in ipairs(raw) do
-				if type(a) == "table" then
-					local belongs = auto_scope == "all"
-						or (workspace_id and a.workspaceId == workspace_id)
-						or (bot_id and type(a.bot) == "table" and a.bot.botId == bot_id)
-					if belongs then
-						table.insert(result.automations, a)
+		cli.run({ "automations", "list", "--json" }, function(res)
+			local raw = (res and (res.automations or res)) or {}
+			if type(raw) == "table" then
+				for _, a in ipairs(raw) do
+					if type(a) == "table" then
+						local belongs = auto_scope == "all"
+							or (workspace_id and a.workspaceId == workspace_id)
+							or (bot_id and type(a.bot) == "table" and a.bot.botId == bot_id)
+						if belongs then
+							table.insert(result.automations, a)
+						end
 					end
 				end
+				table.sort(result.automations, function(a, b)
+					if (a.enabled ~= false) ~= (b.enabled ~= false) then
+						return a.enabled ~= false
+					end
+					return (a.updatedAt or 0) > (b.updatedAt or 0)
+				end)
 			end
-			table.sort(result.automations, function(a, b)
-				if (a.enabled ~= false) ~= (b.enabled ~= false) then
-					return a.enabled ~= false
-				end
-				return (a.updatedAt or 0) > (b.updatedAt or 0)
-			end)
-		end
-		finish_one()
-	end)
-
-	if bot_name then
-		cli.run({ "bot", "tools", "--bot", bot_name, "--json" }, function(res)
-			result.tools = res
 			finish_one()
-		end)
-	end
+		end, { silent = opts.silent })
+
+		if bot_name then
+			cli.run({ "bot", "tools", "--bot", bot_name, "--json" }, function(res)
+				result.tools = res
+				finish_one()
+			end, { silent = opts.silent })
+		end
+	end, function(data)
+		cb(data)
+	end)
 end
 
 function M.forget_fact(bot_name, fact_text, on_done)
@@ -158,6 +169,7 @@ function M.forget_fact(bot_name, fact_text, on_done)
 				cli.notify("Failed to forget memory fact: " .. err, vim.log.levels.ERROR)
 				return
 			end
+			cache.invalidate("bot:")
 			cli.notify("Forgot memory fact from " .. bot_name, vim.log.levels.INFO)
 			if on_done then
 				on_done()
@@ -178,6 +190,7 @@ function M.run_automation(auto, on_done)
 				cli.notify("Failed to run automation: " .. err, vim.log.levels.ERROR)
 				return
 			end
+			cache.invalidate("bot:")
 			cli.notify("Triggered automation: " .. (auto.name or auto.id), vim.log.levels.INFO)
 			if on_done then
 				on_done()
@@ -193,6 +206,7 @@ function M.toggle_automation(auto, on_done)
 			cli.notify("Failed to update automation: " .. err, vim.log.levels.ERROR)
 			return
 		end
+		cache.invalidate("bot:")
 		cli.notify(
 			string.format("%s automation: %s", next_flag == "--enabled" and "Enabled" or "Disabled", auto.name or auto.id),
 			vim.log.levels.INFO
@@ -215,6 +229,7 @@ function M.remove_automation(auto, on_done)
 				cli.notify("Failed to remove automation: " .. err, vim.log.levels.ERROR)
 				return
 			end
+			cache.invalidate("bot:")
 			cli.notify("Removed automation: " .. (auto.name or auto.id), vim.log.levels.INFO)
 			if on_done then
 				on_done()

@@ -1,5 +1,6 @@
 local cli = require("orca.cli")
 local chat = require("orca.chat")
+local cache = require("orca.cache")
 
 local M = {}
 
@@ -137,7 +138,12 @@ local function resolve_forge(wt, cb)
 	end)
 end
 
-local function fetch_mr_for_worktree(wt, cb)
+local function mr_cache_key(wt, branch)
+	return "mrs:wt:" .. cli.wt_id(wt) .. ":" .. branch
+end
+
+local function fetch_mr_for_worktree(wt, cb, opts)
+	opts = opts or {}
 	local branch = cli.short_branch(wt.branch)
 	if cli.is_folder_workspace(wt) or branch == "" or DEFAULT_BRANCHES[branch] or type(wt.path) ~= "string" then
 		cb({}, nil)
@@ -148,105 +154,116 @@ local function fetch_mr_for_worktree(wt, cb)
 		return
 	end
 
-	resolve_forge(wt, function(forge)
-		if forge == "github" then
-			if vim.fn.executable("gh") ~= 1 then
-				cb({}, "gh CLI not found on PATH")
+	local key = mr_cache_key(wt, branch)
+	cache.fetch(key, {
+		bucket = "mrs",
+		force = opts.force,
+		swr = opts.swr,
+		on_refresh = opts.on_refresh,
+	}, function(done)
+		resolve_forge(wt, function(forge)
+			if forge == "github" then
+				if vim.fn.executable("gh") ~= 1 then
+					done({}, nil, "gh CLI not found on PATH")
+					return
+				end
+				vim.system({
+					"gh",
+					"pr",
+					"list",
+					"--head",
+					branch,
+					"--state",
+					"open",
+					"--json",
+					"number,title,state,isDraft,baseRefName,url,body,author",
+				}, { cwd = wt.path, text = true, timeout = 15000 }, function(res)
+					vim.schedule(function()
+						if res.code ~= 0 then
+							done({}, nil)
+							return
+						end
+						local ok, decoded = pcall(vim.json.decode, res.stdout or "")
+						if not ok or type(decoded) ~= "table" then
+							done({}, nil)
+							return
+						end
+						decoded = cli.strip_nil(decoded)
+						local out = {}
+						for _, pr in ipairs(decoded) do
+							table.insert(out, {
+								kind = "PR",
+								number = pr.number,
+								ref_label = "#" .. tostring(pr.number),
+								title = pr.title or "",
+								draft = pr.isDraft == true,
+								source_branch = branch,
+								target_branch = pr.baseRefName or "main",
+								web_url = pr.url or "",
+								description = pr.body or "",
+								author = (pr.author and (pr.author.login or pr.author.name)) or "",
+								wt = wt,
+							})
+						end
+						done(out, nil)
+					end)
+				end)
+				return
+			end
+
+			if vim.fn.executable("glab") ~= 1 then
+				done({}, nil, "glab CLI not found on PATH")
 				return
 			end
 			vim.system({
-				"gh",
-				"pr",
+				"glab",
+				"mr",
 				"list",
-				"--head",
+				"--source-branch",
 				branch,
-				"--state",
-				"open",
-				"--json",
-				"number,title,state,isDraft,baseRefName,url,body,author",
+				"-F",
+				"json",
 			}, { cwd = wt.path, text = true, timeout = 15000 }, function(res)
 				vim.schedule(function()
 					if res.code ~= 0 then
-						cb({}, nil)
+						done({}, nil)
 						return
 					end
 					local ok, decoded = pcall(vim.json.decode, res.stdout or "")
 					if not ok or type(decoded) ~= "table" then
-						cb({}, nil)
+						done({}, nil)
 						return
 					end
 					decoded = cli.strip_nil(decoded)
 					local out = {}
-					for _, pr in ipairs(decoded) do
+					for _, mr in ipairs(decoded) do
+						local title = mr.title or ""
+						local is_draft = mr.draft == true or mr.work_in_progress == true or vim.startswith(title, "Draft:")
 						table.insert(out, {
-							kind = "PR",
-							number = pr.number,
-							ref_label = "#" .. tostring(pr.number),
-							title = pr.title or "",
-							draft = pr.isDraft == true,
-							source_branch = branch,
-							target_branch = pr.baseRefName or "main",
-							web_url = pr.url or "",
-							description = pr.body or "",
-							author = (pr.author and (pr.author.login or pr.author.name)) or "",
+							kind = "MR",
+							number = mr.iid,
+							ref_label = "!" .. tostring(mr.iid),
+							title = title,
+							draft = is_draft,
+							source_branch = mr.source_branch or branch,
+							target_branch = mr.target_branch or "main",
+							web_url = mr.web_url or "",
+							description = mr.description or "",
+							author = (mr.author and (mr.author.username or mr.author.name)) or "",
 							wt = wt,
 						})
 					end
-					cb(out, nil)
+					done(out, nil)
 				end)
 			end)
-			return
-		end
-
-		if vim.fn.executable("glab") ~= 1 then
-			cb({}, "glab CLI not found on PATH")
-			return
-		end
-		vim.system({
-			"glab",
-			"mr",
-			"list",
-			"--source-branch",
-			branch,
-			"-F",
-			"json",
-		}, { cwd = wt.path, text = true, timeout = 15000 }, function(res)
-			vim.schedule(function()
-				if res.code ~= 0 then
-					cb({}, nil)
-					return
-				end
-				local ok, decoded = pcall(vim.json.decode, res.stdout or "")
-				if not ok or type(decoded) ~= "table" then
-					cb({}, nil)
-					return
-				end
-				decoded = cli.strip_nil(decoded)
-				local out = {}
-				for _, mr in ipairs(decoded) do
-					local title = mr.title or ""
-					local is_draft = mr.draft == true or mr.work_in_progress == true or vim.startswith(title, "Draft:")
-					table.insert(out, {
-						kind = "MR",
-						number = mr.iid,
-						ref_label = "!" .. tostring(mr.iid),
-						title = title,
-						draft = is_draft,
-						source_branch = mr.source_branch or branch,
-						target_branch = mr.target_branch or "main",
-						web_url = mr.web_url or "",
-						description = mr.description or "",
-						author = (mr.author and (mr.author.username or mr.author.name)) or "",
-						wt = wt,
-					})
-				end
-				cb(out, nil)
-			end)
 		end)
+	end, function(found, _, info)
+		cb(found or {}, info and info.meta or nil, info)
 	end)
 end
 
-local function fetch_mrs_parallel(worktrees, cb)
+local function fetch_mrs_parallel(worktrees, cb, opts)
+	opts = opts or {}
 	local queue = {}
 	for _, wt in ipairs(worktrees) do
 		local branch = cli.short_branch(wt.branch)
@@ -264,13 +281,14 @@ local function fetch_mrs_parallel(worktrees, cb)
 	local seen_warn = {}
 	local next_idx = 1
 	local done = 0
+	local any_stale = false
 	local concurrency = math.min(6, #queue)
 
 	local function pump()
 		while next_idx <= #queue and (next_idx - done - 1) < concurrency do
 			local wt = queue[next_idx]
 			next_idx = next_idx + 1
-			fetch_mr_for_worktree(wt, function(found, warn)
+			fetch_mr_for_worktree(wt, function(found, warn, info)
 				for _, mr in ipairs(found) do
 					table.insert(results, mr)
 				end
@@ -278,16 +296,27 @@ local function fetch_mrs_parallel(worktrees, cb)
 					seen_warn[warn] = true
 					table.insert(warnings, warn)
 				end
+				if info and info.stale then
+					any_stale = true
+				end
 				done = done + 1
 				if done == #queue then
 					table.sort(results, function(a, b)
 						return (a.wt.lastActivityAt or 0) > (b.wt.lastActivityAt or 0)
 					end)
 					cb(results, #warnings > 0 and table.concat(warnings, "; ") or nil)
+					if any_stale and opts.on_refresh then
+						-- Re-collect once background SWR refreshes finish
+						vim.defer_fn(function()
+							fetch_mrs_parallel(worktrees, function(fresh, fresh_warn)
+								opts.on_refresh(fresh, fresh_warn)
+							end, { swr = false })
+						end, 1500)
+					end
 				else
 					pump()
 				end
-			end)
+			end, { force = opts.force, swr = opts.swr })
 		end
 	end
 
@@ -341,9 +370,144 @@ local function message_bot_about_mr(mr)
 	end)
 end
 
+local function show_mrs_picker(mrs, picker_opts)
+	picker_opts = picker_opts or {}
+	local active_scope = picker_opts.scope or "tree"
+	local has_family = picker_opts.has_family == true
+	local scope_name = picker_opts.scope_name or "All"
+
+	if #mrs == 0 then
+		local note = picker_opts.warn and (" (" .. picker_opts.warn .. ")") or ""
+		cli.notify("No open MRs/PRs found in this scope" .. note, picker_opts.warn and vim.log.levels.WARN or vim.log.levels.INFO)
+		return
+	end
+
+	local items = {}
+	for _, mr in ipairs(mrs) do
+		local repo = cli.repo_label(mr.wt)
+		table.insert(items, {
+			text = table.concat({ mr.ref_label, repo, mr.title, mr.source_branch, mr.author }, " "),
+			mr = mr,
+			repo = repo,
+			preview = { text = format_mr_preview(mr), ft = "markdown" },
+		})
+	end
+
+	local title = string.format(
+		"Orca MRs: %s (%d) · <CR> diffview · <C-l> lazygit · <C-b> browser · <C-m> bot · <C-r> refresh",
+		scope_name,
+		#items
+	)
+
+	local has_snacks, snacks = pcall(require, "snacks")
+	if has_snacks and snacks.picker then
+		snacks.picker.pick({
+			title = title,
+			items = items,
+			preview = "preview",
+			format = function(entry)
+				local mr = entry.mr
+				local ret = {
+					{ string.format("%-6s ", mr.ref_label), "DiagnosticInfo" },
+					{ entry.repo, "Directory" },
+					{ "  ", "Comment" },
+				}
+				if mr.draft then
+					table.insert(ret, { "[Draft] ", "DiagnosticWarn" })
+				end
+				table.insert(ret, { mr.title, "Normal" })
+				return ret
+			end,
+			confirm = function(picker, entry)
+				picker:close()
+				if entry and entry.mr then
+					M.open_diffview(entry.mr.wt.path, entry.mr.target_branch)
+				end
+			end,
+			actions = {
+				open_lazygit = function(picker, entry)
+					picker:close()
+					if entry and entry.mr then
+						M.open_lazygit(entry.mr.wt.path)
+					end
+				end,
+				open_browser = function(picker, entry)
+					picker:close()
+					if entry and entry.mr and entry.mr.web_url ~= "" then
+						vim.ui.open(entry.mr.web_url)
+					end
+				end,
+				message_bot = function(picker, entry)
+					picker:close()
+					if entry and entry.mr then
+						message_bot_about_mr(entry.mr)
+					end
+				end,
+				toggle_scope = function(picker)
+					if not has_family then
+						return
+					end
+					picker:close()
+					M.pick_mrs({ scope = active_scope == "tree" and "all" or "tree" })
+				end,
+				refresh_mrs = function(picker)
+					picker:close()
+					M.pick_mrs({ scope = active_scope, force = true })
+				end,
+			},
+			win = {
+				input = {
+					keys = {
+						["<C-l>"] = { "open_lazygit", mode = { "i", "n" } },
+						["<C-b>"] = { "open_browser", mode = { "i", "n" } },
+						["<C-m>"] = { "message_bot", mode = { "i", "n" } },
+						["<C-a>"] = { "toggle_scope", mode = { "i", "n" } },
+						["<C-r>"] = { "refresh_mrs", mode = { "i", "n" } },
+					},
+				},
+			},
+		})
+		return
+	end
+
+	vim.ui.select(items, {
+		prompt = title,
+		format_item = function(entry)
+			return string.format("%s [%s] %s", entry.mr.ref_label, entry.repo, entry.mr.title)
+		end,
+	}, function(choice)
+		if choice and choice.mr then
+			M.open_diffview(choice.mr.wt.path, choice.mr.target_branch)
+		end
+	end)
+end
+
+local function all_mrs_cached(worktrees)
+	for _, wt in ipairs(worktrees) do
+		local branch = cli.short_branch(wt.branch)
+		if not cli.is_folder_workspace(wt) and branch ~= "" and not DEFAULT_BRANCHES[branch] then
+			if cache.get(mr_cache_key(wt, branch)) == nil then
+				return false
+			end
+		end
+	end
+	return true
+end
+
 function M.pick_mrs(opts)
 	opts = opts or {}
+	if type(opts.preloaded) == "table" then
+		show_mrs_picker(opts.preloaded, {
+			scope = opts.scope or "tree",
+			has_family = opts.has_family == true,
+			scope_name = opts.scope_name or "All",
+			warn = opts.warn,
+		})
+		return
+	end
+
 	local requested_scope = opts.scope or "tree"
+	local force = opts.force == true
 	local cwd = vim.uv.cwd() or ""
 
 	cli.list_workspaces(function(raw, err)
@@ -362,124 +526,34 @@ function M.pick_mrs(opts)
 		local has_family = family ~= nil and #family > 1
 		local active_scope = (requested_scope == "tree" and has_family) and "tree" or "all"
 		local scoped = active_scope == "tree" and family or visible
+		local scope_name = (active_scope == "tree" and family_root)
+				and (family_root.displayName or cli.repo_label(family_root))
+			or "All"
 
-		cli.notify(
-			string.format(
-				"Checking open MRs across %d %s...",
-				#scoped,
-				active_scope == "tree" and "tree worktrees" or "worktrees"
-			),
-			vim.log.levels.INFO
-		)
+		if force or not all_mrs_cached(scoped) then
+			cli.notify(
+				string.format(
+					"Checking open MRs across %d %s...",
+					#scoped,
+					active_scope == "tree" and "tree worktrees" or "worktrees"
+				),
+				vim.log.levels.INFO
+			)
+		end
 
 		fetch_mrs_parallel(scoped, function(mrs, warn)
-			if #mrs == 0 then
-				local note = warn and (" (" .. warn .. ")") or ""
-				cli.notify("No open MRs/PRs found in this scope" .. note, warn and vim.log.levels.WARN or vim.log.levels.INFO)
-				return
-			end
-
-			local items = {}
-			for _, mr in ipairs(mrs) do
-				local repo = cli.repo_label(mr.wt)
-				table.insert(items, {
-					text = table.concat({ mr.ref_label, repo, mr.title, mr.source_branch, mr.author }, " "),
-					mr = mr,
-					repo = repo,
-					preview = { text = format_mr_preview(mr), ft = "markdown" },
-				})
-			end
-
-			local scope_name = (active_scope == "tree" and family_root)
-					and (family_root.displayName or cli.repo_label(family_root))
-				or "All"
-			local title = string.format(
-				"Orca MRs: %s (%d) · <CR> diffview · <C-l> lazygit · <C-b> browser · <C-m> bot",
-				scope_name,
-				#items
-			)
-
-			local has_snacks, snacks = pcall(require, "snacks")
-			if has_snacks and snacks.picker then
-				snacks.picker.pick({
-					title = title,
-					items = items,
-					preview = "preview",
-					format = function(entry)
-						local mr = entry.mr
-						local ret = {
-							{ string.format("%-6s ", mr.ref_label), "DiagnosticInfo" },
-							{ entry.repo, "Directory" },
-							{ "  ", "Comment" },
-						}
-						if mr.draft then
-							table.insert(ret, { "[Draft] ", "DiagnosticWarn" })
-						end
-						table.insert(ret, { mr.title, "Normal" })
-						return ret
-					end,
-					confirm = function(picker, entry)
-						picker:close()
-						if entry and entry.mr then
-							M.open_diffview(entry.mr.wt.path, entry.mr.target_branch)
-						end
-					end,
-					actions = {
-						open_lazygit = function(picker, entry)
-							picker:close()
-							if entry and entry.mr then
-								M.open_lazygit(entry.mr.wt.path)
-							end
-						end,
-						open_browser = function(picker, entry)
-							picker:close()
-							if entry and entry.mr and entry.mr.web_url ~= "" then
-								vim.ui.open(entry.mr.web_url)
-							end
-						end,
-						message_bot = function(picker, entry)
-							picker:close()
-							if entry and entry.mr then
-								message_bot_about_mr(entry.mr)
-							end
-						end,
-						toggle_scope = function(picker)
-							if not has_family then
-								return
-							end
-							picker:close()
-							M.pick_mrs({ scope = active_scope == "tree" and "all" or "tree" })
-						end,
-					},
-					win = {
-						input = {
-							keys = {
-								["<C-l>"] = { "open_lazygit", mode = { "i", "n" } },
-								["<C-b>"] = { "open_browser", mode = { "i", "n" } },
-								["<C-m>"] = { "message_bot", mode = { "i", "n" } },
-								["<C-a>"] = { "toggle_scope", mode = { "i", "n" } },
-							},
-						},
-					},
-				})
-				return
-			end
-
-			vim.ui.select(items, {
-				prompt = title,
-				format_item = function(entry)
-					return string.format("%s [%s] %s", entry.mr.ref_label, entry.repo, entry.mr.title)
-				end,
-			}, function(choice)
-				if choice and choice.mr then
-					M.open_diffview(choice.mr.wt.path, choice.mr.target_branch)
-				end
-			end)
-		end)
-	end)
+			show_mrs_picker(mrs, {
+				scope = active_scope,
+				has_family = has_family,
+				scope_name = scope_name,
+				warn = warn,
+			})
+		end, { force = force })
+	end, { force = force })
 end
 
 M.fetch_mrs_parallel = fetch_mrs_parallel
+M.show_mrs_picker = show_mrs_picker
 M.message_bot_about_mr = message_bot_about_mr
 
 return M

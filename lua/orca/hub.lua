@@ -872,21 +872,36 @@ function M.open(opts)
 		end
 	end
 
-	-- Async loaders
-	local function load_items()
-		state.items_loading = true
+	-- Async loaders (backed by shared SWR cache; force=true on explicit R refresh)
+	local function load_items(force)
+		state.items_loading = state.items_data == nil or force == true
 		state.items_err = nil
 		render()
 		local use_bot = state.items_scope == "bot" and state.bot_name ~= nil
+		local fetch_opts = {
+			force = force == true,
+			on_refresh = function(fresh)
+				if is_alive() then
+					state.items_data = fresh
+					render()
+				end
+			end,
+		}
 		if use_bot then
 			items_mod.fetch_items_for_bots({ state.bot_name }, function(list)
+				if not is_alive() then
+					return
+				end
 				state.items_data = list
 				state.items_loading = false
 				render()
-			end)
+			end, fetch_opts)
 			return
 		end
-		cli.run({ "bot", "list", "--json" }, function(res, err)
+		cli.list_bots(function(bots, err)
+			if not is_alive() then
+				return
+			end
 			if err then
 				state.items_err = err
 				state.items_loading = false
@@ -894,29 +909,44 @@ function M.open(opts)
 				return
 			end
 			local names = {}
-			for _, b in ipairs(res and res.bots or {}) do
+			for _, b in ipairs(bots or {}) do
 				if type(b.name) == "string" and b.name ~= "" then
 					table.insert(names, b.name)
 				end
 			end
 			items_mod.fetch_items_for_bots(names, function(list)
+				if not is_alive() then
+					return
+				end
 				state.items_data = list
 				state.items_loading = false
 				render()
-			end)
-		end)
+			end, fetch_opts)
+		end, { force = force == true })
 	end
 
-	local function load_mrs()
-		state.mrs_loading = true
+	local function load_mrs(force)
+		state.mrs_loading = state.mrs_data == nil or force == true
 		state.mrs_warn = nil
 		render()
 		mrs_mod.fetch_mrs_parallel(scoped_wts(state.mrs_scope), function(list, warn)
+			if not is_alive() then
+				return
+			end
 			state.mrs_data = list
 			state.mrs_warn = warn
 			state.mrs_loading = false
 			render()
-		end)
+		end, {
+			force = force == true,
+			on_refresh = function(fresh, fresh_warn)
+				if is_alive() then
+					state.mrs_data = fresh
+					state.mrs_warn = fresh_warn
+					render()
+				end
+			end,
+		})
 	end
 
 	local load_chat
@@ -988,40 +1018,55 @@ function M.open(opts)
 		end)
 	end
 
-	local function load_agents()
-		state.agents_loading = true
+	local function apply_agents(all)
+		state.all_agents_data = all
+		if state.agents_scope == "tree" and #state.family_wts > 1 then
+			local allowed = {}
+			for _, wt in ipairs(state.family_wts) do
+				allowed[cli.wt_id(wt)] = true
+			end
+			local in_tree = {}
+			for _, ag in ipairs(all) do
+				if ag.worktreeId and allowed[ag.worktreeId] then
+					table.insert(in_tree, ag)
+				end
+			end
+			state.agents_data = #in_tree > 0 and in_tree or all
+		else
+			state.agents_data = all
+		end
+	end
+
+	local function load_agents(force)
+		state.agents_loading = state.agents_data == nil or force == true
 		state.agents_err = nil
 		render()
-		cli.run({ "agent", "list", "--json" }, function(res, err)
+		cli.list_agents(function(all, err)
+			if not is_alive() then
+				return
+			end
 			if err then
 				state.agents_err = err
 				state.agents_loading = false
 				render()
 				return
 			end
-			local all = res and res.agents or {}
-			if state.agents_scope == "tree" and #state.family_wts > 1 then
-				local allowed = {}
-				for _, wt in ipairs(state.family_wts) do
-					allowed[cli.wt_id(wt)] = true
-				end
-				local in_tree = {}
-				for _, ag in ipairs(all) do
-					if ag.worktreeId and allowed[ag.worktreeId] then
-						table.insert(in_tree, ag)
-					end
-				end
-				state.agents_data = #in_tree > 0 and in_tree or all
-			else
-				state.agents_data = all
-			end
+			apply_agents(all or {})
 			state.agents_loading = false
 			render()
-		end)
+		end, {
+			force = force == true,
+			on_refresh = function(fresh)
+				if is_alive() then
+					apply_agents(fresh or {})
+					render()
+				end
+			end,
+		})
 	end
 
-	local function load_bot()
-		state.bot_loading = true
+	local function load_bot(force)
+		state.bot_loading = state.bot_data == nil or force == true
 		render()
 		local bot_path = (state.family_root and cli.is_folder_workspace(state.family_root) and state.family_root.path)
 			or (state.current_wt and cli.is_folder_workspace(state.current_wt) and state.current_wt.path)
@@ -1034,7 +1079,17 @@ function M.open(opts)
 			bot_path = bot_path,
 			workspace_id = ws_id,
 			auto_scope = state.bot_name and state.bot_auto_scope or "all",
+			force = force == true,
+			on_refresh = function(fresh)
+				if is_alive() then
+					state.bot_data = fresh
+					render()
+				end
+			end,
 		}, function(data)
+			if not is_alive() then
+				return
+			end
 			state.bot_data = data
 			state.bot_loading = false
 			render()
@@ -1069,18 +1124,18 @@ function M.open(opts)
 	local function refresh_current()
 		local id = TABS[state.tab].id
 		if id == "items" then
-			load_items()
+			load_items(true)
 		elseif id == "mrs" then
-			load_mrs()
+			load_mrs(true)
 		elseif id == "chat" then
-			load_chat()
+			load_chat(false)
 		elseif id == "agents" then
-			load_agents()
+			load_agents(true)
 		elseif id == "bot" then
-			load_bot()
+			load_bot(true)
 		elseif id == "worktrees" then
 			cli.list_workspaces(function(raw)
-				if raw then
+				if raw and is_alive() then
 					state.all_wts = vim.tbl_filter(function(w)
 						return not w.isArchived
 					end, raw)
@@ -1090,7 +1145,7 @@ function M.open(opts)
 					state.family_root = root
 					render()
 				end
-			end)
+			end, { force = true })
 		end
 	end
 
@@ -1145,15 +1200,36 @@ function M.open(opts)
 		leave_for_action()
 		local orca = require("orca")
 		if id == "items" then
-			orca.pick_items({ scope = state.items_scope, only_needs_you = state.items_only_needs })
+			orca.pick_items({
+				scope = state.items_scope,
+				only_needs_you = state.items_only_needs,
+				bot_name = state.bot_name,
+				preloaded = state.items_data,
+			})
 		elseif id == "worktrees" then
-			orca.pick_worktrees({ scope = state.wt_scope })
+			orca.pick_worktrees({
+				scope = state.wt_scope,
+				preloaded = #state.all_wts > 0 and state.all_wts or nil,
+			})
 		elseif id == "mrs" then
-			orca.pick_mrs({ scope = state.mrs_scope })
+			local scope_name = (state.mrs_scope == "tree" and state.family_root)
+					and (state.family_root.displayName or cli.repo_label(state.family_root))
+				or "All"
+			orca.pick_mrs({
+				scope = state.mrs_scope,
+				preloaded = state.mrs_data,
+				has_family = #state.family_wts > 1,
+				scope_name = scope_name,
+				warn = state.mrs_warn,
+			})
 		elseif id == "chat" then
 			orca.read_bot({ pick = true })
 		elseif id == "agents" then
-			orca.pick_agents({ scope = state.agents_scope })
+			orca.pick_agents({
+				scope = state.agents_scope,
+				preloaded = state.all_agents_data or state.agents_data,
+				preloaded_wts = #state.all_wts > 0 and state.all_wts or nil,
+			})
 		end
 	end, map_opts)
 

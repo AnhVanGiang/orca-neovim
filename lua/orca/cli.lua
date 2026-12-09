@@ -1,3 +1,5 @@
+local cache = require("orca.cache")
+
 local M = {}
 
 local DEFAULT_ORCA_BIN = "/Applications/Orca.app/Contents/Resources/bin/orca"
@@ -34,7 +36,9 @@ function M.run(args, cb, opts)
 	local bin = M.orca_bin()
 	if not bin then
 		local err = "orca CLI not found on PATH or in /Applications/Orca.app"
-		M.notify(err, vim.log.levels.ERROR)
+		if not opts.silent then
+			M.notify(err, vim.log.levels.ERROR)
+		end
 		if cb then
 			vim.schedule(function()
 				cb(nil, err)
@@ -304,14 +308,58 @@ function M.get_family_subtree(worktrees, current_wt)
 	return family, root
 end
 
-function M.list_workspaces(cb)
-	M.run({ "worktree", "ps", "--limit", "500", "--json" }, function(res, err)
-		if err then
-			cb(nil, err)
-			return
-		end
-		cb(res and res.worktrees or {}, nil)
-	end)
+function M.list_workspaces(cb, opts)
+	opts = opts or {}
+	cache.fetch("workspaces", {
+		bucket = "workspaces",
+		force = opts.force,
+		swr = opts.swr,
+		on_refresh = opts.on_refresh,
+	}, function(done)
+		M.run({ "worktree", "ps", "--limit", "500", "--json" }, function(res, err)
+			if err then
+				done(nil, err)
+				return
+			end
+			done(res and res.worktrees or {}, nil)
+		end, { silent = opts.silent })
+	end, cb)
+end
+
+function M.list_agents(cb, opts)
+	opts = opts or {}
+	cache.fetch("agents", {
+		bucket = "agents",
+		force = opts.force,
+		swr = opts.swr,
+		on_refresh = opts.on_refresh,
+	}, function(done)
+		M.run({ "agent", "list", "--json" }, function(res, err)
+			if err then
+				done(nil, err)
+				return
+			end
+			done(res and res.agents or {}, nil)
+		end, { silent = opts.silent })
+	end, cb)
+end
+
+function M.list_bots(cb, opts)
+	opts = opts or {}
+	cache.fetch("bot_list", {
+		bucket = "bot_list",
+		force = opts.force,
+		swr = opts.swr,
+		on_refresh = opts.on_refresh,
+	}, function(done)
+		M.run({ "bot", "list", "--json" }, function(res, err)
+			if err then
+				done(nil, err)
+				return
+			end
+			done(res and res.bots or {}, nil)
+		end, { silent = opts.silent })
+	end, cb)
 end
 
 local function extract_home_session_id(bot_wt)
@@ -327,7 +375,8 @@ local function extract_home_session_id(bot_wt)
 end
 
 --- Resolve the bot (name + home chat session id) owning the current cwd's workspace tree.
-function M.resolve_current_bot(cwd, cb)
+function M.resolve_current_bot(cwd, cb, opts)
+	opts = opts or {}
 	M.list_workspaces(function(wts, err)
 		if err then
 			cb(nil, err)
@@ -347,21 +396,32 @@ function M.resolve_current_bot(cwd, cb)
 			return
 		end
 
-		M.run({ "bot", "chats", "--bot", bot_name, "--json" }, function(chat_res)
-			local sid = nil
-			local chats = chat_res and chat_res.chats or {}
-			for _, c in ipairs(chats) do
-				if c.home and c.id then
-					sid = c.id
-					break
+		cache.fetch("bot_chat:" .. bot_name, {
+			bucket = "bot_chat",
+			force = opts.force,
+		}, function(done)
+			M.run({ "bot", "chats", "--bot", bot_name, "--json" }, function(chat_res, chat_err)
+				if chat_err then
+					done(nil, chat_err)
+					return
 				end
-			end
-			if not sid and chats[1] then
-				sid = chats[1].id
-			end
+				local sid = nil
+				local chats = chat_res and chat_res.chats or {}
+				for _, c in ipairs(chats) do
+					if c.home and c.id then
+						sid = c.id
+						break
+					end
+				end
+				if not sid and chats[1] then
+					sid = chats[1].id
+				end
+				done(sid, nil)
+			end, { silent = opts.silent })
+		end, function(sid)
 			cb({ current = current, root = root, bot_name = bot_name, session_id = sid }, nil)
 		end)
-	end)
+	end, { force = opts.force, silent = opts.silent })
 end
 
 function M.session_address(session_id)

@@ -1,5 +1,6 @@
 local cli = require("orca.cli")
 local chat = require("orca.chat")
+local cache = require("orca.cache")
 
 local M = {
 	last_needs_you_count = 0,
@@ -129,7 +130,11 @@ local function answer_item(item, ask)
 				return
 			end
 			local msg = string.format("Re: item #%d (%s)\n\n%s", item.number, item.title or "", vim.trim(input))
-			chat.send_to_session(chat_id, bot_name, msg)
+			chat.send_to_session(chat_id, bot_name, msg, function(ok)
+				if ok then
+					cache.invalidate("items:")
+				end
+			end)
 		end)
 		return
 	end
@@ -141,7 +146,11 @@ local function answer_item(item, ask)
 			for _, ans in ipairs(answers) do
 				table.insert(body, ans)
 			end
-			chat.send_to_session(chat_id, bot_name, table.concat(body, "\n"))
+			chat.send_to_session(chat_id, bot_name, table.concat(body, "\n"), function(ok)
+				if ok then
+					cache.invalidate("items:")
+				end
+			end)
 			return
 		end
 
@@ -223,20 +232,43 @@ function M.open_item_detail(item_number, bot_name)
 	end)
 end
 
-local function fetch_items_for_bots(bot_names, cb)
+local function fetch_items_for_bots(bot_names, cb, opts)
+	opts = opts or {}
 	if #bot_names == 0 then
 		cb({})
 		return
 	end
 	local all_items = {}
 	local remaining = #bot_names
+	local any_stale = false
 	for _, bname in ipairs(bot_names) do
-		cli.run({ "bot", "item", "list", "--bot", bname, "--limit", "50", "--json" }, function(res)
-			if res and type(res.items) == "table" then
-				for _, it in ipairs(res.items) do
-					it._botName = res.botName or bname
+		cache.fetch("items:bot:" .. bname, {
+			bucket = "items",
+			force = opts.force,
+			swr = opts.swr,
+		}, function(done)
+			cli.run({ "bot", "item", "list", "--bot", bname, "--limit", "50", "--json" }, function(res, err)
+				if err then
+					done(nil, err)
+					return
+				end
+				local list = {}
+				if res and type(res.items) == "table" then
+					for _, it in ipairs(res.items) do
+						it._botName = res.botName or bname
+						table.insert(list, it)
+					end
+				end
+				done(list, nil)
+			end, { silent = opts.silent })
+		end, function(list, _, info)
+			if type(list) == "table" then
+				for _, it in ipairs(list) do
 					table.insert(all_items, it)
 				end
+			end
+			if info and info.stale then
+				any_stale = true
 			end
 			remaining = remaining - 1
 			if remaining == 0 then
@@ -256,6 +288,13 @@ local function fetch_items_for_bots(bot_names, cb)
 				end
 				M.last_needs_you_count = ny
 				cb(all_items)
+				if any_stale and opts.on_refresh then
+					vim.defer_fn(function()
+						fetch_items_for_bots(bot_names, function(fresh)
+							opts.on_refresh(fresh)
+						end, { swr = false, silent = opts.silent })
+					end, 800)
+				end
 			end
 		end)
 	end
@@ -301,7 +340,7 @@ local function show_items_picker(all_items, opts)
 	local filter_hint = only_needs_you and "<C-n> all open" or ("<C-n> needs-you:" .. needs_count)
 	local scope_hint = opts.has_bot and (opts.scope == "all" and "<C-a> this bot" or "<C-a> all bots") or ""
 	local title = string.format(
-		"Orca Items: %s (%d) · <CR> detail · <C-g> GUI · %s%s",
+		"Orca Items: %s (%d) · <CR> detail · <C-g> GUI · <C-r> refresh · %s%s",
 		scope_label,
 		#items,
 		filter_hint,
@@ -354,6 +393,14 @@ local function show_items_picker(all_items, opts)
 						only_needs_you = only_needs_you,
 					})
 				end,
+				refresh_items = function(picker)
+					picker:close()
+					M.pick_items({
+						scope = opts.scope,
+						only_needs_you = only_needs_you,
+						force = true,
+					})
+				end,
 			},
 			win = {
 				input = {
@@ -361,6 +408,7 @@ local function show_items_picker(all_items, opts)
 						["<C-g>"] = { "open_gui", mode = { "i", "n" } },
 						["<C-n>"] = { "toggle_needs_you", mode = { "i", "n" } },
 						["<C-a>"] = { "toggle_scope", mode = { "i", "n" } },
+						["<C-r>"] = { "refresh_items", mode = { "i", "n" } },
 					},
 				},
 			},
@@ -382,8 +430,19 @@ end
 
 function M.pick_items(opts)
 	opts = opts or {}
+	if type(opts.preloaded) == "table" then
+		show_items_picker(opts.preloaded, {
+			scope = opts.scope or "bot",
+			bot_name = opts.bot_name,
+			has_bot = type(opts.bot_name) == "string" and opts.bot_name ~= "",
+			only_needs_you = opts.only_needs_you == true,
+		})
+		return
+	end
+
 	local requested_scope = opts.scope or "bot"
 	local only_needs_you = opts.only_needs_you == true
+	local force = opts.force == true
 
 	cli.resolve_current_bot(vim.uv.cwd() or "", function(info)
 		local bot_name = info and info.bot_name
@@ -398,17 +457,17 @@ function M.pick_items(opts)
 					has_bot = true,
 					only_needs_you = only_needs_you,
 				})
-			end)
+			end, { force = force })
 			return
 		end
 
-		cli.run({ "bot", "list", "--json" }, function(res, err)
+		cli.list_bots(function(bots, err)
 			if err then
 				cli.notify("Failed to list Orca bots: " .. err, vim.log.levels.ERROR)
 				return
 			end
 			local names = {}
-			for _, b in ipairs(res and res.bots or {}) do
+			for _, b in ipairs(bots or {}) do
 				if type(b.name) == "string" and b.name ~= "" then
 					table.insert(names, b.name)
 				end
@@ -420,11 +479,12 @@ function M.pick_items(opts)
 					has_bot = has_bot,
 					only_needs_you = only_needs_you,
 				})
-			end)
-		end)
-	end)
+			end, { force = force })
+		end, { force = force })
+	end, { force = force })
 end
 
 M.fetch_items_for_bots = fetch_items_for_bots
+M.show_items_picker = show_items_picker
 
 return M

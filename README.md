@@ -56,6 +56,15 @@ return {
       max_snippet_lines = 3,
       highlight_line = true,
     },
+    cache = {
+      enabled = true, -- shared SWR cache across :Orca hub and standalone pickers
+      ttl = { workspaces = 20, items = 20, mrs = 90, agents = 8, bot = 30 },
+    },
+    preload = {
+      enabled = true, -- eager async background warm-up after startup (0ms startup impact)
+      delay_ms = 400,
+      mrs = true,
+    },
   },
 }
 ```

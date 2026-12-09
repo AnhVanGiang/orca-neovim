@@ -65,6 +65,15 @@ Default options passed to `require("orca").setup(opts)`: >lua
         virt_max_len = 64,
         highlight_line = true,
       },
+      cache = {
+        enabled = true,
+        ttl = { workspaces = 20, items = 20, mrs = 90, agents = 8, bot = 30 },
+      },
+      preload = {
+        enabled = true,
+        delay_ms = 400,
+        mrs = true,
+      },
       keymaps = {
         enabled = true,
         prefix = "<leader>o",

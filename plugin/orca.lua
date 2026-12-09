@@ -181,6 +181,20 @@ local commands = {
 			ensure_setup().open_changed_files()
 		end,
 	},
+	{
+		name = "OrcaPreload",
+		opts = { bang = true, desc = "Warm Orca caches in background" },
+		run = function(cmd_opts)
+			ensure_setup().preload({ force = cmd_opts.bang or true })
+		end,
+	},
+	{
+		name = "OrcaCacheClear",
+		opts = { desc = "Clear Orca in-memory cache" },
+		run = function()
+			ensure_setup().cache.clear()
+		end,
+	},
 }
 
 for _, def in ipairs(commands) do

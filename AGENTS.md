@@ -16,6 +16,7 @@ Single-repo dual plugin:
   - `plugin/orca.lua` — lazy user command bootstrap.
   - `lua/orca/init.lua` — `setup()`, config defaults, non-overwriting keymaps, worktree/agent pickers, `open_path()` RPC entrypoint, `statusline()`.
   - `lua/orca/cli.lua` — async `orca` CLI runner (with timeouts), workspace tree lineage helpers, shared terminal/socket helpers.
+  - `lua/orca/cache.lua` — shared in-memory TTL + stale-while-revalidate + in-flight deduplication cache.
   - `lua/orca/hub.lua` — sticky-winbar `:Orca` tabbed hub (`filetype = "orca"`, 6 views: Items, Worktrees, MRs, Chat, Agents, Bot).
   - `lua/orca/comments.lua` — extmark-anchored batched code-review annotations (normal buffers + `DiffviewOpen`).
   - `lua/orca/chat.lua` — bot/agent chat reader float, session messaging, safe bracketed-paste terminal sending.
