@@ -12,12 +12,12 @@ M.STATUS_RANK = {
 }
 
 M.STATUS_STYLE = {
-	needs_you = { glyph = "!", hl = "OrcaTreeNeedsYou" },
-	working = { glyph = "●", hl = "OrcaTreeWorking" },
-	unread = { glyph = "•", hl = "OrcaTreeUnread" },
-	active = { glyph = "○", hl = "OrcaTreeDone" },
-	done = { glyph = "✓", hl = "OrcaTreeDone" },
-	idle = { glyph = "·", hl = "Comment" },
+	needs_you = { glyph = "!", hl = "OrcaTreeNeedsYou", name_hl = "OrcaTreeNeedsYouName", tag = "!reply" },
+	working = { glyph = "⟳", hl = "OrcaTreeWorking", name_hl = "OrcaTreeWorkingName", tag = "run" },
+	unread = { glyph = "●", hl = "OrcaTreeUnread", name_hl = "OrcaTreeUnreadName", tag = "new" },
+	active = { glyph = "○", hl = "OrcaTreeDone", name_hl = nil, tag = nil },
+	done = { glyph = "✓", hl = "OrcaTreeDone", name_hl = "OrcaTreeDoneName", tag = nil },
+	idle = { glyph = "·", hl = "Comment", name_hl = "OrcaTreeIdleName", tag = nil },
 }
 
 local function to_epoch_ms(ts)
@@ -1206,16 +1206,34 @@ function M.ensure_highlights()
 		fg = err.fg,
 		bold = true,
 	})
+	vim.api.nvim_set_hl(0, "OrcaTreeNeedsYouName", {
+		fg = err.fg,
+		bg = blend_color(err.fg, base_bg, 0.12),
+		bold = true,
+	})
 	vim.api.nvim_set_hl(0, "OrcaTreeWorking", {
 		fg = info.fg,
 		bold = true,
+	})
+	vim.api.nvim_set_hl(0, "OrcaTreeWorkingName", {
+		fg = info.fg,
 	})
 	vim.api.nvim_set_hl(0, "OrcaTreeUnread", {
 		fg = warn.fg or brand_fg,
 		bold = true,
 	})
+	vim.api.nvim_set_hl(0, "OrcaTreeUnreadName", {
+		fg = warn.fg or brand_fg,
+		bold = true,
+	})
 	vim.api.nvim_set_hl(0, "OrcaTreeDone", {
 		fg = ok_hl.fg or comment.fg,
+	})
+	vim.api.nvim_set_hl(0, "OrcaTreeDoneName", {
+		fg = ok_hl.fg or comment.fg,
+	})
+	vim.api.nvim_set_hl(0, "OrcaTreeIdleName", {
+		fg = comment.fg,
 	})
 	vim.api.nvim_set_hl(0, "OrcaTreeSelected", {
 		fg = accent_fg,
@@ -1364,11 +1382,17 @@ function M.render_lines(rows, opts)
 			if (st.needs or 0) > 1 or ((st.needs or 0) > 0 and is_agg) then
 				badge = string.format("[%d!]", st.needs)
 				badge_hl = "OrcaTreeNeedsYou"
+			elseif st.state == "needs_you" then
+				badge = "!reply"
+				badge_hl = "OrcaTreeNeedsYou"
 			elseif (st.working or 0) > 1 then
-				badge = string.format("●%d", st.working)
+				badge = string.format("⟳%d", st.working)
 				badge_hl = "OrcaTreeWorking"
-			elseif st.unread and st.state ~= "unread" then
-				badge = "•"
+			elseif st.state == "working" and not is_agg then
+				badge = "run"
+				badge_hl = "OrcaTreeWorking"
+			elseif st.state == "unread" or (st.unread and st.state ~= "unread") then
+				badge = "new"
 				badge_hl = "OrcaTreeUnread"
 			elseif row.is_gui_active then
 				badge = "◈"
@@ -1385,12 +1409,22 @@ function M.render_lines(rows, opts)
 			local name_hl = nil
 			if is_selected then
 				name_hl = "OrcaTreeSelected"
+			elseif st.state == "needs_you" then
+				name_hl = "OrcaTreeNeedsYouName"
+			elseif st.state == "unread" then
+				name_hl = "OrcaTreeUnreadName"
+			elseif st.state == "working" then
+				name_hl = "OrcaTreeWorkingName"
 			elseif row.is_current then
 				name_hl = "DiagnosticOk"
+			elseif st.state == "done" then
+				name_hl = "OrcaTreeDoneName"
 			elseif row.kind == "bot" then
 				name_hl = "Special"
 			elseif row.kind == "repo" then
 				name_hl = "Directory"
+			elseif st.state == "idle" then
+				name_hl = "OrcaTreeIdleName"
 			end
 			if name_hl then
 				table.insert(segs, { name_s, name_e, name_hl })

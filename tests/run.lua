@@ -2337,6 +2337,34 @@ test("mentions discovers skills & files, guards emails, and inserts @ mentions a
 	cache.clear()
 end)
 
+test("tree.render_lines makes waiting-for-reply, unread, working, and done agents visually distinct", function()
+	tree_mod.ensure_highlights()
+	local rows = {
+		{ id = "wt:1", kind = "worktree", label = "alpha", prefix = "", status = { state = "needs_you", needs = 1, working = 0 } },
+		{ id = "wt:2", kind = "worktree", label = "beta", prefix = "", status = { state = "unread", needs = 0, working = 0, unread = true } },
+		{ id = "wt:3", kind = "worktree", label = "gamma", prefix = "", status = { state = "working", needs = 0, working = 1 } },
+		{ id = "wt:4", kind = "worktree", label = "delta", prefix = "", status = { state = "done", needs = 0, working = 0 } },
+	}
+	local lines, hls = tree_mod.render_lines(rows, { win_w = 32 })
+	contains(lines[1], "!reply")
+	contains(lines[2], "new")
+	contains(lines[3], "run")
+	contains(lines[4], "✓")
+
+	local by_row = {}
+	for _, h in ipairs(hls) do
+		by_row[h.row] = by_row[h.row] or {}
+		by_row[h.row][h.hl] = true
+	end
+	eq(by_row[0].OrcaTreeNeedsYouName, true)
+	eq(by_row[1].OrcaTreeUnreadName, true)
+	eq(by_row[2].OrcaTreeWorkingName, true)
+	eq(by_row[3].OrcaTreeDoneName, true)
+
+	local ny_hl = vim.api.nvim_get_hl(0, { name = "OrcaTreeNeedsYouName", link = false })
+	eq(ny_hl.bold, true)
+end)
+
 -- Cleanup temp directories
 for _, d in ipairs(tmp_dirs) do
 	vim.fn.delete(d, "rf")

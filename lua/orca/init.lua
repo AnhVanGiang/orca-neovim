@@ -677,7 +677,19 @@ function M.pick_worktrees(opts)
 					end
 					table.insert(ret, { item.repo, cli.is_folder_workspace(item.wt) and "Special" or "Directory" })
 					table.insert(ret, { " / ", "Comment" })
-					table.insert(ret, { item.name, item.is_current and "Title" or "Normal" })
+					local name_hl = item.is_current and "Title" or "Normal"
+					if item.glyph_hl == "OrcaTreeNeedsYou" then
+						name_hl = "OrcaTreeNeedsYouName"
+					elseif item.glyph_hl == "OrcaTreeUnread" then
+						name_hl = "OrcaTreeUnreadName"
+					elseif item.glyph_hl == "OrcaTreeWorking" then
+						name_hl = "OrcaTreeWorkingName"
+					elseif item.glyph_hl == "OrcaTreeDone" and not item.is_current then
+						name_hl = "OrcaTreeDoneName"
+					elseif item.glyph_hl == "Comment" and not item.is_current then
+						name_hl = "OrcaTreeIdleName"
+					end
+					table.insert(ret, { item.name, name_hl })
 					if item.branch ~= "" and item.branch ~= item.name then
 						table.insert(ret, { "  (" .. item.branch .. ")", "DiagnosticInfo" })
 					end
@@ -994,7 +1006,19 @@ function M.pick_tabs(opts)
 					table.insert(ret, { string.format("%-9s ", item.tag or ""), tag_hl })
 					table.insert(ret, { item.repo, item.kind == "hub" and "Special" or "Directory" })
 					table.insert(ret, { " / ", "Comment" })
-					table.insert(ret, { item.name, item.is_current and "Title" or "Normal" })
+					local name_hl = item.is_current and "Title" or "Normal"
+					if item.glyph_hl == "OrcaTreeNeedsYou" then
+						name_hl = "OrcaTreeNeedsYouName"
+					elseif item.glyph_hl == "OrcaTreeUnread" then
+						name_hl = "OrcaTreeUnreadName"
+					elseif item.glyph_hl == "OrcaTreeWorking" then
+						name_hl = "OrcaTreeWorkingName"
+					elseif item.glyph_hl == "OrcaTreeDone" and not item.is_current then
+						name_hl = "OrcaTreeDoneName"
+					elseif item.glyph_hl == "Comment" and not item.is_current then
+						name_hl = "OrcaTreeIdleName"
+					end
+					table.insert(ret, { item.name, name_hl })
 					if item.branch and item.branch ~= "" and item.branch ~= item.name then
 						table.insert(ret, { "  (" .. item.branch .. ")", "DiagnosticInfo" })
 					end

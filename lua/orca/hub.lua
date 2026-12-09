@@ -61,11 +61,12 @@ local function format_tokens(n)
 end
 
 local AGENT_DISPLAY = {
-	working = { text = "working", hl = "DiagnosticInfo" },
-	waiting = { text = "needs-you", hl = "DiagnosticError" },
-	blocked = { text = "needs-you", hl = "DiagnosticError" },
-	needs_you = { text = "needs-you", hl = "DiagnosticError" },
-	done = { text = "done", hl = "DiagnosticOk" },
+	working = { text = "⟳ working", hl = "OrcaWorking", row_hl = nil },
+	waiting = { text = "! REPLY  ", hl = "OrcaNeedsYou", row_hl = "OrcaTreeNeedsYouName" },
+	blocked = { text = "! REPLY  ", hl = "OrcaNeedsYou", row_hl = "OrcaTreeNeedsYouName" },
+	needs_you = { text = "! REPLY  ", hl = "OrcaNeedsYou", row_hl = "OrcaTreeNeedsYouName" },
+	done = { text = "✓ done   ", hl = "DiagnosticOk", row_hl = "Comment" },
+	idle = { text = "· idle   ", hl = "Comment", row_hl = "Comment" },
 }
 
 local function get_hl(name)
@@ -163,16 +164,34 @@ local function setup_highlights()
 		fg = err.fg,
 		bold = true,
 	})
+	vim.api.nvim_set_hl(0, "OrcaTreeNeedsYouName", {
+		fg = err.fg,
+		bg = blend_color(err.fg, base_bg, 0.12),
+		bold = true,
+	})
 	vim.api.nvim_set_hl(0, "OrcaTreeWorking", {
 		fg = info.fg,
 		bold = true,
+	})
+	vim.api.nvim_set_hl(0, "OrcaTreeWorkingName", {
+		fg = info.fg,
 	})
 	vim.api.nvim_set_hl(0, "OrcaTreeUnread", {
 		fg = warn.fg or brand_fg,
 		bold = true,
 	})
+	vim.api.nvim_set_hl(0, "OrcaTreeUnreadName", {
+		fg = warn.fg or brand_fg,
+		bold = true,
+	})
 	vim.api.nvim_set_hl(0, "OrcaTreeDone", {
 		fg = ok_hl.fg or comment.fg,
+	})
+	vim.api.nvim_set_hl(0, "OrcaTreeDoneName", {
+		fg = ok_hl.fg or comment.fg,
+	})
+	vim.api.nvim_set_hl(0, "OrcaTreeIdleName", {
+		fg = comment.fg,
 	})
 	vim.api.nvim_set_hl(0, "OrcaTreeSelected", {
 		fg = accent_fg,
@@ -1179,18 +1198,24 @@ function M.open(opts)
 						table.insert(segs, { glyph_s, glyph_s + #glyph_str, style.hl })
 					end
 
-					-- Compact right-side badge: show [N!] on aggregates/multi-needs, avoid redundant [1!] on leaf worktrees
+					-- Right-side status pill so waiting-for-reply, unread, and running agents stand out immediately
 					local badge = ""
 					local badge_hl = nil
 					local is_agg = row.kind == "all" or row.kind == "bot" or row.kind == "repo"
 					if (st.needs or 0) > 1 or ((st.needs or 0) > 0 and is_agg) then
 						badge = string.format("[%d!]", st.needs)
 						badge_hl = "OrcaTreeNeedsYou"
+					elseif st.state == "needs_you" then
+						badge = "!reply"
+						badge_hl = "OrcaTreeNeedsYou"
 					elseif (st.working or 0) > 1 then
-						badge = string.format("●%d", st.working)
+						badge = string.format("⟳%d", st.working)
 						badge_hl = "OrcaTreeWorking"
-					elseif st.unread and st.state ~= "unread" then
-						badge = "•"
+					elseif st.state == "working" and not is_agg then
+						badge = "run"
+						badge_hl = "OrcaTreeWorking"
+					elseif st.state == "unread" or (st.unread and st.state ~= "unread") then
+						badge = "new"
 						badge_hl = "OrcaTreeUnread"
 					elseif row.is_gui_active then
 						badge = "◈"
@@ -1207,12 +1232,22 @@ function M.open(opts)
 					local name_hl = nil
 					if is_selected then
 						name_hl = "OrcaTreeSelected"
+					elseif st.state == "needs_you" then
+						name_hl = "OrcaTreeNeedsYouName"
+					elseif st.state == "unread" then
+						name_hl = "OrcaTreeUnreadName"
+					elseif st.state == "working" then
+						name_hl = "OrcaTreeWorkingName"
 					elseif row.is_current then
 						name_hl = "DiagnosticOk"
+					elseif st.state == "done" then
+						name_hl = "OrcaTreeDoneName"
 					elseif row.kind == "bot" then
 						name_hl = "Special"
 					elseif row.kind == "repo" then
 						name_hl = "Directory"
+					elseif st.state == "idle" then
+						name_hl = "OrcaTreeIdleName"
 					end
 					if name_hl then
 						table.insert(segs, { name_s, name_e, name_hl })
@@ -1494,11 +1529,15 @@ function M.open(opts)
 					local ws = trunc_display(ws_raw, 27) .. " "
 					local title = (type(ag.title) == "string" and ag.title ~= "") and ag.title or (ag.kind or "")
 					local text = st .. kind .. ws .. title
-					add_line(text, {
+					local segs = {
 						{ 2, #st, disp.hl },
-						{ #st, #st + #kind, "Function" },
-						{ #st + #kind, #st + #kind + #ws, "Directory" },
-					}, { kind = "agent", ag = ag, title = title })
+						{ #st, #st + #kind, disp.row_hl == "OrcaTreeNeedsYouName" and "OrcaTreeNeedsYouName" or "Function" },
+						{ #st + #kind, #st + #kind + #ws, disp.row_hl or "Directory" },
+					}
+					if disp.row_hl then
+						table.insert(segs, { #st + #kind + #ws, #text, disp.row_hl })
+					end
+					add_line(text, segs, { kind = "agent", ag = ag, title = title })
 				end
 			end
 
