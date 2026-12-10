@@ -1724,6 +1724,7 @@ function M.setup(opts)
 	items.configure(M.config.items)
 	notify.setup(M.config.notifications)
 	register_keymaps(M.config.keymaps)
+	require("orca.split").setup(M.config.keymaps)
 	local km = M.config.keymaps
 	if type(km) == "table" and km.enabled ~= false and type(km.prefix) == "string" and km.prefix ~= "" and type(km.jump) == "string" and km.jump ~= "" then
 		notify.set_jump_hint(km.prefix .. km.jump)
@@ -1935,6 +1936,9 @@ function M.setup(opts)
 	vim.api.nvim_create_user_command("OrcaChat", function()
 		M.toggle_chat_dock()
 	end, { desc = "Toggle right-side docked live workspace agent chat in current tab" })
+
+	local split = require("orca.split")
+	vim.api.nvim_create_user_command("OrcaSplit", split.command, split.command_opts)
 
 	vim.api.nvim_create_user_command("OrcaSidebar", function()
 		M.toggle_sidebar()

@@ -2480,6 +2480,171 @@ test("items.extract_attachments extracts existing markdown file paths and MR URL
 	eq(atts[3].kind, "report")
 end)
 
+test("Orca split keys open independent sessions and keep files in the same tab", function()
+	local split = require("orca.split")
+	local dir = make_tmp_dir("orca-split")
+	local path = dir .. "/notes with spaces.md"
+	vim.fn.writefile({ "# Split notes" }, path)
+	local wt = { worktreeId = "split-worktree", path = dir }
+	local original_run, original_agents, original_workspaces = cli.run, cli.list_agents, cli.list_workspaces
+	local original_select = vim.ui.select
+	local original_mrs, original_items = mrs.pick_mrs, items_mod.pick_items
+	local sent = {}
+	local mr_url = "https://github.com/example/project/pull/37"
+	cache.set("mr_view:" .. mr_url, { title = "Split MR", body = "Changes available for review" })
+	local columns, lines = vim.o.columns, vim.o.lines
+	vim.o.columns, vim.o.lines = 160, 42
+	cli.list_workspaces = function(cb)
+		cb({ wt })
+	end
+	cli.list_agents = function(cb)
+		cb({
+			{ orcaSessionId = "split-a", worktreeId = wt.worktreeId, kind = "chat", title = "First" },
+			{ orcaSessionId = "split-b", worktreeId = wt.worktreeId, kind = "chat", title = "Second" },
+			{ orcaSessionId = "split-c", worktreeId = wt.worktreeId, kind = "chat", title = "Third" },
+		})
+	end
+	cli.run = function(args, cb)
+		if args[1] == "agent" and args[2] == "read" then
+			local entries = { { kind = "message", role = "assistant", text = args[3] } }
+			if sent[args[3]] then
+				table.insert(entries, { kind = "message", role = "user", text = sent[args[3]] })
+			end
+			cb({ state = "done", entries = entries })
+			return
+		end
+		if args[1] == "agent" and args[2] == "send" then
+			sent[args[4]] = args[5]:sub(#"--text=" + 1)
+			cb({})
+			return
+		end
+		if args[1] == "bot" and args[3] == "show" then
+			cb({ item = { number = 47, title = "Split Item", status = "needs-you", description = "Item details" } })
+			return
+		end
+		cb({})
+	end
+	mrs.pick_mrs = function(opts)
+		opts.preloaded = {
+			{ ref_label = "#37", title = "Split MR", source_branch = "feature", author = "dev", web_url = mr_url, wt = wt },
+		}
+		original_mrs(opts)
+	end
+	items_mod.pick_items = function(opts)
+		opts.preloaded = { { number = 47, title = "Split Item", status = "needs-you" } }
+		original_items(opts)
+	end
+
+	vim.cmd.tabnew()
+	local tab = vim.api.nvim_get_current_tabpage()
+	local code = vim.api.nvim_get_current_win()
+	split.setup({ enabled = true })
+	local first = chat.open_dock({ wt = wt, session_id = "split-a", focus = true })
+	local input_a = first.get_input_box()
+	vim.api.nvim_buf_set_lines(input_a.buf, 0, -1, false, { "first draft" })
+
+	local success, err = pcall(function()
+		vim.ui.select = function(entries, opts, cb)
+			if opts.prompt == "Open Orca split" then
+				cb("Chat")
+			else
+				cb(vim.iter(entries):find(function(entry)
+					return entry.ag.orcaSessionId == "split-b"
+				end))
+			end
+		end
+		vim.api.nvim_set_current_win(input_a.win)
+		local key = vim.fn.maparg("<C-w>v", "n", false, true)
+		eq(key.buffer, 1)
+		vim.api.nvim_feedkeys(vim.keycode("<C-w>v"), "x", false)
+		local second = chat.get_dock_for_window(vim.api.nvim_get_current_win())
+		ok(second and first.buf ~= second.buf, "expected a new transcript")
+		local input_b = second.get_input_box()
+		ok(input_a.buf ~= input_b.buf, "expected a new composer")
+		eq(vim.api.nvim_get_current_tabpage(), tab)
+		contains(table.concat(vim.api.nvim_buf_get_lines(first.buf, 0, -1, false), "\n"), "split-a")
+		contains(table.concat(vim.api.nvim_buf_get_lines(second.buf, 0, -1, false), "\n"), "split-b")
+		eq(vim.api.nvim_win_get_position(first.win)[2], vim.api.nvim_win_get_position(input_a.win)[2])
+		eq(vim.api.nvim_win_get_width(first.win), vim.api.nvim_win_get_width(input_a.win))
+		eq(vim.api.nvim_win_get_position(second.win)[2], vim.api.nvim_win_get_position(input_b.win)[2])
+		ok(vim.api.nvim_win_get_position(first.win)[2] < vim.api.nvim_win_get_position(second.win)[2])
+		vim.api.nvim_win_set_cursor(first.win, { 1, 0 })
+		local first_view = vim.api.nvim_win_call(first.win, vim.fn.winsaveview)
+		local first_lines = vim.api.nvim_buf_get_lines(first.buf, 0, -1, false)
+		vim.ui.select = function(entries, _, cb)
+			cb(vim.iter(entries):find(function(entry)
+				return entry.ag.orcaSessionId == "split-c"
+			end))
+		end
+		vim.api.nvim_set_current_win(second.win)
+		vim.api.nvim_feedkeys("/", "x", false)
+		contains(table.concat(vim.api.nvim_buf_get_lines(second.buf, 0, -1, false), "\n"), "split-c")
+		vim.api.nvim_buf_set_lines(input_b.buf, 0, -1, false, { "second draft" })
+		vim.api.nvim_set_current_win(input_b.win)
+		vim.api.nvim_feedkeys(vim.keycode("<C-s>"), "x", false)
+		eq(sent, { ["orca_session_id:split-c"] = "second draft" })
+		eq(vim.api.nvim_buf_get_lines(input_b.buf, 0, -1, false), { "" })
+		eq(vim.api.nvim_buf_get_lines(input_a.buf, 0, -1, false), { "first draft" })
+		eq(vim.api.nvim_buf_get_lines(first.buf, 0, -1, false), first_lines)
+		eq(vim.api.nvim_win_call(first.win, vim.fn.winsaveview), first_view)
+		vim.api.nvim_win_close(second.win, false)
+		ok(vim.wait(500, function()
+			return not input_b.is_alive()
+		end), "expected closed split to clean up its composer")
+		ok(first.is_alive() and input_a.is_alive())
+
+		for _, kind in ipairs({ "MR / PR", "Item" }) do
+			vim.ui.select = function(entries, opts, cb)
+				cb(opts.prompt == "Open Orca split" and kind or entries[1])
+			end
+			vim.api.nvim_set_current_win(first.win)
+			local key = vim.fn.maparg("<leader>vs", "n", false, true)
+			eq(key.buffer, 1)
+			key.callback()
+			eq(vim.api.nvim_get_current_tabpage(), tab)
+			local expected = kind == "Item" and "orca://item/" or "orca://mr/"
+			contains(vim.api.nvim_buf_get_name(0), expected)
+			vim.fn.maparg("q", "n", false, true).callback()
+			eq(vim.api.nvim_get_current_tabpage(), tab)
+			ok(first.is_alive())
+		end
+
+		vim.ui.select = function(entries, opts, cb)
+			cb(opts.prompt == "Open Orca split" and "File" or entries[1])
+		end
+		vim.api.nvim_set_current_win(first.win)
+		vim.api.nvim_feedkeys(vim.keycode("<C-w>s"), "x", false)
+		local opened = vim.wait(2000, function()
+			return vim.uv.fs_realpath(vim.api.nvim_buf_get_name(0)) == vim.uv.fs_realpath(path)
+		end)
+		ok(opened, "expected local file in a split, got " .. vim.api.nvim_buf_get_name(0))
+		eq(vim.api.nvim_get_current_tabpage(), tab)
+		eq(vim.api.nvim_buf_get_lines(0, 0, -1, false), { "# Split notes" })
+		ok(vim.api.nvim_win_get_position(0)[1] > vim.api.nvim_win_get_position(input_a.win)[1])
+		ok(first.is_alive())
+
+		vim.ui.select = function(_, _, cb)
+			cb(nil)
+		end
+		local before = #vim.api.nvim_tabpage_list_wins(tab)
+		split.pick("right")
+		eq(#vim.api.nvim_tabpage_list_wins(tab), before)
+		vim.api.nvim_set_current_win(code)
+		eq(vim.fn.maparg("<C-w>v", "n"), "")
+	end)
+	first.close()
+	vim.cmd.tabclose()
+	split.setup({ enabled = false })
+	mrs.pick_mrs, items_mod.pick_items = original_mrs, original_items
+	cache.invalidate("mr_view:" .. mr_url)
+	cli.run, cli.list_agents, cli.list_workspaces = original_run, original_agents, original_workspaces
+	vim.ui.select = original_select
+	vim.o.columns, vim.o.lines = columns, lines
+	if not success then
+		error(err)
+	end
+end)
+
 -- Cleanup temp directories
 for _, d in ipairs(tmp_dirs) do
 	vim.fn.delete(d, "rf")

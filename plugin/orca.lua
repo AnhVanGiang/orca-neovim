@@ -144,6 +144,16 @@ local commands = {
 		end,
 	},
 	{
+		name = "OrcaSplit",
+		opts = { nargs = "?", desc = "Open chat, MR, item, or file in an Orca split", complete = function()
+			return { "right", "below" }
+		end },
+		run = function(cmd_opts)
+			ensure_setup()
+			require("orca.split").command(cmd_opts)
+		end,
+	},
+	{
 		name = "OrcaSidebar",
 		opts = { desc = "Toggle left docked Orca Bots & Workspaces sidebar" },
 		run = function()

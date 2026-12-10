@@ -2230,6 +2230,7 @@ end
 -- ============================================================================
 
 local dock_by_tab = {} -- [tabpage] = dock handle
+local docks_by_buf = {}
 
 local function esc_wb(s)
 	return (tostring(s or ""):gsub("%%", "%%%%"))
@@ -2370,7 +2371,8 @@ local function resolve_workspace_chat_target(wt, explicit_sid, explicit_label, c
 	end, { silent = true })
 end
 
-local function pick_workspace_session(wt, cb)
+function M.pick_workspace_session(wt, cb, title)
+	title = title or "Switch Workspace Chat Session"
 	local wt_id = type(wt) == "table" and cli.wt_id(wt) or nil
 	cli.list_agents(function(all, err)
 		if err or not all or #all == 0 then
@@ -2426,7 +2428,7 @@ local function pick_workspace_session(wt, cb)
 		local has_snacks, snacks = pcall(require, "snacks")
 		if has_snacks and snacks.picker then
 			snacks.picker.pick({
-				title = "Switch Workspace Chat Session",
+				title = title,
 				items = items,
 				format = function(item)
 					return {
@@ -2446,7 +2448,7 @@ local function pick_workspace_session(wt, cb)
 		end
 
 		vim.ui.select(items, {
-			prompt = "Switch Workspace Chat Session:",
+			prompt = title,
 			format_item = function(item)
 				return string.format("%s[%s/%s] %s — %s", item.here and "* " or "  ", item.ag.state or "", item.ag.kind or "", item.ws, item.title)
 			end,
@@ -2466,7 +2468,7 @@ function M.open_dock(opts)
 
 	-- Reuse existing live dock in this tabpage
 	local existing = dock_by_tab[tabpage]
-	if existing and existing.is_alive() then
+	if not opts.split and existing and existing.is_alive() then
 		if opts.session_id or (wt_id ~= "" and wt_id ~= existing.wt_id) then
 			existing.retarget(wt, opts.session_id, opts.label)
 		end
@@ -2484,15 +2486,25 @@ function M.open_dock(opts)
 	vim.bo[buf].filetype = "markdown"
 	vim.bo[buf].modifiable = false
 	vim.b[buf].barbecue_entries = nil
-	local buf_uri = "orca://chat/" .. (wt_id ~= "" and wt_id:gsub("[^%w%-%._:]", "_") or tostring(tabpage))
+	local dock_id = wt_id ~= "" and wt_id:gsub("[^%w%-%._:]", "_") or tostring(tabpage)
+	if opts.split then
+		dock_id = dock_id .. "/" .. tostring(buf)
+	end
+	local buf_uri = "orca://chat/" .. dock_id
 	pcall(vim.api.nvim_buf_set_name, buf, buf_uri)
 
-	local ok_win, win = pcall(vim.api.nvim_open_win, buf, opts.focus == true, {
-		split = "right",
-		win = anchor_win,
-		width = width,
-	})
-	if not ok_win or not win then
+	local win
+	if opts.split then
+		win = require("orca.split").open_window(opts.split, buf)
+	else
+		local ok, opened = pcall(vim.api.nvim_open_win, buf, opts.focus == true, {
+			split = "right",
+			win = anchor_win,
+			width = width,
+		})
+		win = ok and opened or nil
+	end
+	if not win then
 		pcall(vim.api.nvim_buf_delete, buf, { force = true })
 		return nil
 	end
@@ -2574,7 +2586,11 @@ function M.open_dock(opts)
 	local input_box = nil
 
 	local function close()
+		if state.closed then
+			return
+		end
 		state.closed = true
+		docks_by_buf[buf] = nil
 		stop_poll()
 		stop_anim()
 		cancel_wait()
@@ -2988,7 +3004,7 @@ function M.open_dock(opts)
 			end
 			return input_box
 		end
-		local input_uri = "orca://chat-input/" .. (wt_id ~= "" and wt_id:gsub("[^%w%-%._:]", "_") or tostring(tabpage))
+		local input_uri = "orca://chat-input/" .. dock_id
 		input_box = cli.open_inline_input(win, {
 			name = input_uri,
 			height = 4,
@@ -3007,7 +3023,7 @@ function M.open_dock(opts)
 
 	local function focus_reply()
 		if not state.target then
-			pick_workspace_session(state.wt, function(picked)
+			M.pick_workspace_session(state.wt, function(picked)
 				if not is_alive() then
 					return
 				end
@@ -3044,7 +3060,7 @@ function M.open_dock(opts)
 		fetch_and_render(false, false)
 	end, m)
 	vim.keymap.set("n", "/", function()
-		pick_workspace_session(state.wt, function(picked)
+		M.pick_workspace_session(state.wt, function(picked)
 			if not is_alive() then
 				return
 			end
@@ -3174,6 +3190,7 @@ function M.open_dock(opts)
 		once = true,
 		callback = function()
 			state.closed = true
+			docks_by_buf[buf] = nil
 			stop_poll()
 			stop_anim()
 			cancel_wait()
@@ -3193,6 +3210,9 @@ function M.open_dock(opts)
 		win = win,
 		get_input_box = function()
 			return input_box
+		end,
+		get_worktree = function()
+			return state.wt
 		end,
 		tabpage = tabpage,
 		wt_id = wt_id,
@@ -3218,7 +3238,18 @@ function M.open_dock(opts)
 			end
 		end,
 	}
-	dock_by_tab[tabpage] = handle
+	docks_by_buf[buf] = handle
+	if not opts.split then
+		dock_by_tab[tabpage] = handle
+	end
+	vim.api.nvim_create_autocmd("WinClosed", {
+		group = au,
+		pattern = tostring(win),
+		once = true,
+		callback = function()
+			vim.schedule(close)
+		end,
+	})
 	load_target(wt, opts.session_id, opts.label)
 	return handle
 end
@@ -3249,11 +3280,18 @@ end
 
 --- Forward live push events to any open docked workspace chats.
 function M.notify_event(evt)
-	for tp, dock in pairs(dock_by_tab) do
-		if dock and dock.is_alive() and dock.on_event then
+	for _, dock in pairs(docks_by_buf) do
+		if dock.is_alive() then
 			pcall(dock.on_event, evt)
-		else
-			dock_by_tab[tp] = nil
+		end
+	end
+end
+
+function M.get_dock_for_window(win)
+	for _, dock in pairs(docks_by_buf) do
+		local input = dock.get_input_box()
+		if dock.is_alive() and (dock.win == win or (input and input.win == win)) then
+			return dock
 		end
 	end
 end

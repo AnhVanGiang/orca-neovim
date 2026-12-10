@@ -288,6 +288,21 @@ function M.get_cached_items()
 	return {}
 end
 
+function M.get_worktree(tabpage)
+	if active_hub and M.get_tabpage() == tabpage then
+		return active_hub.get_worktree()
+	end
+end
+
+function M.get_chat_windows(win)
+	if active_hub and active_hub.is_alive() then
+		local reply = active_hub.get_chat_input()
+		if reply and reply.is_alive() and (win == active_hub.win or win == reply.win) then
+			return active_hub.win, reply
+		end
+	end
+end
+
 function M.reset_live_state()
 	live_state = tree_mod.new_live_state()
 	saved_collapsed = {}
@@ -2806,6 +2821,12 @@ function M.open(opts)
 		is_alive = is_alive,
 		get_items_data = function()
 			return state.items_data
+		end,
+		get_worktree = function()
+			return state.selected_wt or state.family_root or state.current_wt
+		end,
+		get_chat_input = function()
+			return chat_input_box
 		end,
 		close = close,
 		toggle_sidebar = toggle_sidebar,

@@ -162,6 +162,7 @@ See `:help orca` for full reference.
   - **5 Bot:** `SOUL.md` / `MEMORY.md` / `memory/*.md` (`<CR>` edit), memory facts (`x` forgets), automations (`<CR>` details/runs, `p` run, `t` toggle, `x` remove), MCP tools
   - **6 Files:** agent-created docs (`.md`, `.html`, `.pdf`, `.csv`, images), git touched files, and Orca artifacts (`<CR>` smart open — Neovim for markdown/code, browser/viewer for HTML/PDF/images; `p` float preview; `e` edit; `b` browser; `O` Orca GUI; `f` Docs-only filter)
 - Workspace chat & attention jumps: `:OrcaChat` (toggle right-side live chat dock in any worktree tab), `:OrcaJump` (jump straight to latest alerted agent/item), `:OrcaNotifyTest [needs_you|done]`.
+- Open a chat session, MR/PR, item, or file beside the current Orca pane with `<C-w>v` or `<leader>vs`, or below it with `<C-w>s`. Use `:OrcaSplit [right|below]` from any regular window. Each chat split has its own reply box and session.
 - Batched code-review annotations: `:OrcaComment [text]` (supports ranges), `:OrcaComments`, `:OrcaCommentsSend [bot|paste|submit|clipboard]` (clears only the delivered batch on success), `:OrcaCommentsClear`.
 - Diagnostics & docs: `:checkhealth orca`, `:help orca`.
 

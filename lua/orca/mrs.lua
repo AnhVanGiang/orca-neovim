@@ -538,6 +538,24 @@ local function show_mrs_picker(mrs, picker_opts)
 	local active_scope = picker_opts.scope or "tree"
 	local has_family = picker_opts.has_family == true
 	local scope_name = picker_opts.scope_name or "All"
+	local function open_selected(mr)
+		local split = picker_opts.split
+		if not split then
+			M.open_diffview(mr.wt.path, mr.target_branch)
+			return
+		end
+		local items = require("orca.items")
+		local attachment = items.parse_mr_url(mr.web_url)
+		if not attachment then
+			cli.notify("Could not resolve MR/PR URL for " .. mr.ref_label, vim.log.levels.WARN)
+			return
+		end
+		attachment.kind = "mr"
+		attachment.ref = attachment.ref_label
+		attachment.source_branch = mr.source_branch
+		attachment.target_branch = mr.target_branch
+		items.open_attachment(attachment, { split = split })
+	end
 
 	if #mrs == 0 then
 		local note = picker_opts.warn and (" (" .. picker_opts.warn .. ")") or ""
@@ -557,9 +575,10 @@ local function show_mrs_picker(mrs, picker_opts)
 	end
 
 	local title = string.format(
-		"Orca MRs: %s (%d) · <CR> diffview · <C-l> lazygit · <C-b> browser · <C-m> bot · <C-r> refresh",
+		"Orca MRs: %s (%d) · <CR> %s · <C-l> lazygit · <C-b> browser · <C-m> bot · <C-r> refresh",
 		scope_name,
-		#items
+		#items,
+		picker_opts.split and "open split" or "diffview"
 	)
 
 	local has_snacks, snacks = pcall(require, "snacks")
@@ -584,7 +603,7 @@ local function show_mrs_picker(mrs, picker_opts)
 			confirm = function(picker, entry)
 				picker:close()
 				if entry and entry.mr then
-					M.open_diffview(entry.mr.wt.path, entry.mr.target_branch)
+					open_selected(entry.mr)
 				end
 			end,
 			actions = {
@@ -611,11 +630,11 @@ local function show_mrs_picker(mrs, picker_opts)
 						return
 					end
 					picker:close()
-					M.pick_mrs({ scope = active_scope == "tree" and "all" or "tree" })
+					M.pick_mrs({ scope = active_scope == "tree" and "all" or "tree", split = picker_opts.split, cwd = picker_opts.cwd })
 				end,
 				refresh_mrs = function(picker)
 					picker:close()
-					M.pick_mrs({ scope = active_scope, force = true })
+					M.pick_mrs({ scope = active_scope, force = true, split = picker_opts.split, cwd = picker_opts.cwd })
 				end,
 			},
 			win = {
@@ -640,7 +659,7 @@ local function show_mrs_picker(mrs, picker_opts)
 		end,
 	}, function(choice)
 		if choice and choice.mr then
-			M.open_diffview(choice.mr.wt.path, choice.mr.target_branch)
+			open_selected(choice.mr)
 		end
 	end)
 end
@@ -665,13 +684,15 @@ function M.pick_mrs(opts)
 			has_family = opts.has_family == true,
 			scope_name = opts.scope_name or "All",
 			warn = opts.warn,
+			split = opts.split,
+			cwd = opts.cwd,
 		})
 		return
 	end
 
 	local requested_scope = opts.scope or "tree"
 	local force = opts.force == true
-	local cwd = vim.uv.cwd() or ""
+	local cwd = opts.cwd or vim.uv.cwd() or ""
 
 	cli.list_workspaces(function(raw, err)
 		if err then
@@ -710,6 +731,8 @@ function M.pick_mrs(opts)
 				has_family = has_family,
 				scope_name = scope_name,
 				warn = warn,
+				split = opts.split,
+				cwd = cwd,
 			})
 		end, { force = force })
 	end, { force = force })

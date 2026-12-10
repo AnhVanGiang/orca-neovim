@@ -424,9 +424,7 @@ local function extract_attachments(item, events)
 	return out
 end
 
-local function open_scratch_tab(uri, title_bar, lines, ft)
-	vim.cmd.tabnew()
-	local win = vim.api.nvim_get_current_win()
+local function open_scratch_tab(uri, title_bar, lines, ft, split)
 	local buf = vim.api.nvim_create_buf(false, true)
 	vim.bo[buf].buftype = "nofile"
 	vim.bo[buf].bufhidden = "wipe"
@@ -434,24 +432,38 @@ local function open_scratch_tab(uri, title_bar, lines, ft)
 	vim.bo[buf].buflisted = false
 	vim.bo[buf].filetype = ft or "markdown"
 	vim.b[buf].barbecue_entries = nil
-	pcall(vim.api.nvim_buf_set_name, buf, uri)
+	pcall(vim.api.nvim_buf_set_name, buf, split and (uri .. "/" .. buf) or uri)
 	vim.api.nvim_buf_set_lines(buf, 0, -1, false, cli.sanitize_lines(lines))
 	vim.bo[buf].modifiable = false
-	vim.api.nvim_win_set_buf(win, buf)
+	local win
+	if split then
+		win = require("orca.split").open_window(split, buf)
+		if not win then
+			vim.api.nvim_buf_delete(buf, { force = true })
+			return
+		end
+	else
+		vim.cmd.tabnew()
+		win = vim.api.nvim_get_current_win()
+		vim.api.nvim_win_set_buf(win, buf)
+	end
 	vim.wo[win].wrap = true
 	vim.wo[win].linebreak = true
 	vim.wo[win].number = false
 	vim.wo[win].relativenumber = false
 	vim.wo[win].signcolumn = "no"
 	vim.wo[win].winbar = title_bar
-	vim.keymap.set("n", "q", function()
-		if #vim.api.nvim_list_tabpages() > 1 then
+	local function close()
+		if split then
+			pcall(vim.api.nvim_win_close, win, false)
+		elseif #vim.api.nvim_list_tabpages() > 1 then
 			pcall(vim.cmd.tabclose)
 		elseif vim.api.nvim_buf_is_valid(buf) then
 			pcall(vim.api.nvim_buf_delete, buf, { force = true })
 		end
-	end, { buffer = buf, nowait = true, silent = true })
-	return buf, win
+	end
+	vim.keymap.set("n", "q", close, { buffer = buf, nowait = true, silent = true })
+	return buf, win, close
 end
 
 local function mr_cache_id(att)
@@ -569,7 +581,7 @@ local function open_mr_native_diff(att, mr_data)
 end
 
 --- Open an attached MR/PR in a new Neovim tab with cached details (`glab`/`gh`), `d` cached diff split, `D` native DiffviewOpen, `r` refresh, and `b` browser.
-local function open_mr_tab(att)
+local function open_mr_tab(att, split)
 	local label = (att.repo or "MR") .. " " .. (att.ref or "")
 	local uri = "orca://mr/" .. (att.repo or "repo"):gsub("[^%w%-%._]", "_") .. "_" .. tostring(att.number or "0")
 	local wb = "%#OrcaBrand# 🔀 "
@@ -581,7 +593,10 @@ local function open_mr_tab(att)
 		"- **URL:** " .. tostring(att.url or ""),
 		"",
 		"_Loading MR/PR details..._",
-	}, "markdown")
+	}, "markdown", split)
+	if not buf then
+		return
+	end
 
 	local latest_mr_data = nil
 	local diff_buf = nil
@@ -795,7 +810,7 @@ local function open_attachment(att, opts)
 		elseif opts.native_diff == true then
 			open_mr_native_diff(att)
 		else
-			open_mr_tab(att)
+			open_mr_tab(att, opts.split)
 		end
 	elseif att.kind == "file" and type(att.path) == "string" and att.path ~= "" then
 		local ext = (att.ext or ""):lower()
@@ -1169,12 +1184,18 @@ function M.open_item_detail(item_number, bot_name, opts)
 		local events = res and res.events or {}
 		local lines, ask, atts, att_line_map = format_item_detail(item, events)
 
-		local buf, win, close = cli.open_float({
-			lines = lines,
-			title = string.format("📋 %s · Item #%d [%s]", item._botName or "Bot", item.number, item.status or ""),
-			footer = "a: answer · gs: status · <CR>/o: open MR/doc · D: git diff · b: browser · r: chat · O: GUI · q: close",
-			ft = "markdown",
-		})
+		local title = string.format("📋 %s · Item #%d [%s]", item._botName or "Bot", item.number, item.status or "")
+		local footer = "a: answer · gs: status · <CR>/o: open MR/doc · D: git diff · b: browser · r: chat · O: GUI · q: close"
+		local buf, win, close
+		if opts.split then
+			local winbar = "%#OrcaBrand# " .. title:gsub("%%", "%%%%") .. " %=%#Comment# " .. footer
+			buf, win, close = open_scratch_tab("orca://item/" .. item.number, winbar, lines, "markdown", opts.split)
+			if not buf then
+				return
+			end
+		else
+			buf, win, close = cli.open_float({ lines = lines, title = title, footer = footer, ft = "markdown" })
+		end
 
 		vim.keymap.set("n", "<CR>", function()
 			local pos = vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_cursor(win) or { 1, 0 }
@@ -1410,7 +1431,7 @@ local function show_items_picker(all_items, opts)
 			confirm = function(picker, entry)
 				picker:close()
 				if entry and entry.item then
-					M.open_item_detail(entry.item.number, entry.bot_name)
+					M.open_item_detail(entry.item.number, entry.bot_name, { split = opts.split })
 				end
 			end,
 			actions = {
@@ -1433,6 +1454,8 @@ local function show_items_picker(all_items, opts)
 					M.pick_items({
 						scope = opts.scope == "all" and "bot" or "all",
 						only_needs_you = only_needs_you,
+						split = opts.split,
+						cwd = opts.cwd,
 					})
 				end,
 				refresh_items = function(picker)
@@ -1441,6 +1464,8 @@ local function show_items_picker(all_items, opts)
 						scope = opts.scope,
 						only_needs_you = only_needs_you,
 						force = true,
+						split = opts.split,
+						cwd = opts.cwd,
 					})
 				end,
 			},
@@ -1465,7 +1490,7 @@ local function show_items_picker(all_items, opts)
 		end,
 	}, function(choice)
 		if choice and choice.item then
-			M.open_item_detail(choice.item.number, choice.bot_name)
+			M.open_item_detail(choice.item.number, choice.bot_name, { split = opts.split })
 		end
 	end)
 end
@@ -1478,6 +1503,8 @@ function M.pick_items(opts)
 			bot_name = opts.bot_name,
 			has_bot = type(opts.bot_name) == "string" and opts.bot_name ~= "",
 			only_needs_you = opts.only_needs_you == true,
+			split = opts.split,
+			cwd = opts.cwd,
 		})
 		return
 	end
@@ -1486,7 +1513,7 @@ function M.pick_items(opts)
 	local only_needs_you = opts.only_needs_you == true
 	local force = opts.force == true
 
-	cli.resolve_current_bot(vim.uv.cwd() or "", function(info)
+	cli.resolve_current_bot(opts.cwd or vim.uv.cwd() or "", function(info)
 		local bot_name = info and info.bot_name
 		local has_bot = type(bot_name) == "string" and bot_name ~= ""
 		local active_scope = (requested_scope == "bot" and has_bot) and "bot" or "all"
@@ -1498,6 +1525,8 @@ function M.pick_items(opts)
 					bot_name = bot_name,
 					has_bot = true,
 					only_needs_you = only_needs_you,
+					split = opts.split,
+					cwd = opts.cwd,
 				})
 			end, { force = force })
 			return
@@ -1520,6 +1549,8 @@ function M.pick_items(opts)
 					bot_name = bot_name,
 					has_bot = has_bot,
 					only_needs_you = only_needs_you,
+				split = opts.split,
+				cwd = opts.cwd,
 				})
 			end, { force = force })
 		end, { force = force })

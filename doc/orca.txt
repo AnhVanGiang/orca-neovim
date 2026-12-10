@@ -107,6 +107,12 @@ Top-level `opts.prefix` is a shorthand for `opts.keymaps.prefix`.
 `:OrcaFiles[!]`                                                  *:OrcaFiles*
     Pick changed/touched files with `+N -M` stats (`!` scans whole tree).
 
+`:OrcaSplit [right|below]`                                       *:OrcaSplit*
+    Pick a chat session, MR/PR, item, or file to open in the current tab.
+    Defaults to a split on the right. In an Orca pane, use <C-w>v or
+    <leader>vs for a split on the right or <C-w>s for a split below.
+    Each chat split has its own session and reply draft.
+
 `:OrcaMessage[!]` / `:OrcaRead[!]`                             *:OrcaMessage*
     Send file/selection to the tree bot or open the live-polling chat float
     (`!` lets you pick any chat).
