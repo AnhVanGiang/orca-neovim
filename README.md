@@ -154,10 +154,10 @@ Remap every binding in one line with `opts = { prefix = "<leader>g" }`, disable 
 ## Neovim commands & hub (`:Orca`)
 See `:help orca` for full reference.
 - `:Orca [items|mrs|chat|agents|bot|files|docs|tree|sidebar|jump]` — opens the 2-pane Orca-GUI-modeled hub (**left:** `PINNED`, `BOTS`, active `WORKSPACES`, collapsed `SLEEPING` tree with rolled-up status glyphs `!`/`●`/`•`/`○`; **right:** 6-view detail pane):
-  - **Left tree:** `j`/`k` move the cursor, `<CR>` opens a worktree or bot in Chat without changing its fold, `<Space>` or `za` toggles children, `e` opens the worktree tab, `]n`/`[n` jump needs-you rows, `m` replies directly, `S` / `<C-b>` hides/shows sidebar, `W` collapses `WORKSPACES`, `l`/`<C-l>` focuses right pane.
+  - **Left tree:** WORKSPACES and SLEEPING show root workspaces directly, with child workspaces nested under their Orca parent. `j`/`k` move the cursor, `<CR>` opens a worktree or bot in Chat without changing its fold, `<Space>` or `za` toggles children, `e` opens the worktree tab, `]n`/`[n` jump needs-you rows, `m` replies directly, `S` / `<C-b>` hides/shows sidebar, `W` collapses `WORKSPACES`, `l`/`<C-l>` focuses right pane.
   - **1 Items:** bot items sorted with `! NEEDS YOU` first (`<CR>` detail + interactive decision answers via multi-line composer, `O` Orca GUI, `n` needs-you filter)
   - **2 MRs:** parallel `gh`/`glab` open PRs/MRs (`<CR>` inline summary, `d` unified diff split, `D` `DiffviewOpen`, `L` `lazygit`, `b` browser, `m` ask bot)
-  - **3 Chat:** live-polling bot/agent chat (targets blocked/working agent first, `m` multi-line reply composer)
+  - **3 Chat:** live-polling bot/agent chat (targets blocked/working agent first, `m` multi-line reply composer, `H` hands the chat off to a new agent with its transcript)
   - **4 Agents:** active agents (`<CR>` open in Chat tab, `e` open worktree tab with that chat docked on the right, `O` Orca GUI)
   - **5 Bot:** `SOUL.md` / `MEMORY.md` / `memory/*.md` (`<CR>` edit), memory facts (`x` forgets), automations (`<CR>` details/runs, `p` run, `t` toggle, `x` remove), MCP tools
   - **6 Files:** agent-created docs (`.md`, `.html`, `.pdf`, `.csv`, images), git touched files, and Orca artifacts (`<CR>` smart open — Neovim for markdown/code, browser/viewer for HTML/PDF/images; `p` float preview; `e` edit; `b` browser; `O` Orca GUI; `f` Docs-only filter)

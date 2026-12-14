@@ -73,6 +73,8 @@ function M.open(opts)
 		vim.wo[win].winfixbuf = true
 	end)
 
+	local folds = {}
+	tree_mod.reset_workspace_fold(folds, opts.collapse_workspaces)
 	local state = {
 		all_wts = {},
 		current_wt = opts.current_wt,
@@ -155,9 +157,8 @@ function M.open(opts)
 				local_pins[fid] = true
 			end
 		end
-		tree_mod.init_workspace_fold(tree_mod.shared_collapsed)
 		local rows, global_status = tree_mod.build_rows(state.all_wts, {
-			collapsed = tree_mod.shared_collapsed,
+			collapsed = folds,
 			bot_needs = items_mod.bot_needs_counts,
 			live_agents = live.agents,
 			live_ws_statuses = live.workspace_statuses,
@@ -258,7 +259,7 @@ function M.open(opts)
 		if next_val == nil then
 			next_val = not (row.collapsed == true)
 		end
-		tree_mod.shared_collapsed[row.id] = next_val
+		folds[row.id] = next_val
 		render()
 		return true
 	end
@@ -307,8 +308,8 @@ function M.open(opts)
 		refresh(true)
 	end, m)
 	vim.keymap.set("n", "W", function()
-		local cur = tree_mod.shared_collapsed["sec:workspaces"] == true
-		tree_mod.shared_collapsed["sec:workspaces"] = not cur
+		local cur = folds["sec:workspaces"] == true
+		folds["sec:workspaces"] = not cur
 		render()
 	end, m)
 	vim.keymap.set("n", "P", function()
@@ -361,7 +362,7 @@ function M.open(opts)
 		if not row then
 			return
 		end
-		if row.kind == "section" or row.kind == "repo" then
+		if row.kind == "section" then
 			toggle_fold(row, nil)
 		elseif row.kind == "worktree" and row.wt then
 			require("orca").open_worktree_tab(row.wt, row.label)

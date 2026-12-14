@@ -6,9 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- `H` in any agent chat (Hub Chat tab, docked Workspace Chat, float reader) hands the conversation off to a newly launched agent. You pick the agent, model and effort; the new agent gets the recent transcript plus a path to the full saved record under `stdpath("state")/orca/handoffs`, and the chat switches to it.
+
+- WORKSPACES and SLEEPING list root workspaces directly. Both sidebars follow Orca’s parent links across repositories.
+
 - Splitting a transcript or reply box keeps each chat and its composer together. Other views take the full pane and returning to Chat restores its draft.
 
-- Both sidebars start with WORKSPACES collapsed. Enter opens a bot chat without toggling its children. Press `W` to toggle it or set `hub.collapse_workspaces = false` to start expanded.
+- WORKSPACES starts collapsed each time you open the Hub or a sidebar. Background refreshes preserve manual toggles. Enter opens a bot chat without toggling its children. Press `W` to toggle it or set `hub.collapse_workspaces = false` to start expanded.
 
 - Responsive Hub, chat and reply headers mark the focused pane and shorten hints in narrow splits. Open documents and references inline with Enter, right with Ctrl-v, below with Ctrl-s, in a tab with Ctrl-t or in a floating preview with p. Ctrl-s still sends inside a reply box.
 
@@ -34,6 +38,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - **Docs & Files tab, toasts & quick jump:** Added Tab `6 Files` (`lua/orca/files.lua`) with bot-folder doc scanner and Orca artifacts, in-editor `vim.notify` toasts (`lua/orca/notify.lua`), `:OrcaJump` (`<leader>oj`), and copy-pasteable agent install instructions in `README.md`.
 
 ### Fixed
+
+- In the Hub Chat tab, `b`, `e`, `f`, `t` and `n` work as Vim motions again instead of doing nothing as row actions.
+
+- Completed workspaces stay under WORKSPACES even with no live terminals. Polling now uses the same workspace states as live updates.
 
 - **Replies to terminal agents:** The chat composer can route a reply to the exact terminal when Orca rejects a chat-ID send. Failed replies stay in the draft.
 

@@ -914,7 +914,7 @@ test("tree builds Orca GUI hierarchy with status rollup and live push overlays",
 	ok(vim.tbl_contains(ids, "sec:sleeping"), "expected collapsed SLEEPING section for inactive workspaces")
 	ok(not vim.tbl_contains(ids, "wt:wt-sleeping"), "sleeping workspace must stay collapsed by default")
 	ok(vim.tbl_contains(ids, "wt:wt-alpha-child"), "bot child expands under active working bot")
-	ok(not vim.tbl_contains(ids, "repo:acme-api"), "bot child repo must not duplicate under WORKSPACES")
+	eq(vim.fn.count(ids, "wt:wt-alpha-child"), 1, "bot child must not duplicate under WORKSPACES")
 
 	-- bot-beta sorts ahead of bot-alpha because needs_you > working
 	local beta_idx, alpha_idx = nil, nil
@@ -1792,6 +1792,33 @@ test("chat launcher builds safe launch args, merges model efforts, and remembers
 	eq(chat.format_session_meta({ agent = "claude", orcaSessionId = "sid-123" }), "claude · Opus Demo · high")
 end)
 
+test("handoff prompt carries transcript excerpt, saved path and a safe fence", function()
+	local res = {
+		agent = "codex",
+		entries = {
+			{ kind = "message", role = "user", text = "fix the tree" },
+			{ kind = "message", role = "assistant", text = "done:\n``````lua\nx()\n``````" },
+		},
+	}
+	local full, prompt = chat.build_handoff_text(res, { session_id = "sid-h1", label = "WS · Codex", cwd = "/repo" }, "/state/h.md")
+	assert(full:find("fix the tree", 1, true), "full transcript keeps user message")
+	assert(prompt:find("Original agent: codex", 1, true))
+	assert(prompt:find("Session: WS · Codex", 1, true))
+	assert(prompt:find("Original working directory: /repo", 1, true))
+	assert(prompt:find("/state/h.md", 1, true), "prompt names the saved transcript")
+	assert(prompt:find("```````text", 1, true), "fence is longer than any backtick run in the transcript")
+
+	local long = { agent = "claude", entries = { { kind = "message", role = "user", text = string.rep("line\n", 2000) .. "TAIL" } } }
+	local _, p2 = chat.build_handoff_text(long, { session_id = "sid-h2" }, "/state/h2.md")
+	assert(p2:find("[earlier messages omitted]", 1, true))
+	assert(p2:find("TAIL", 1, true))
+	assert(#p2 < 8000, "excerpt is capped")
+	assert(not prompt:find("most recent part", 1, true), "unlimited reads do not claim truncation")
+	long.limited = true
+	local _, p3 = chat.build_handoff_text(long, { session_id = "sid-h3" }, "/state/h3.md")
+	assert(p3:find("most recent part", 1, true), "limited reads say the record is partial")
+end)
+
 test("tree applies live workspace.status.snapshot push events without CLI polling", function()
 	local live = tree_mod.new_live_state()
 	local res = tree_mod.apply_event(live, {
@@ -2431,7 +2458,7 @@ end)
 
 test("working counts leave a cell after the icon in narrow sidebars", function()
 	local lines = tree_mod.render_lines({
-		{ id = "repo:demo", kind = "repo", label = "Long workspace title for testing", prefix = "", status = { state = "working", needs = 0, working = 2 } },
+		{ id = "wt:demo", kind = "worktree", label = "Long workspace title for testing", prefix = "", status = { state = "working", needs = 0, working = 2 } },
 	}, { win_w = 32 })
 	contains(lines[1], "⟳ 2")
 	ok(vim.fn.strdisplaywidth(lines[1]) <= 32)
@@ -2505,16 +2532,84 @@ test("seen tracker marks workspaces unseen on working->done, clears on read in N
 	seen_mod.reset()
 end)
 
-test("WORKSPACES starts folded and respects manual expansion and explicit overrides", function()
-	local folds = {}
-	tree_mod.init_workspace_fold(folds)
-	eq(folds["sec:workspaces"], true)
-	folds["sec:workspaces"] = false
-	tree_mod.init_workspace_fold(folds)
-	eq(folds["sec:workspaces"], false)
-	local expanded = {}
-	tree_mod.init_workspace_fold(expanded, false)
-	eq(expanded["sec:workspaces"], false)
+test("workspace roots are peers across repositories and only real children are nested", function()
+	local roots = {
+		{ worktreeId = "deploy", repo = "project", displayName = "Deploy", sidebarStatus = "done" },
+		{ worktreeId = "peer", repo = "project", displayName = "Peer", sidebarStatus = "active" },
+		{ worktreeId = "features", repo = "warehouse", parentWorktreeId = "deploy", displayName = "Features" },
+		{ worktreeId = "service", repo = "api", parentWorktreeId = "deploy", displayName = "Service" },
+		{ worktreeId = "other", repo = "other", displayName = "main", sidebarStatus = "active" },
+	}
+	local rows = tree_mod.build_rows(roots, { collapsed = { ["wt:deploy"] = false } })
+	local by_id = {}
+	for _, row in ipairs(rows) do
+		ok(row.kind ~= "repo")
+		by_id[row.id] = row
+	end
+	for _, id in ipairs({ "deploy", "peer", "other" }) do
+		eq(by_id["wt:" .. id].parent_id, "sec:workspaces")
+		eq(by_id["wt:" .. id].depth, 1)
+	end
+	eq(by_id["wt:other"].label, "other/main")
+	for _, id in ipairs({ "features", "service" }) do
+		eq(by_id["wt:" .. id].parent_id, "wt:deploy")
+		eq(by_id["wt:" .. id].depth, 2)
+	end
+end)
+
+test("completed workspaces stay under WORKSPACES until Orca reports them inactive", function()
+	local wt = { worktreeId = "finished", repo = "demo", displayName = "completed job", sidebarStatus = "done", liveTerminalCount = 0 }
+	local function section(snapshot)
+		local rows = tree_mod.build_rows({ wt }, {
+			collapsed = { ["sec:workspaces"] = false, ["sec:sleeping"] = false },
+			live_ws_statuses = snapshot and { finished = { state = snapshot, terminalCount = 0 } } or nil,
+		})
+		for _, row in ipairs(rows) do
+			if row.id == "wt:finished" then return row.parent_id end
+		end
+	end
+	eq(section(), "sec:workspaces")
+	eq(section("inactive"), "sec:sleeping")
+	wt.sidebarStatus = "inactive"
+	wt.agents = { { state = "done", paneKey = "old" } }
+	eq(section(), "sec:sleeping")
+	eq(section("done"), "sec:workspaces")
+	wt.sidebarStatus = nil
+	wt.status = "done"
+	eq(section(), "sec:workspaces")
+end)
+
+test("WORKSPACES resets on Hub and sidebar reopen but stays expanded through refresh", function()
+	local list, bots, resolve = cli.list_workspaces, cli.list_bots, cli.resolve_current_bot
+	cli.list_workspaces = function(cb)
+		cb({ { worktreeId = "fold-test", workspaceKind = "git", repo = "example", displayName = "open-job", sidebarStatus = "active" } })
+	end
+	cli.list_bots = function(cb) cb({}) end
+	cli.resolve_current_bot = function(_, cb) cb(nil) end
+	local function open(initial)
+		hub.open({ sidebar = true, usage_bar = false, collapse_workspaces = initial })
+	end
+	local function check(marker)
+		contains(table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n"), marker .. " 🌿 WORKSPACES")
+	end
+	local success, err = pcall(function()
+		open(nil)
+		check("▸")
+		vim.api.nvim_feedkeys("WR", "x", false)
+		check("▾")
+		open(nil)
+		check("▸")
+		vim.api.nvim_feedkeys("WSS", "x", false)
+		check("▸")
+		vim.api.nvim_feedkeys("Wq", "x", false)
+		open(nil)
+		check("▸")
+		open(false)
+		check("▾")
+		vim.api.nvim_feedkeys("q", "x", false)
+	end)
+	cli.list_workspaces, cli.list_bots, cli.resolve_current_bot = list, bots, resolve
+	ok(success, err)
 end)
 
 test("tree collapses quiet child worktree subtrees by default and expands active ones", function()
@@ -3145,6 +3240,58 @@ test("Hub replies reach the exact terminal agent and retain a rejected draft", f
 	if input and input.is_alive() then
 		input.close()
 	end
+	if tab and vim.api.nvim_tabpage_is_valid(tab) then
+		vim.api.nvim_set_current_tabpage(tab)
+		vim.cmd.tabclose({ bang = true })
+	end
+	cli.run, cli.list_agents = original_run, original_agents
+	cli.list_workspaces, cli.list_bots = original_workspaces, original_bots
+	if not success then
+		error(err)
+	end
+end)
+
+test("Hub Chat tab keeps b/e as Vim motions instead of row actions", function()
+	local original_run, original_agents = cli.run, cli.list_agents
+	local original_workspaces, original_bots = cli.list_workspaces, cli.list_bots
+	local wt = { worktreeId = "chat-motions", path = make_tmp_dir("chat-motions") }
+	local tab
+	cli.list_workspaces = function(cb)
+		cb({ wt })
+	end
+	cli.list_bots = function(cb)
+		cb({})
+	end
+	cli.list_agents = function(cb)
+		cb({ { orcaSessionId = "motion-chat", kind = "chat", agent = "claude", worktreeId = wt.worktreeId } })
+	end
+	cli.run = function(_, cb)
+		cb({ entries = { { kind = "message", role = "assistant", text = "alpha beta gamma" } }, state = "done" })
+	end
+	local success, err = pcall(function()
+		hub.open({ tab = "chat", sidebar = false, usage_bar = false, workspace_id = wt.worktreeId, session_id = "motion-chat" })
+		tab = vim.api.nvim_get_current_tabpage()
+		local win = vim.api.nvim_get_current_win()
+		local buf = vim.api.nvim_win_get_buf(win)
+		local row
+		ok(vim.wait(1000, function()
+			for i, l in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
+				if l:find("alpha beta gamma", 1, true) then
+					row = i
+					return true
+				end
+			end
+		end), "chat transcript rendered")
+		local line = vim.api.nvim_buf_get_lines(buf, row - 1, row, false)[1]
+		local col = line:find("gamma", 1, true) - 1
+		vim.api.nvim_win_set_cursor(win, { row, col })
+		vim.api.nvim_feedkeys("b", "x", false)
+		eq(vim.api.nvim_win_get_cursor(win), { row, line:find("beta", 1, true) - 1 })
+		vim.api.nvim_feedkeys("e", "x", false)
+		eq(vim.api.nvim_win_get_cursor(win), { row, line:find("beta", 1, true) + 2 })
+		vim.api.nvim_feedkeys("bb", "x", false)
+		eq(vim.api.nvim_win_get_cursor(win), { row, line:find("alpha", 1, true) - 1 })
+	end)
 	if tab and vim.api.nvim_tabpage_is_valid(tab) then
 		vim.api.nvim_set_current_tabpage(tab)
 		vim.cmd.tabclose({ bang = true })

@@ -269,7 +269,6 @@ local function hub_in_window(win)
 		end
 	end
 end
-local saved_collapsed = {}
 local saved_sidebar_open = nil
 
 function M.get_tabpage()
@@ -339,7 +338,6 @@ end
 
 function M.reset_live_state()
 	live_state = tree_mod.new_live_state()
-	saved_collapsed = {}
 	saved_sidebar_open = nil
 end
 
@@ -421,7 +419,7 @@ local function open_help_float(tab_id)
 		"## Left Sidebar Tree",
 		"- `j` / `k` — Move cursor (no auto-load; press `<CR>` to load)",
 		"- `]n` / `[n` — Jump cursor to next / previous needs-you row",
-		"- `<CR>` — Open worktree / bot Chat without changing folds, or toggle a section/repo heading",
+		"- `<CR>` — Open worktree / bot Chat without changing folds, or toggle a section heading",
 		"- `e` — Open worktree in a full 3-pane code tab (`[Orca Sidebar | Dir Tree 50% | Live Chat 50%]`)",
 		"- `P` — Pin / unpin hovered workspace in `⭐ FREQUENT` (`<leader>o1`..`5` instant jump)",
 		"- `m` — Reply to selected bot / worktree's active agent (multi-line composer)",
@@ -456,6 +454,7 @@ local function open_help_float(tab_id)
 			"- `<CR>` / `gf` — Open file (`file://` URI or `path:line`) or MR link under cursor (`gF` opens in new tab)",
 			"- `v` / `V` + `<CR>` (or `r`) — Quote selected response lines straight into the reply box",
 			"- `N` — Launch a new agent chat (pick agent, model, effort)",
+			"- `H` — Hand this chat off to a new agent (pick agent, model, effort; it gets the transcript)",
 			"- `O` — Focus this chat session in Orca GUI",
 			"- `R` — Refresh latest messages",
 			"- `/` — Pick another agent/bot chat",
@@ -562,14 +561,12 @@ function M.open(opts)
 		ctx_seq = 0,
 		current_wt = nil,
 		selected_wt = nil,
-		selected_repo = nil,
-		selected_repo_wts = nil,
 		selected_node_id = nil,
 		family_root = nil,
 		all_wts = {},
 		family_wts = {},
 		accounts_data = nil,
-		collapsed = saved_collapsed,
+		collapsed = {},
 		bot_needs = {},
 		tree_rows = {},
 		tree_row_map = {},
@@ -612,8 +609,6 @@ function M.open(opts)
 	if opts.snapshot then
 		state = vim.tbl_extend("force", state, opts.snapshot)
 	end
-
-	tree_mod.init_workspace_fold(state.collapsed, opts.collapse_workspaces)
 
 	setup_highlights()
 
@@ -878,6 +873,7 @@ function M.open(opts)
 			return false
 		end
 		tree_win = created
+		tree_mod.reset_workspace_fold(state.collapsed, opts.collapse_workspaces)
 		configure_tree_win(tree_win)
 		if render_tree then
 			render_tree()
@@ -951,9 +947,6 @@ function M.open(opts)
 	end
 
 	local function scoped_wts(scope)
-		if state.selected_repo and type(state.selected_repo_wts) == "table" and scope == "tree" then
-			return state.selected_repo_wts
-		end
 		if scope == "tree" and #state.family_wts > 1 then
 			return state.family_wts
 		end
@@ -966,9 +959,6 @@ function M.open(opts)
 	local function active_context_label()
 		if state.selected_wt then
 			return state.selected_wt.displayName or cli.short_branch(state.selected_wt.branch) or cli.repo_label(state.selected_wt)
-		end
-		if state.selected_repo then
-			return state.selected_repo
 		end
 		if state.bot_name then
 			return state.bot_name
@@ -1263,7 +1253,7 @@ function M.open(opts)
 					-- Right-side status pill so waiting-for-reply, unread, and running agents stand out immediately
 					local badge = ""
 					local badge_hl = nil
-					local is_agg = row.kind == "all" or row.kind == "bot" or row.kind == "repo"
+					local is_agg = row.kind == "all" or row.kind == "bot"
 					if (st.needs or 0) > 1 or ((st.needs or 0) > 0 and is_agg) then
 						badge = string.format("[%d!]", st.needs)
 						badge_hl = "OrcaTreeNeedsYou"
@@ -1306,8 +1296,6 @@ function M.open(opts)
 						name_hl = "OrcaTreeDoneName"
 					elseif row.kind == "bot" then
 						name_hl = "Special"
-					elseif row.kind == "repo" then
-						name_hl = "Directory"
 					elseif st.state == "idle" then
 						name_hl = "OrcaTreeIdleName"
 					end
@@ -1496,7 +1484,7 @@ function M.open(opts)
 				end
 			end
 		elseif active_id == "mrs" then
-			local scope_lbl = (state.mrs_scope == "tree" and (state.selected_repo or #state.family_wts > 1 or state.selected_wt))
+			local scope_lbl = (state.mrs_scope == "tree" and (#state.family_wts > 1 or state.selected_wt))
 					and ("Scope: " .. context_name)
 				or "All Worktrees"
 			add_line(
@@ -1554,7 +1542,7 @@ function M.open(opts)
 				end
 			end
 		elseif active_id == "agents" then
-			local scope_lbl = (state.agents_scope == "tree" and (state.selected_repo or #state.family_wts > 1 or state.selected_wt))
+			local scope_lbl = (state.agents_scope == "tree" and (#state.family_wts > 1 or state.selected_wt))
 					and ("Scope: " .. context_name)
 				or "All Agents"
 			add_line(
@@ -1755,7 +1743,7 @@ function M.open(opts)
 				end
 			end
 		elseif active_id == "files" then
-			local scope_lbl = (state.files_scope == "tree" and (state.selected_repo or #state.family_wts > 1 or state.selected_wt or state.family_root))
+			local scope_lbl = (state.files_scope == "tree" and (#state.family_wts > 1 or state.selected_wt or state.family_root))
 					and ("Scope: " .. context_name)
 				or "All Workspaces"
 			local mode_lbl = state.files_docs_only and " · docs only" or ""
@@ -2424,22 +2412,11 @@ function M.open(opts)
 					end
 				end
 			end
-			-- Fix B10: rebind selected_repo_wts when a repo group is selected
-			if state.selected_repo then
-				local refreshed_repo = {}
-				for _, w in ipairs(state.all_wts) do
-					if cli.repo_label(w) == state.selected_repo then
-						table.insert(refreshed_repo, w)
-					end
-				end
-				state.selected_repo_wts = refreshed_repo
-			else
-				local anchor = state.selected_wt or state.family_root or state.current_wt
-				if anchor and state.selected_node_id ~= "all" then
-					local fam, root = cli.get_family_subtree(state.all_wts, anchor)
-					state.family_wts = fam or {}
-					state.family_root = root
-				end
+			local anchor = state.selected_wt or state.family_root or state.current_wt
+			if anchor and state.selected_node_id ~= "all" then
+				local fam, root = cli.get_family_subtree(state.all_wts, anchor)
+				state.family_wts = fam or {}
+				state.family_root = root
 			end
 			render_tree()
 			update_sticky_winbar()
@@ -2554,54 +2531,12 @@ function M.open(opts)
 		})
 	end
 
-	--- Scope the right detail pane to a repo group node selected from the left tree.
-	local function set_hub_context_repo(repo_name, repo_wts, node_id)
-		state.ctx_seq = state.ctx_seq + 1
-		state.pinned_context = true
-		stop_chat_poll()
-		reset_tab_caches()
-
-		state.selected_node_id = node_id or ("repo:" .. repo_name)
-		state.selected_repo = repo_name
-		state.selected_repo_wts = repo_wts or {}
-		state.selected_wt = nil
-		state.bot_name = nil
-		state.session_id = nil
-		state.session_label = nil
-		state.family_root = nil
-		state.family_wts = {}
-
-		for _, w in ipairs(state.selected_repo_wts) do
-			local best = tree_mod.pick_best_agent(w, live_state.agents)
-			if best then
-				state.session_id = best.session_id
-				state.session_label = best.label
-				break
-			end
-		end
-
-		state.items_scope = "all"
-		state.mrs_scope = "tree"
-		state.agents_scope = "tree"
-		state.files_scope = "tree"
-		state.bot_auto_scope = "all"
-
-		render_tree()
-		render()
-		load_items()
-		if TABS[state.tab].id ~= "items" then
-			ensure_tab_loaded(state.tab)
-		end
-	end
-
 	--- Scope the entire :Orca TUI hub to a specific bot/worktree tree, or nil for All Workspaces.
 	local function set_hub_context(target_wt, target_bot_name, pinned, extra)
 		extra = extra or {}
 		state.ctx_seq = state.ctx_seq + 1
 		local seq = state.ctx_seq
 		state.pinned_context = pinned == true
-		state.selected_repo = nil
-		state.selected_repo_wts = nil
 		state.selected_wt = extra.focused_wt or nil
 		stop_chat_poll()
 		reset_tab_caches()
@@ -2718,7 +2653,7 @@ function M.open(opts)
 			end
 		end
 
-		-- Expand parent bot/repo in the tree so the deep-linked node is visible
+		-- Expand the parent workspace in the tree so the deep-linked node is visible
 		if target_wt then
 			local pid = cli.parent_id_of(target_wt)
 			if pid then
@@ -2728,10 +2663,6 @@ function M.open(opts)
 					end
 				end
 				state.collapsed["wt:" .. pid] = false
-			end
-			local rname = cli.repo_label(target_wt)
-			if rname ~= "" then
-				state.collapsed["repo:" .. rname] = false
 			end
 		end
 
@@ -2772,8 +2703,6 @@ function M.open(opts)
 			set_hub_context(nil, nil, true, { node_id = "all" })
 		elseif row.kind == "bot" then
 			set_hub_context(row.wt, row.bot_name, true, { node_id = row.id })
-		elseif row.kind == "repo" then
-			set_hub_context_repo(row.repo_name, row.repo_wts, row.id)
 		elseif row.kind == "worktree" then
 			set_hub_context(row.wt, row.bot_name, true, { node_id = row.id, focused_wt = row.wt })
 		end
@@ -2788,7 +2717,7 @@ function M.open(opts)
 					detail = string.format("%d workspaces", #state.all_wts),
 					is_all = true,
 					is_active = state.selected_node_id == "all"
-						or (state.bot_name == nil and state.family_root == nil and state.selected_repo == nil),
+						or (state.bot_name == nil and state.family_root == nil),
 				},
 			}
 			local bot_wts = {}
@@ -2889,7 +2818,7 @@ function M.open(opts)
 		duplicate = function(target_win)
 			local snapshot = {}
 			for _, key in ipairs({
-				"current_wt", "all_wts", "selected_wt", "selected_node_id", "selected_repo", "selected_repo_wts",
+				"current_wt", "all_wts", "selected_wt", "selected_node_id",
 				"family_root", "family_wts", "pinned_context", "bot_name", "session_id", "session_label",
 				"chat_session_id", "chat_label", "chat_data", "items_scope", "items_only_needs", "items_data",
 				"mrs_scope", "mrs_data", "agents_scope", "agents_data", "bot_auto_scope", "bot_data",
@@ -2960,6 +2889,10 @@ function M.open(opts)
 				return
 			end
 
+			if is_tree_open() and (not tab_idx or focus_opts.collapse_workspaces ~= nil) then
+				tree_mod.reset_workspace_fold(state.collapsed, focus_opts.collapse_workspaces)
+				render_tree()
+			end
 			if focus_pane == "tree" and layout == "tab" then
 				open_sidebar(true)
 			elseif focus_pane == "detail" and vim.api.nvim_win_is_valid(win) then
@@ -3052,7 +2985,7 @@ function M.open(opts)
 				split = source,
 				scope = state.mrs_scope,
 				preloaded = state.mrs_data,
-				has_family = #state.family_wts > 1 or state.selected_repo ~= nil,
+				has_family = #state.family_wts > 1,
 				scope_name = scope_name,
 				warn = state.mrs_warn,
 			})
@@ -3075,12 +3008,23 @@ function M.open(opts)
 		end
 	end, map_opts)
 
-	vim.keymap.set("n", "n", function()
+	-- The Chat tab is read like text: there, these row-action keys keep their Vim motions.
+	local function chat_motion(key, fn)
+		vim.keymap.set("n", key, function()
+			if TABS[state.tab].id == "chat" then
+				vim.api.nvim_feedkeys(key, "n", false) -- digits switch Hub tabs, so no count to forward
+				return
+			end
+			fn()
+		end, map_opts)
+	end
+
+	chat_motion("n", function()
 		if TABS[state.tab].id == "items" then
 			state.items_only_needs = not state.items_only_needs
 			render()
 		end
-	end, map_opts)
+	end)
 
 	vim.keymap.set("n", "A", function()
 		local id = TABS[state.tab].id
@@ -3102,14 +3046,14 @@ function M.open(opts)
 		end
 	end, map_opts)
 
-	vim.keymap.set("n", "f", function()
+	chat_motion("f", function()
 		if TABS[state.tab].id == "files" then
 			state.files_docs_only = not state.files_docs_only
 			render()
 		end
-	end, map_opts)
+	end)
 
-	vim.keymap.set("n", "e", function()
+	chat_motion("e", function()
 		local entry = current_row_entry()
 		if entry and entry.kind == "file" then
 			files_mod.open_file(entry.file, { mode = "nvim", split = open_beside() })
@@ -3128,7 +3072,7 @@ function M.open(opts)
 				})
 			end
 		end
-	end, map_opts)
+	end)
 
 	local function hub_chat_search_roots()
 		local roots = {}
@@ -3140,9 +3084,6 @@ function M.open(opts)
 		add_wt(state.selected_wt)
 		add_wt(state.family_root)
 		for _, w in ipairs(state.family_wts or {}) do
-			add_wt(w)
-		end
-		for _, w in ipairs(state.selected_repo_wts or {}) do
 			add_wt(w)
 		end
 		add_wt(state.current_wt)
@@ -3380,6 +3321,26 @@ function M.open(opts)
 		})
 	end, map_opts)
 
+	vim.keymap.set("n", "H", function()
+		if TABS[state.tab].id ~= "chat" then
+			return
+		end
+		local sid = state.chat_session_id or state.session_id
+		chat.handoff({
+			wt = state.selected_wt or state.current_wt,
+			handoff = sid and { session_id = sid, label = state.chat_label } or nil,
+			on_launched = function(new_sid, lbl)
+				if is_alive() and new_sid then
+					state.chat_session_id = new_sid
+					state.chat_label = lbl
+					state.chat_data = nil
+					state.chat_sig = ""
+					switch_tab(TAB_INDEX.chat)
+				end
+			end,
+		})
+	end, map_opts)
+
 	for _, k in ipairs({ "zz", "zt" }) do
 		vim.keymap.set("n", k, function()
 			pcall(vim.cmd, "normal! " .. k)
@@ -3439,7 +3400,7 @@ function M.open(opts)
 		end
 	end, map_opts)
 
-	vim.keymap.set("n", "b", function()
+	chat_motion("b", function()
 		local entry = current_row_entry()
 		if entry and entry.kind == "mr" and entry.mr.web_url ~= "" then
 			vim.ui.open(entry.mr.web_url)
@@ -3448,7 +3409,7 @@ function M.open(opts)
 		elseif entry and entry.kind == "file" then
 			files_mod.open_file(entry.file, { mode = "external" })
 		end
-	end, map_opts)
+	end)
 
 	-- Backwards-compatible alias for Agents GUI jump
 	vim.keymap.set("n", "r", function()
@@ -3460,12 +3421,12 @@ function M.open(opts)
 	end, map_opts)
 
 
-	vim.keymap.set("n", "t", function()
+	chat_motion("t", function()
 		local entry = current_row_entry()
 		if entry and entry.kind == "automation" then
 			bot_mod.toggle_automation(entry.auto, load_bot)
 		end
-	end, map_opts)
+	end)
 
 	vim.keymap.set("n", "x", function()
 		local entry = current_row_entry()
@@ -3601,7 +3562,7 @@ function M.open(opts)
 			if not row then
 				return
 			end
-			if row.kind == "section" or row.kind == "repo" then
+			if row.kind == "section" then
 				toggle_fold(row)
 			elseif row.kind == "bot" or (row.kind == "worktree" and row.wt) then
 				if row.wt then
