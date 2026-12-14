@@ -121,7 +121,7 @@ function M.open(opts)
 			table.insert(parts, " %#OrcaTreeNeedsYou#!" .. gs.needs .. "%#WinBar#")
 		end
 		if (gs.working or 0) > 0 then
-			table.insert(parts, " %#OrcaTreeWorking#●" .. gs.working .. "%#WinBar#")
+			table.insert(parts, " %#OrcaTreeWorking#● " .. gs.working .. "%#WinBar#")
 		end
 		table.insert(parts, "%<%#WinBar#%=%#Comment# S:hide ")
 		vim.wo[win].winbar = table.concat(parts)
@@ -155,6 +155,7 @@ function M.open(opts)
 				local_pins[fid] = true
 			end
 		end
+		tree_mod.init_workspace_fold(tree_mod.shared_collapsed)
 		local rows, global_status = tree_mod.build_rows(state.all_wts, {
 			collapsed = tree_mod.shared_collapsed,
 			bot_needs = items_mod.bot_needs_counts,
@@ -365,7 +366,7 @@ function M.open(opts)
 		elseif row.kind == "worktree" and row.wt then
 			require("orca").open_worktree_tab(row.wt, row.label)
 		elseif row.kind == "bot" then
-			require("orca.hub").open({ bot = row.bot_name })
+			require("orca.hub").open({ tab = "chat", bot_name = row.bot_name })
 		elseif row.kind == "all" then
 			require("orca.hub").open()
 		end

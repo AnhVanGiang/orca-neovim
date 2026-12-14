@@ -63,7 +63,7 @@ return {
       layout = "tab", -- "tab" | "float"
       sidebar = true, -- 2-pane Orca GUI sidebar tree (toggle with S or <C-b>)
       sidebar_width = 32,
-      collapse_workspaces = false, -- set true to start with WORKSPACES section collapsed (toggle with W)
+      collapse_workspaces = true, -- W toggles WORKSPACES in either sidebar. Set false to start expanded.
     },
     worktrees = {
       open = "tab",     -- "tab" (single nvim tab per worktree) | "orca_nvim"
@@ -154,15 +154,17 @@ Remap every binding in one line with `opts = { prefix = "<leader>g" }`, disable 
 ## Neovim commands & hub (`:Orca`)
 See `:help orca` for full reference.
 - `:Orca [items|mrs|chat|agents|bot|files|docs|tree|sidebar|jump]` — opens the 2-pane Orca-GUI-modeled hub (**left:** `PINNED`, `BOTS`, active `WORKSPACES`, collapsed `SLEEPING` tree with rolled-up status glyphs `!`/`●`/`•`/`○`; **right:** 6-view detail pane):
-  - **Left tree:** `j`/`k` auto-previews on the right, `<CR>` enters the workspace session (`:tcd` tab + right-side live agent Chat dock) or toggles folds, `]n`/`[n` jump needs-you rows, `m` replies directly, `S` / `<C-b>` hides/shows sidebar, `W` collapses `WORKSPACES`, `l`/`<C-l>` focuses right pane.
+  - **Left tree:** `j`/`k` move the cursor, `<CR>` opens a worktree or bot in Chat without changing its fold, `<Space>` or `za` toggles children, `e` opens the worktree tab, `]n`/`[n` jump needs-you rows, `m` replies directly, `S` / `<C-b>` hides/shows sidebar, `W` collapses `WORKSPACES`, `l`/`<C-l>` focuses right pane.
   - **1 Items:** bot items sorted with `! NEEDS YOU` first (`<CR>` detail + interactive decision answers via multi-line composer, `O` Orca GUI, `n` needs-you filter)
-  - **2 MRs:** parallel `gh`/`glab` open PRs/MRs (`<CR>` `DiffviewOpen`, `L` `lazygit`, `b` browser, `m` ask bot)
+  - **2 MRs:** parallel `gh`/`glab` open PRs/MRs (`<CR>` inline summary, `d` unified diff split, `D` `DiffviewOpen`, `L` `lazygit`, `b` browser, `m` ask bot)
   - **3 Chat:** live-polling bot/agent chat (targets blocked/working agent first, `m` multi-line reply composer)
   - **4 Agents:** active agents (`<CR>` open in Chat tab, `e` open worktree tab with that chat docked on the right, `O` Orca GUI)
   - **5 Bot:** `SOUL.md` / `MEMORY.md` / `memory/*.md` (`<CR>` edit), memory facts (`x` forgets), automations (`<CR>` details/runs, `p` run, `t` toggle, `x` remove), MCP tools
   - **6 Files:** agent-created docs (`.md`, `.html`, `.pdf`, `.csv`, images), git touched files, and Orca artifacts (`<CR>` smart open — Neovim for markdown/code, browser/viewer for HTML/PDF/images; `p` float preview; `e` edit; `b` browser; `O` Orca GUI; `f` Docs-only filter)
 - Workspace chat & attention jumps: `:OrcaChat` (toggle right-side live chat dock in any worktree tab), `:OrcaJump` (jump straight to latest alerted agent/item), `:OrcaNotifyTest [needs_you|done]`.
-- Open a chat session, MR/PR, item, or file beside the current Orca pane with `<C-w>v` or `<leader>vs`, or below it with `<C-w>s`. Use `:OrcaSplit [right|below]` from any regular window. Each chat split has its own reply box and session.
+- Use `<C-w>v` or `<C-w>s` in either the transcript or reply box to split the entire chat. Each chat has independent navigation and its own draft. Opening a file, MR or another Hub view in one pane hides only that pane’s reply box. Returning to Chat restores the draft. Use `/` in a docked chat to switch sessions, `:edit` or `:buffer` to switch files, or `:OrcaPane [chat|mr|item|file]` to open other Orca content in the focused window. `:OrcaSplit [right|below]` picks content and creates a split in one step.
+- In Hub views, chat references and attachment pickers, use `<CR>` to open here, `<C-v>` to split right, `<C-s>` to split below, `<C-t>` for a tab or `p` for a floating preview (Normal mode). External files and web links still use their system app. In the reply box, `<C-s>` sends and `<CR>` inserts a newline in Insert mode.
+- Use `q` to return from Orca details or `<C-^>` to switch back from a file via the alternate buffer. `gF` still opens references in a new tab. For MRs, `d` opens a unified diff beside the source, `gD` opens it in a tab and `D` opens Diffview.
 - Batched code-review annotations: `:OrcaComment [text]` (supports ranges), `:OrcaComments`, `:OrcaCommentsSend [bot|paste|submit|clipboard]` (clears only the delivered batch on success), `:OrcaCommentsClear`.
 - Diagnostics & docs: `:checkhealth orca`, `:help orca`.
 

@@ -154,6 +154,16 @@ local commands = {
 		end,
 	},
 	{
+		name = "OrcaPane",
+		opts = { nargs = "?", desc = "Open Orca content in the current window", complete = function()
+			return { "chat", "mr", "item", "file" }
+		end },
+		run = function(cmd_opts)
+			ensure_setup()
+			require("orca.split").pane_command(cmd_opts)
+		end,
+	},
+	{
 		name = "OrcaSidebar",
 		opts = { desc = "Toggle left docked Orca Bots & Workspaces sidebar" },
 		run = function()

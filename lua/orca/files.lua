@@ -618,7 +618,7 @@ function M.open_file(entry, opts)
 		local float_buf, float_win, close_float = cli.open_float({
 			lines = lines,
 			title = string.format(" %s · %s ", entry.badge or "FILE", entry.path or vim.fs.basename(entry.abs)),
-			footer = " e: edit in tab · b: browser · O: Orca GUI · q/<Esc>: close ",
+			footer = " e: edit · b: browser · O: Orca GUI · q/<Esc>: close ",
 			width = math.min(110, math.floor(vim.o.columns * 0.85)),
 			ft = ft,
 		})
@@ -626,7 +626,7 @@ function M.open_file(entry, opts)
 			local m = { buffer = float_buf, nowait = true, silent = true }
 			vim.keymap.set("n", "e", function()
 				close_float()
-				M.open_file(entry, { mode = "nvim" })
+				M.open_file(entry, { mode = "nvim", split = opts.split })
 			end, m)
 			vim.keymap.set("n", "b", function()
 				M.open_file(entry, { mode = "external" })
@@ -638,26 +638,21 @@ function M.open_file(entry, opts)
 		return
 	end
 
-	-- Default: open in Neovim (respecting worktree tab when switching workspaces)
+	-- Open in a split unless the caller explicitly chooses a tab or the current window.
 	if type(entry.abs) ~= "string" or entry.abs == "" then
 		if type(entry.url) == "string" and entry.url ~= "" then
 			vim.ui.open(entry.url)
 		end
 		return
 	end
-	if opts.new_tab ~= false then
+	if not opts.new_tab and (opts.split or opts.new_tab == nil) then
+		require("orca.split").open_file(entry.abs, opts.split)
+		return
+	end
+	if opts.new_tab then
+		vim.cmd.tabnew()
 		if entry.wt and type(entry.wt.path) == "string" and entry.wt.path ~= "" then
-			local orca = require("orca")
-			local prev_picker = orca.config.worktrees and orca.config.worktrees.picker
-			if orca.config.worktrees then
-				orca.config.worktrees.picker = "none"
-			end
-			orca.open_worktree_tab(entry.wt, entry.wt.displayName or entry.repo, { open_chat = false, picker = "none" })
-			if orca.config.worktrees then
-				orca.config.worktrees.picker = prev_picker
-			end
-		else
-			vim.cmd.tabnew()
+			pcall(vim.cmd.tcd, vim.fn.fnameescape(entry.wt.path))
 		end
 	end
 	vim.cmd.edit(vim.fn.fnameescape(entry.abs))
@@ -669,6 +664,19 @@ local function open_files_picker(entries, opts)
 	local docs_only = opts.docs_only == true
 	local has_tree = opts.has_tree == true
 	local scope_label = opts.scope_label or "Files"
+	local split = opts.split or require("orca.split").adjacent()
+	local source_buf = vim.api.nvim_win_get_buf(split.anchor)
+	local edit_here = active_scope == "current"
+		and vim.bo[source_buf].buftype == ""
+		and not vim.wo[split.anchor].winfixbuf
+
+	local function open_selected(entry, mode)
+		if edit_here and vim.api.nvim_get_current_win() == split.anchor then
+			M.open_file(entry, { mode = mode, new_tab = false })
+		else
+			M.open_file(entry, { mode = mode, split = split })
+		end
+	end
 
 	local filtered = {}
 	for _, e in ipairs(entries or {}) do
@@ -707,7 +715,7 @@ local function open_files_picker(entries, opts)
 
 	local has_snacks, snacks = pcall(require, "snacks")
 	if has_snacks and snacks.picker then
-		snacks.picker.pick({
+		snacks.picker.pick(require("orca.split").picker({
 			title = title,
 			items = items,
 			format = function(item)
@@ -740,14 +748,14 @@ local function open_files_picker(entries, opts)
 			confirm = function(picker, item)
 				picker:close()
 				if item and item.entry then
-					M.open_file(item.entry, { mode = "smart", new_tab = active_scope ~= "current" })
+					open_selected(item.entry, "smart")
 				end
 			end,
 			actions = {
 				open_edit = function(picker, item)
 					picker:close()
 					if item and item.entry then
-						M.open_file(item.entry, { mode = "nvim", new_tab = active_scope ~= "current" })
+						open_selected(item.entry, "nvim")
 					end
 				end,
 				open_external = function(picker, item)
@@ -773,6 +781,7 @@ local function open_files_picker(entries, opts)
 					picker:close()
 					M.pick_touched_files({
 						scope = active_scope == "tree" and "current" or "tree",
+						split = opts.split,
 						docs_only = docs_only,
 					})
 				end,
@@ -788,7 +797,10 @@ local function open_files_picker(entries, opts)
 					},
 				},
 			},
-		})
+		}, {split=split}, function(chosen, dest)
+			dest.mode = dest.split and dest.split.preview and "preview" or "smart"
+			M.open_file(chosen.entry, dest)
+		end))
 		return
 	end
 
@@ -800,7 +812,7 @@ local function open_files_picker(entries, opts)
 		end,
 	}, function(choice)
 		if choice and choice.entry then
-			M.open_file(choice.entry, { mode = "smart", new_tab = active_scope ~= "current" })
+			open_selected(choice.entry, "smart")
 		end
 	end)
 end
@@ -847,11 +859,11 @@ function M.pick_touched_files(opts)
 		M.fetch_files(targets, function(entries)
 			if #entries == 0 and active_scope == "current" and has_tree then
 				cli.notify("No docs or changed files here — scanning whole tree...", vim.log.levels.INFO)
-				M.pick_touched_files({ scope = "tree", docs_only = opts.docs_only })
+				M.pick_touched_files({ scope = "tree", docs_only = opts.docs_only, split=opts.split })
 				return
 			end
 			open_files_picker(entries, {
-				scope = active_scope,
+				split = opts.split,				scope = active_scope,
 				docs_only = opts.docs_only == true,
 				has_tree = has_tree,
 				scope_label = scope_label,

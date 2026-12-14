@@ -19,8 +19,8 @@ local DEFAULT_CONFIG = {
 		sidebar = true, -- 2-pane Orca GUI layout with left bots/workspaces tree (toggle with S or <C-b>)
 		sidebar_width = 32, -- columns for left tree sidebar
 		usage_bar = true, -- dedicated 1-line bottom agent rate-limits & usage statusbar in :Orca
-		collapse_workspaces = false, -- start with the WORKSPACES worktree section collapsed (toggle with W)
-		poll_interval_ms = 3000, -- background CLI status sync while :Orca is visible & focused (async, non-blocking)
+		collapse_workspaces = true, -- start with the WORKSPACES worktree section collapsed (toggle with W)
+		poll_interval_ms = 3000, -- background CLI status sync while :Orca is in the current tab
 	},
 	worktrees = {
 		open = "tab", -- "tab" (single nvim tab per worktree) | "orca_nvim" (separate nvim in Orca)
@@ -843,7 +843,7 @@ function M.build_tab_switch_items(raw_wts)
 		table.insert(hub_badges, "!" .. total_needs)
 	end
 	if (live_sum.working or 0) > 0 then
-		table.insert(hub_badges, "●" .. live_sum.working)
+		table.insert(hub_badges, "● " .. live_sum.working)
 	end
 	local hub_status_txt = table.concat(hub_badges, " ")
 	local hub_is_cur = hub_tab ~= nil and hub_tab == cur_tp
@@ -1445,7 +1445,7 @@ function M.open_hub(tab, opts)
 		sidebar = opts.sidebar ~= nil and opts.sidebar or (hcfg.sidebar == false and false or nil),
 		sidebar_width = opts.sidebar_width or hcfg.sidebar_width or 32,
 		usage_bar = opts.usage_bar ~= nil and opts.usage_bar or (hcfg.usage_bar ~= false),
-		collapse_workspaces = opts.collapse_workspaces ~= nil and opts.collapse_workspaces or (hcfg.collapse_workspaces == true),
+		collapse_workspaces = opts.collapse_workspaces,
 		poll_interval_ms = opts.poll_interval_ms or hcfg.poll_interval_ms or 3000,
 		focus = opts.focus,
 		files_docs_only = opts.files_docs_only == true,
@@ -1724,7 +1724,7 @@ function M.setup(opts)
 	items.configure(M.config.items)
 	notify.setup(M.config.notifications)
 	register_keymaps(M.config.keymaps)
-	require("orca.split").setup(M.config.keymaps)
+	require("orca.split").setup()
 	local km = M.config.keymaps
 	if type(km) == "table" and km.enabled ~= false and type(km.prefix) == "string" and km.prefix ~= "" and type(km.jump) == "string" and km.jump ~= "" then
 		notify.set_jump_hint(km.prefix .. km.jump)
@@ -1939,6 +1939,7 @@ function M.setup(opts)
 
 	local split = require("orca.split")
 	vim.api.nvim_create_user_command("OrcaSplit", split.command, split.command_opts)
+	vim.api.nvim_create_user_command("OrcaPane", split.pane_command, split.pane_command_opts)
 
 	vim.api.nvim_create_user_command("OrcaSidebar", function()
 		M.toggle_sidebar()

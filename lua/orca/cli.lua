@@ -31,6 +31,16 @@ function M.strip_nil(val)
 	return val
 end
 
+local function decode_orca_error(output)
+	if type(output) ~= "string" or output == "" then
+		return
+	end
+	local ok, decoded = pcall(vim.json.decode, output)
+	if ok and type(decoded) == "table" and decoded.ok == false and type(decoded.error) == "table" then
+		return M.strip_nil(decoded.error)
+	end
+end
+
 function M.run(args, cb, opts)
 	opts = opts or {}
 	local bin = M.orca_bin()
@@ -57,6 +67,12 @@ function M.run(args, cb, opts)
 				local err = vim.trim((res.stderr or "") ~= "" and res.stderr or (res.stdout or ""))
 				if res.signal == 15 or res.code == 124 then
 					err = err ~= "" and err or "orca command timed out"
+				else
+					local detail = decode_orca_error(res.stdout) or decode_orca_error(res.stderr)
+					if detail then
+						cb(nil, detail.message or "orca command failed", detail)
+						return
+					end
 				end
 				cb(nil, err ~= "" and err or ("orca exited with code " .. res.code))
 				return
@@ -68,8 +84,8 @@ function M.run(args, cb, opts)
 			end
 			decoded = M.strip_nil(decoded)
 			if decoded.ok == false then
-				local msg = decoded.error and decoded.error.message or "orca command failed"
-				cb(nil, msg)
+				local detail = type(decoded.error) == "table" and decoded.error or nil
+				cb(nil, detail and detail.message or "orca command failed", detail)
 				return
 			end
 			cb(decoded.result or decoded, nil)
@@ -603,6 +619,16 @@ local function bind_mention_keys(buf, win, opts, m)
 	end, m)
 end
 
+local chat_pairs = {}
+
+function M.chat_pair(buf)
+	local pair = chat_pairs[buf]
+	if pair and pair.is_alive() and vim.api.nvim_win_is_valid(pair.parent)
+		and vim.api.nvim_win_get_buf(pair.parent) == pair.transcript then
+		return pair
+	end
+end
+
 --- Open a docked inline reply box directly below `parent_win` (no floating pane, zero autocomplete popups).
 --- `<C-s>` (Insert & Normal) submits; `<CR>` / `<C-j>` / `<S-CR>` insert a newline; `@` picks files/skills/items; `<C-k>` focuses transcript.
 function M.open_inline_input(parent_win, opts)
@@ -618,33 +644,39 @@ function M.open_inline_input(parent_win, opts)
 	end
 
 	local height = math.max(3, math.min(8, tonumber(opts.height) or 4))
-	local ok_win, win = pcall(vim.api.nvim_open_win, buf, opts.focus == true, {
-		split = "below",
-		win = parent_win,
-		height = height,
-	})
-	if not ok_win or not win then
+	local win
+	local box = { buf = buf, parent = parent_win, transcript = vim.api.nvim_win_get_buf(parent_win) }
+	local cursor
+	local function mount(focus)
+		local ok, opened = pcall(vim.api.nvim_open_win, buf, focus, {
+			split = "below",
+			win = parent_win,
+			height = height,
+		})
+		if not ok then return false end
+		win = opened
+		box.win = win
+		vim.bo[buf].bufhidden = "wipe"
+		vim.wo[win].wrap = true
+		vim.wo[win].linebreak = true
+		vim.wo[win].number = false
+		vim.wo[win].relativenumber = false
+		vim.wo[win].signcolumn = "no"
+		vim.wo[win].foldcolumn = "0"
+		vim.wo[win].cursorline = false
+		vim.wo[win].winfixheight = true
+		pcall(function()
+			vim.wo[win].winfixbuf = true
+		end)
+		pcall(function()
+			vim.wo[win].statuscolumn = "%{v:lnum==1?' ▸ ':'   '}"
+		end)
+		if cursor then pcall(vim.api.nvim_win_set_cursor, win, cursor) end
+		return true
+	end
+	if not mount(opts.focus == true) then
 		pcall(vim.api.nvim_buf_delete, buf, { force = true })
 		return nil
-	end
-
-	vim.wo[win].wrap = true
-	vim.wo[win].linebreak = true
-	vim.wo[win].number = false
-	vim.wo[win].relativenumber = false
-	vim.wo[win].signcolumn = "no"
-	vim.wo[win].foldcolumn = "0"
-	vim.wo[win].cursorline = false
-	vim.wo[win].winfixheight = true
-	pcall(function()
-		vim.wo[win].winfixbuf = true
-	end)
-	pcall(function()
-		vim.wo[win].statuscolumn = "%{v:lnum==1?' ▸ ':'   '}"
-	end)
-
-	local function esc_wb(s)
-		return (tostring(s or ""):gsub("%%", "%%%%"))
 	end
 
 	local current_label = opts.label or "Agent"
@@ -669,17 +701,10 @@ function M.open_inline_input(parent_win, opts)
 		if not is_alive() then
 			return
 		end
-		if current_notice then
-			vim.wo[win].winbar = "%#DiagnosticWarn# ⚠️ "
-				.. esc_wb(current_notice)
-				.. " %#WinBar# "
-				.. esc_wb(current_label)
-				.. "%<%#WinBar#%=%#Comment# <C-k>+O:Orca · <C-s>:queue "
-		else
-			vim.wo[win].winbar = "%#OrcaBrand# ✏️ Reply %#WinBar# "
-				.. esc_wb(current_label)
-				.. "%<%#WinBar#%=%#Comment# @:mention · <C-s>:send · <CR>:nl · <C-k>:chat "
-		end
+		local label = current_notice and ("⚠ " .. current_notice .. " · ") or "Reply "
+		local action = current_notice and " <C-s>:queue" or " <C-s>:send"
+		local long = current_notice and " <C-k>+O:Orca ·" .. action or " @:mention ·" .. action .. " · <CR>:nl · <C-k>:chat"
+		vim.wo[win].winbar = require("orca.header").bar(win, label .. current_label, "", {long, action}, current_notice and "DiagnosticWarn" or "WinBar")
 	end
 
 	local function close()
@@ -742,8 +767,9 @@ function M.open_inline_input(parent_win, opts)
 		end
 	end
 
+	local submitting = false
 	local function submit()
-		if not vim.api.nvim_buf_is_valid(buf) then
+		if submitting or not vim.api.nvim_buf_is_valid(buf) then
 			return
 		end
 		local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
@@ -751,11 +777,18 @@ function M.open_inline_input(parent_win, opts)
 		if text == "" then
 			return
 		end
-		clear()
-		vim.cmd("stopinsert")
-		if opts.on_submit then
-			opts.on_submit(text)
+		if not opts.on_submit then
+			return
 		end
+		local draft_tick = vim.api.nvim_buf_get_changedtick(buf)
+		submitting = true
+		vim.cmd("stopinsert")
+		opts.on_submit(text, function(ok)
+			submitting = false
+			if ok and vim.api.nvim_buf_is_valid(buf) and vim.api.nvim_buf_get_changedtick(buf) == draft_tick then
+				clear()
+			end
+		end)
 	end
 
 	local function insert_newline()
@@ -801,20 +834,54 @@ function M.open_inline_input(parent_win, opts)
 	end, m)
 
 	set_label(current_label)
+	local event = vim.api.nvim_create_autocmd({"WinEnter", "WinResized", "VimResized"}, {
+		callback = function()
+			if is_alive() then set_label(current_label) end
+		end,
+	})
+	vim.api.nvim_create_autocmd("BufWipeout", {
+		buffer = buf,
+		once = true,
+		callback = function()
+			vim.api.nvim_del_autocmd(event)
+			chat_pairs[buf] = nil
+			if chat_pairs[box.transcript] == box then chat_pairs[box.transcript] = nil end
+		end,
+	})
 	if opts.focus and #vim.api.nvim_list_uis() > 0 then
 		vim.cmd("startinsert!")
 	end
 
-	return {
-		buf = buf,
-		win = win,
-		is_alive = is_alive,
-		set_label = set_label,
-		append_lines = append_lines,
-		focus = focus,
-		clear = clear,
-		close = close,
-	}
+	box.is_alive = is_alive
+	box.set_label = set_label
+	box.append_lines = append_lines
+	box.focus = focus
+	box.clear = clear
+	box.close = close
+
+	-- Detach only the window. Keep the buffer and pending send callback together.
+	function box.hide()
+		if not is_alive() then return end
+		cursor = vim.api.nvim_win_get_cursor(win)
+		height = vim.api.nvim_win_get_height(win)
+		vim.bo[buf].bufhidden = "hide"
+		if not pcall(vim.api.nvim_win_hide, win) then
+			vim.bo[buf].bufhidden = "wipe"
+		end
+	end
+
+	function box.show()
+		if is_alive() then return true end
+		if not vim.api.nvim_buf_is_valid(buf) or not vim.api.nvim_win_is_valid(parent_win) then return false end
+		if not mount(false) then return false end
+		bind_mention_keys(buf, win, opts, m)
+		set_label(current_label)
+		return true
+	end
+
+	chat_pairs[buf] = box
+	chat_pairs[box.transcript] = box
+	return box
 end
 
 --- Open a centered multi-line composer float (<C-s> submits, q/<Esc> cancels).

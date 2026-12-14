@@ -533,28 +533,31 @@ local function message_bot_about_mr(mr)
 	end)
 end
 
+function M.open_preview(mr, opts)
+	local items = require("orca.items")
+	local attachment = items.parse_mr_url(mr.web_url)
+	if not attachment then
+		cli.notify("Could not resolve MR/PR URL for " .. mr.ref_label, vim.log.levels.WARN)
+		return
+	end
+	attachment.kind = "mr"
+	attachment.ref = attachment.ref_label
+	attachment.source_branch = mr.source_branch
+	attachment.target_branch = mr.target_branch
+	items.open_attachment(attachment, opts)
+end
+
 local function show_mrs_picker(mrs, picker_opts)
 	picker_opts = picker_opts or {}
 	local active_scope = picker_opts.scope or "tree"
 	local has_family = picker_opts.has_family == true
 	local scope_name = picker_opts.scope_name or "All"
 	local function open_selected(mr)
-		local split = picker_opts.split
-		if not split then
+		if picker_opts.split then
+			M.open_preview(mr, { split = picker_opts.split })
+		else
 			M.open_diffview(mr.wt.path, mr.target_branch)
-			return
 		end
-		local items = require("orca.items")
-		local attachment = items.parse_mr_url(mr.web_url)
-		if not attachment then
-			cli.notify("Could not resolve MR/PR URL for " .. mr.ref_label, vim.log.levels.WARN)
-			return
-		end
-		attachment.kind = "mr"
-		attachment.ref = attachment.ref_label
-		attachment.source_branch = mr.source_branch
-		attachment.target_branch = mr.target_branch
-		items.open_attachment(attachment, { split = split })
 	end
 
 	if #mrs == 0 then
@@ -578,12 +581,12 @@ local function show_mrs_picker(mrs, picker_opts)
 		"Orca MRs: %s (%d) · <CR> %s · <C-l> lazygit · <C-b> browser · <C-m> bot · <C-r> refresh",
 		scope_name,
 		#items,
-		picker_opts.split and "open split" or "diffview"
+		picker_opts.split and "open summary" or "diffview"
 	)
 
 	local has_snacks, snacks = pcall(require, "snacks")
 	if has_snacks and snacks.picker then
-		snacks.picker.pick({
+		snacks.picker.pick(require("orca.split").picker({
 			title = title,
 			items = items,
 			preview = "preview",
@@ -648,7 +651,9 @@ local function show_mrs_picker(mrs, picker_opts)
 					},
 				},
 			},
-		})
+		}, picker_opts, function(chosen, dest)
+			M.open_preview(chosen.mr, dest)
+		end))
 		return
 	end
 

@@ -1204,6 +1204,17 @@ end
 --- Shared fold memory across :Orca hub and per-tab Orca sidebars.
 M.shared_collapsed = {}
 
+-- Initialize once so refreshes never undo a manual W toggle.
+function M.init_workspace_fold(folds, initial)
+	if folds["sec:workspaces"] ~= nil then
+		return
+	end
+	if initial == nil then
+		initial = require("orca").config.hub.collapse_workspaces
+	end
+	folds["sec:workspaces"] = initial ~= false
+end
+
 local function get_hl(name)
 	local ok, hl = pcall(vim.api.nvim_get_hl, 0, { name = name, link = false })
 	return ok and type(hl) == "table" and hl or {}
@@ -1376,7 +1387,7 @@ function M.render_lines(rows, opts)
 					sbadge = string.format("[%d!]", st.needs)
 					shl = "OrcaTreeNeedsYou"
 				elseif (st.working or 0) > 0 then
-					sbadge = string.format("●%d", st.working)
+					sbadge = string.format("● %d", st.working)
 					shl = "OrcaTreeWorking"
 				end
 				if sbadge ~= "" then
@@ -1432,7 +1443,7 @@ function M.render_lines(rows, opts)
 				badge = "!reply"
 				badge_hl = "OrcaTreeNeedsYou"
 			elseif (st.working or 0) > 1 then
-				badge = string.format("⟳%d", st.working)
+				badge = string.format("⟳ %d", st.working)
 				badge_hl = "OrcaTreeWorking"
 			elseif st.state == "working" and not is_agg then
 				badge = "run"

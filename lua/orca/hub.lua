@@ -255,6 +255,20 @@ end
 
 -- Track active singleton hub instance and session-level sidebar/fold preferences.
 local active_hub = nil
+local hubs_by_buf = {}
+
+local function hub_in_window(win)
+	local hub = hubs_by_buf[vim.api.nvim_win_get_buf(win)]
+	if hub and hub.is_alive() and hub.win == win then
+		return hub
+	end
+	for _, candidate in pairs(hubs_by_buf) do
+		local reply = candidate.get_chat_input()
+		if candidate.is_alive() and reply and reply.win == win then
+			return candidate
+		end
+	end
+end
 local saved_collapsed = {}
 local saved_sidebar_open = nil
 
@@ -289,18 +303,38 @@ function M.get_cached_items()
 end
 
 function M.get_worktree(tabpage)
+	local focused = hub_in_window(vim.api.nvim_get_current_win())
+	if focused and focused.tabpage == tabpage then
+		return focused.get_worktree()
+	end
 	if active_hub and M.get_tabpage() == tabpage then
 		return active_hub.get_worktree()
 	end
 end
 
 function M.get_chat_windows(win)
-	if active_hub and active_hub.is_alive() then
-		local reply = active_hub.get_chat_input()
-		if reply and reply.is_alive() and (win == active_hub.win or win == reply.win) then
-			return active_hub.win, reply
+	local hub = hub_in_window(win)
+	if hub then
+		local reply = hub.get_chat_input()
+		if reply and reply.is_alive() then
+			return hub.win, reply
 		end
 	end
+end
+
+function M.duplicate_window(win, buf)
+	local tabpage = vim.api.nvim_win_get_tabpage(win)
+	local hub = hubs_by_buf[buf]
+	if hub and hub.tabpage == tabpage and hub.is_alive() and hub.win ~= win then
+		return hub.duplicate(win)
+	end
+	for _, candidate in pairs(hubs_by_buf) do
+		local reply = candidate.get_chat_input()
+		if candidate.tabpage == tabpage and candidate.is_alive() and reply and reply.buf == buf and reply.win ~= win then
+			return candidate.duplicate(win)
+		end
+	end
+	return false
 end
 
 function M.reset_live_state()
@@ -347,8 +381,10 @@ function M.on_event(evt)
 		if res.usage_changed then
 			pcall(usage_mod.refresh_all_bars)
 		end
-		if active_hub and active_hub.is_alive() and active_hub.handle_event then
-			pcall(active_hub.handle_event, evt, res)
+		for _, hub in pairs(hubs_by_buf) do
+			if hub.is_alive() then
+				pcall(hub.handle_event, evt, res)
+			end
 		end
 	end
 
@@ -371,6 +407,8 @@ local function open_help_float(tab_id)
 		"## Layout & Navigation",
 		"- `S` / `<C-b>` — Hide or show the left Orca sidebar tree",
 		"- `<C-h>` / `<C-l>` — Focus left tree / right detail pane",
+		"- `<CR>` here · `<C-v>` right · `<C-s>` below · `<C-t>` tab · `p` preview (references and documents)",
+		"- `q` returns from Orca details · `<C-^>` returns from a file (alternate buffer)",
 		"- `1`..`6` / `<Tab>` / `<S-Tab>` — Switch views (Items, MRs, Chat, Agents, Bot, Files)",
 		"- `B` — Fuzzy-switch active bot / program tree (or All Workspaces)",
 		"- `/` — Open full fuzzy `Snacks.picker` for current view",
@@ -383,7 +421,7 @@ local function open_help_float(tab_id)
 		"## Left Sidebar Tree",
 		"- `j` / `k` — Move cursor (no auto-load; press `<CR>` to load)",
 		"- `]n` / `[n` — Jump cursor to next / previous needs-you row",
-		"- `<CR>` — Load selected worktree / bot into Tab `3 Chat` + inline reply (stays in `:Orca`), or toggle fold on section/repo",
+		"- `<CR>` — Open worktree / bot Chat without changing folds, or toggle a section/repo heading",
 		"- `e` — Open worktree in a full 3-pane code tab (`[Orca Sidebar | Dir Tree 50% | Live Chat 50%]`)",
 		"- `P` — Pin / unpin hovered workspace in `⭐ FREQUENT` (`<leader>o1`..`5` instant jump)",
 		"- `m` — Reply to selected bot / worktree's active agent (multi-line composer)",
@@ -397,22 +435,24 @@ local function open_help_float(tab_id)
 	local per_tab = {
 		items = {
 			"## Items View",
-			"- `<CR>` — Inspect item detail, questions & attachments (`a` answers, `<CR>`/`o` opens MR or doc in new tab)",
-			"- `o` — Quickly open attached MR, markdown doc, or worker report in a new Neovim tab",
+			"- `<CR>` — Inspect item detail, questions & attachments (`a` answers, `<CR>`/`o` opens MR or doc here)",
+			"- `o` — Quickly open attached MR, markdown doc, or worker report",
 			"- `b` — Open attached MR / URL in browser",
 			"- `O` — Focus this item's bot chat in Orca GUI",
 			"- `n` — Toggle `needs-you` filter",
 		},
 		mrs = {
 			"## MRs View",
-			"- `<CR>` / `d` — Open `DiffviewOpen origin/<target>...HEAD`",
+			"- `<CR>` — Open the MR/PR summary in this pane",
+			"- `d` — Open the unified diff in a split",
+			"- `D` — Open `DiffviewOpen origin/<target>...HEAD`",
 			"- `L` / `l` — Open floating `lazygit -p <path>`",
 			"- `b` — Open MR/PR URL in browser",
 			"- `m` — Message tree bot about this MR",
 		},
 		chat = {
 			"## Chat View",
-			"- `i` / `m` — Focus inline reply box (`<CR>` sends, `<C-j>` newline, `<C-k>` back to transcript)",
+			"- `i` / `m` — Focus inline reply box (`<C-s>` sends, `<CR>` newline, `<C-k>` back to transcript)",
 			"- `<CR>` / `gf` — Open file (`file://` URI or `path:line`) or MR link under cursor (`gF` opens in new tab)",
 			"- `v` / `V` + `<CR>` (or `r`) — Quote selected response lines straight into the reply box",
 			"- `N` — Launch a new agent chat (pick agent, model, effort)",
@@ -427,7 +467,7 @@ local function open_help_float(tab_id)
 		},
 		bot = {
 			"## Bot View (Soul, Memory, Automations, Tools)",
-			"- `<CR>` on file/fact — Open `SOUL.md` / `MEMORY.md` / `memory/*.md` in a new tab",
+			"- `<CR>` on file/fact — Open `SOUL.md` / `MEMORY.md` / `memory/*.md` in a split",
 			"- `x` on memory fact — Forget fact via `orca bot memory forget`",
 			"- `<CR>` on automation — Inspect prompt & recent runs",
 			"- `p` on automation — Run automation now",
@@ -437,7 +477,7 @@ local function open_help_float(tab_id)
 		},
 		files = {
 			"## Files & Agent Docs View (Markdown, HTML, PDF, CSV, Git Changes, Artifacts)",
-			"- `<CR>` — Smart open (`.md`/`.csv`/code in Neovim tab; `.html`/`.pdf`/images/artifacts in browser/viewer)",
+			"- `<CR>` — Smart open (`.md`/`.csv`/code in this pane; `.html`/`.pdf`/images/artifacts in browser/viewer)",
 			"- `p` — Quick read-only floating preview (`e` edit, `b` browser, `O` Orca GUI)",
 			"- `e` — Force open/edit raw file in Neovim tab",
 			"- `b` — Open rendered in browser / system viewer",
@@ -462,7 +502,7 @@ end
 --- Supports deep-linking via `opts.workspace_id`, `opts.bot_name`, `opts.node_id`, `opts.session_id`, `opts.chat_label`.
 function M.open(opts)
 	opts = opts or {}
-	local layout = opts.layout or "tab" -- "tab" | "float"
+	local layout = opts.window and "pane" or opts.layout or "tab"
 	local requested_tab = opts.tab == "worktrees" and nil or opts.tab
 	local initial_tab = TAB_INDEX[requested_tab] or 1
 	local sidebar_pref = opts.sidebar
@@ -477,15 +517,22 @@ function M.open(opts)
 		or (opts.tab == "worktrees" and "tree")
 		or (has_deep_link and "detail")
 		or (sidebar_enabled and not requested_tab and "tree" or "detail")
-	local cwd = vim.uv.cwd() or ""
+	local cwd = opts.cwd or vim.uv.cwd() or ""
 
 	-- Reuse existing live hub if already open (sticky tab behavior)
-	if active_hub and active_hub.is_alive() and active_hub.layout == layout then
-		active_hub.focus(requested_tab and initial_tab or nil, cwd, opts.focus, opts)
-		return
-	end
-	if active_hub and active_hub.is_alive() then
-		active_hub.close()
+	if not opts.window then
+		local focused = hub_in_window(vim.api.nvim_get_current_win())
+		if focused and focused.layout == "pane" then
+			focused.focus(requested_tab and initial_tab or nil, cwd, opts.focus, opts)
+			return
+		end
+		if active_hub and active_hub.is_alive() and active_hub.layout == layout then
+			active_hub.focus(requested_tab and initial_tab or nil, cwd, opts.focus, opts)
+			return
+		end
+		if active_hub and active_hub.is_alive() then
+			active_hub.close()
+		end
 	end
 
 	local state = {
@@ -512,7 +559,6 @@ function M.open(opts)
 		bg_err = nil,
 		refresh_debounce = nil,
 		tree_move_timer = nil,
-		has_focus = true,
 		ctx_seq = 0,
 		current_wt = nil,
 		selected_wt = nil,
@@ -563,10 +609,11 @@ function M.open(opts)
 		pinned_context = false,
 		row_map = {},
 	}
-
-	if opts.collapse_workspaces == true and state.collapsed["sec:workspaces"] == nil then
-		state.collapsed["sec:workspaces"] = true
+	if opts.snapshot then
+		state = vim.tbl_extend("force", state, opts.snapshot)
 	end
+
+	tree_mod.init_workspace_fold(state.collapsed, opts.collapse_workspaces)
 
 	setup_highlights()
 
@@ -578,7 +625,8 @@ function M.open(opts)
 	vim.bo[buf].filetype = "orca"
 	vim.bo[buf].modifiable = false
 	vim.b[buf].barbecue_entries = nil
-	pcall(vim.api.nvim_buf_set_name, buf, "orca://hub")
+	local hub_uri = layout == "pane" and ("orca://hub/" .. buf) or "orca://hub"
+	pcall(vim.api.nvim_buf_set_name, buf, hub_uri)
 
 	local tree_buf = nil
 	local tree_win = nil
@@ -613,6 +661,10 @@ function M.open(opts)
 			footer = " 1-6 / Tab: switch · /: picker · R: refresh · g?: help · q: close ",
 			footer_pos = "center",
 		})
+	elseif layout == "pane" then
+		win = opts.window
+		tabpage = vim.api.nvim_win_get_tabpage(win)
+		vim.api.nvim_win_set_buf(win, buf)
 	else
 		vim.cmd.tabnew()
 		win = vim.api.nvim_get_current_win()
@@ -744,6 +796,7 @@ function M.open(opts)
 
 	local function close()
 		stop_all_timers()
+		hubs_by_buf[buf] = nil
 		if active_hub and active_hub.buf == buf then
 			active_hub = nil
 		end
@@ -762,7 +815,7 @@ function M.open(opts)
 		if tree_buf and vim.api.nvim_buf_is_valid(tree_buf) then
 			pcall(vim.api.nvim_buf_delete, tree_buf, { force = true })
 		end
-		if vim.api.nvim_win_is_valid(win) then
+		if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == buf then
 			if layout == "tab" and #vim.api.nvim_list_tabpages() == 1 then
 				vim.cmd.enew()
 				if vim.api.nvim_buf_is_valid(buf) then
@@ -778,6 +831,12 @@ function M.open(opts)
 		if layout == "float" then
 			close()
 		end
+	end
+
+	local function open_beside()
+		local split = require("orca.split").adjacent(win)
+		leave_for_action()
+		return split
 	end
 
 	local function configure_tree_win(w)
@@ -844,6 +903,9 @@ function M.open(opts)
 	end
 
 	local function toggle_sidebar()
+		if layout ~= "tab" then
+			return
+		end
 		if is_tree_open() then
 			saved_sidebar_open = false
 			close_sidebar()
@@ -937,7 +999,7 @@ function M.open(opts)
 		if id == "mrs" and state.mrs_data then
 			return string.format("(%d)", #state.mrs_data)
 		elseif id == "chat" and state.chat_data and state.chat_data.state then
-			return state.chat_data.state == "working" and "[⟳]" or ("[" .. state.chat_data.state .. "]")
+			return "[" .. state.chat_data.state .. "]"
 		elseif id == "agents" and state.agents_data then
 			return string.format("(%d)", #state.agents_data)
 		elseif id == "bot" and state.bot_data then
@@ -968,7 +1030,7 @@ function M.open(opts)
 			}
 		elseif id == "mrs" then
 			return {
-				{ "<CR>", "diff" },
+				{ "<CR>", "summary" }, { "d", "diff" },
 				{ "L", "lazygit" },
 				{ "b", "browser" },
 				{ "m", "ask bot" },
@@ -1041,7 +1103,7 @@ function M.open(opts)
 		elseif gs and (gs.needs or 0) > 0 then
 			status_pill = string.format(" %%#OrcaTreeNeedsYou#!%d%%#WinBar#", gs.needs)
 		elseif gs and (gs.working or 0) > 0 then
-			status_pill = string.format(" %%#OrcaTreeWorking#●%d%%#WinBar#", gs.working)
+			status_pill = string.format(" %%#OrcaTreeWorking#● %d%%#WinBar#", gs.working)
 		else
 			local age = tree_mod.push_age_sec(live_state)
 			if age ~= nil and age < 120 then
@@ -1055,25 +1117,9 @@ function M.open(opts)
 		if not is_alive() then
 			return
 		end
-		local parts = {}
-		if not is_tree_open() then
-			table.insert(parts, "%#OrcaBrand# 🐋 Orca %#WinBar# ")
-		else
-			table.insert(parts, " ")
-		end
-		for i, t in ipairs(TABS) do
-			local is_active = i == state.tab
-			local badge = tab_badge(t.id, is_active)
-			local label = badge ~= "" and (t.label .. " " .. badge) or t.label
-			local is_alert = t.id == "items" and badge:find("!", 1, true) ~= nil
-			local hl = is_active and "%#OrcaTabActive#" or (is_alert and "%#OrcaTabAlert#" or "%#OrcaTabInactive#")
-			table.insert(parts, hl .. " " .. esc_statusline(label) .. " %#WinBar#")
-		end
-		local ctx = active_context_label()
 		local active_id = TABS[state.tab].id
-		-- Place %< after all tabs so narrow terminals truncate the right-side context pill, NEVER the 1 Items (!) alert tab.
-		table.insert(parts, string.format("%%<%%=%%#OrcaCtx# %s %%#WinBar#", esc_statusline(ctx)))
-		vim.wo[win].winbar = table.concat(parts, "")
+		local ctx = active_id == "chat" and (state.chat_label or state.session_label) or active_context_label()
+		vim.wo[win].winbar = require("orca.header").hub(win, TABS, state.tab, tab_badge, ctx, not is_tree_open())
 
 		if layout == "float" then
 			vim.api.nvim_win_set_config(win, {
@@ -1167,7 +1213,7 @@ function M.open(opts)
 							sbadge = string.format("[%d!]", st.needs)
 							shl = "OrcaTreeNeedsYou"
 						elseif (st.working or 0) > 0 then
-							sbadge = string.format("●%d", st.working)
+							sbadge = string.format("● %d", st.working)
 							shl = "OrcaTreeWorking"
 						end
 						if sbadge ~= "" then
@@ -1225,7 +1271,7 @@ function M.open(opts)
 						badge = "!reply"
 						badge_hl = "OrcaTreeNeedsYou"
 					elseif (st.working or 0) > 1 then
-						badge = string.format("⟳%d", st.working)
+						badge = string.format("⟳ %d", st.working)
 						badge_hl = "OrcaTreeWorking"
 					elseif st.state == "working" and not is_agg then
 						badge = "run"
@@ -1346,7 +1392,7 @@ function M.open(opts)
 			end
 		end
 
-		local win_w = math.max(40, vim.api.nvim_win_get_width(win) - 4)
+		local win_w = math.max(1, vim.api.nvim_win_get_width(win) - 4)
 		local active_id = TABS[state.tab].id
 		local context_name = active_context_label()
 
@@ -1354,6 +1400,7 @@ function M.open(opts)
 		local ribbon = "  "
 		local ribbon_segs = {}
 		for _, pair in ipairs(tab_hints(active_id)) do
+			if vim.fn.strdisplaywidth(ribbon .. " " .. pair[1] .. "  " .. pair[2]) > win_w then break end
 			local key_chunk = " " .. pair[1] .. " "
 			local ks = #ribbon
 			ribbon = ribbon .. key_chunk
@@ -1635,7 +1682,7 @@ function M.open(opts)
 			else
 				local bd = state.bot_data
 
-				add_line("  FILES  (<CR> edit in new tab)", { { 0, -1, "Title" } })
+				add_line("  FILES  (<CR> edit in split)", { { 0, -1, "Title" } })
 				if #bd.files == 0 then
 					add_line("    (no bot folder files in this workspace)", { { 0, -1, "Comment" } })
 				else
@@ -1920,7 +1967,7 @@ function M.open(opts)
 	local load_chat
 
 	local function start_chat_poll()
-		if state.chat_timer or not is_visible() then
+		if state.chat_timer or not is_visible() or TABS[state.tab].id ~= "chat" then
 			return
 		end
 		state.chat_timer = vim.uv.new_timer()
@@ -1943,6 +1990,7 @@ function M.open(opts)
 			render()
 			return
 		end
+		start_chat_poll()
 		if state.chat_in_flight then
 			return
 		end
@@ -1970,9 +2018,9 @@ function M.open(opts)
 			if err then
 				if not is_poll then
 					state.chat_err = err
+					state.chat_sig = ""
 					render()
 				end
-				stop_chat_poll()
 				return
 			end
 			state.chat_err = nil
@@ -1989,6 +2037,11 @@ function M.open(opts)
 			local lines = chat.format_chat_entries(res, { session_id = target_sid })
 			local sig = target_sid .. ":" .. st .. ":" .. tostring(pending_q or "") .. ":" .. table.concat(lines, "\n")
 			state.chat_data = res
+			if st == "working" then
+				state.chat_grace_polls = 0
+			elseif is_poll and state.chat_grace_polls > 0 then
+				state.chat_grace_polls = state.chat_grace_polls - 1
+			end
 			local still_working = is_chat_effectively_working()
 			if still_working then
 				if not state.chat_working_since then
@@ -2005,17 +2058,6 @@ function M.open(opts)
 				start_chat_anim()
 			else
 				stop_chat_anim()
-			end
-			if is_visible() and TABS[state.tab].id == "chat" and (st == "working" or pending_q ~= nil or chat.has_queued_messages(target_sid)) then
-				if st == "working" then
-					state.chat_grace_polls = 0
-				end
-				start_chat_poll()
-			elseif is_visible() and TABS[state.tab].id == "chat" and state.chat_grace_polls > 0 then
-				state.chat_grace_polls = state.chat_grace_polls - 1
-				start_chat_poll()
-			else
-				stop_chat_poll()
 			end
 		end)
 	end
@@ -2173,11 +2215,14 @@ function M.open(opts)
 		end
 	end
 
-	local function send_chat_reply_text(input)
+	local function send_chat_reply_text(input, finish)
 		local target_sid = state.chat_session_id or state.session_id
 		local target_label = state.chat_label or state.session_label or state.bot_name or active_context_label()
 		if not target_sid then
 			cli.notify("No active agent chat selected — pick a bot/workspace on the left or press /", vim.log.levels.WARN)
+			if finish then
+				finish(false)
+			end
 			return
 		end
 		if chat.has_pending_question(state.chat_data) then
@@ -2186,7 +2231,19 @@ function M.open(opts)
 				vim.log.levels.WARN
 			)
 		end
-		chat.send_to_session(target_sid, target_label, input, function(ok, req_id)
+		chat.send_to_session(target_sid, target_label, input, function(ok, req_id, kind)
+			if finish then
+				finish(ok)
+			end
+			if not is_alive() or (state.chat_session_id or state.session_id) ~= target_sid then
+				return
+			end
+			if kind == "terminal" then
+				if ok and TABS[state.tab].id == "chat" then
+					load_chat(true)
+				end
+				return
+			end
 			if ok then
 				state.chat_data = state.chat_data or { entries = {} }
 				if not chat.has_pending_question(state.chat_data) then
@@ -2227,17 +2284,18 @@ function M.open(opts)
 	end
 
 	local function sync_chat_input(focus_insert)
-		if layout ~= "tab" or not is_alive() then
+		if layout == "float" or not is_alive() then
 			close_chat_input()
 			return
 		end
 		if TABS[state.tab].id ~= "chat" then
-			close_chat_input()
+			if chat_input_box then chat_input_box.hide() end
 			return
 		end
 		local target_label = state.chat_label or state.session_label or state.bot_name or active_context_label()
 		local pending_q = chat.has_pending_question(state.chat_data)
-		if chat_input_box and chat_input_box.is_alive() then
+		if chat_input_box and vim.api.nvim_buf_is_valid(chat_input_box.buf) then
+			if not chat_input_box.show() then return end
 			chat_input_box.set_label(target_label, pending_q and "Prompt pending in Orca" or false)
 			if focus_insert then
 				chat_input_box.focus(true)
@@ -2245,7 +2303,7 @@ function M.open(opts)
 			return
 		end
 		chat_input_box = cli.open_inline_input(win, {
-			name = "orca://hub-input",
+			name = layout == "pane" and ("orca://hub-input/" .. buf) or "orca://hub-input",
 			height = 4,
 			label = target_label,
 			notice = pending_q and "Prompt pending in Orca" or nil,
@@ -2407,13 +2465,13 @@ function M.open(opts)
 	end
 
 	local function start_bg_poll()
-		if state.bg_timer or not is_visible() or not state.has_focus then
+		if state.bg_timer or not is_visible() then
 			return
 		end
 		state.bg_timer = vim.uv.new_timer()
 		state.bg_timer:start(poll_interval_ms, poll_interval_ms, function()
 			vim.schedule(function()
-				if not is_visible() or not state.has_focus then
+				if not is_visible() then
 					stop_bg_poll()
 					return
 				end
@@ -2473,7 +2531,7 @@ function M.open(opts)
 			cli.notify("No active agent chat for " .. tostring(target_label or "selection"), vim.log.levels.WARN)
 			return
 		end
-		if layout == "tab" and is_alive() then
+		if layout ~= "float" and is_alive() then
 			if switch_to_chat or TABS[state.tab].id ~= "chat" then
 				state.chat_session_id = target_sid
 				state.chat_label = target_label
@@ -2809,7 +2867,7 @@ function M.open(opts)
 		end)
 	end
 
-	active_hub = {
+	local handle = {
 		buf = buf,
 		win = win,
 		tree_buf = tree_buf,
@@ -2827,6 +2885,25 @@ function M.open(opts)
 		end,
 		get_chat_input = function()
 			return chat_input_box
+		end,
+		duplicate = function(target_win)
+			local snapshot = {}
+			for _, key in ipairs({
+				"current_wt", "all_wts", "selected_wt", "selected_node_id", "selected_repo", "selected_repo_wts",
+				"family_root", "family_wts", "pinned_context", "bot_name", "session_id", "session_label",
+				"chat_session_id", "chat_label", "chat_data", "items_scope", "items_only_needs", "items_data",
+				"mrs_scope", "mrs_data", "agents_scope", "agents_data", "bot_auto_scope", "bot_data",
+				"files_scope", "files_docs_only", "files_data",
+			}) do
+				snapshot[key] = state[key]
+			end
+			M.open({
+				window = target_win,
+				cwd = state.cwd,
+				tab = TABS[state.tab].id,
+				snapshot = vim.deepcopy(snapshot),
+			})
+			return true
 		end,
 		close = close,
 		toggle_sidebar = toggle_sidebar,
@@ -2915,6 +2992,10 @@ function M.open(opts)
 			end
 		end,
 	}
+	hubs_by_buf[buf] = handle
+	if layout ~= "pane" then
+		active_hub = handle
+	end
 
 	-- Detail pane keymaps
 	local map_opts = { buffer = buf, nowait = true, silent = true }
@@ -2954,10 +3035,12 @@ function M.open(opts)
 			pick_bot_context()
 			return
 		end
+		local source = require("orca.split").destination(win, "current").split
 		leave_for_action()
 		local orca = require("orca")
 		if id == "items" then
 			orca.pick_items({
+				split = source,
 				scope = state.items_scope,
 				only_needs_you = state.items_only_needs,
 				bot_name = state.bot_name,
@@ -2966,6 +3049,7 @@ function M.open(opts)
 		elseif id == "mrs" then
 			local scope_name = state.mrs_scope == "tree" and active_context_label() or "All"
 			orca.pick_mrs({
+				split = source,
 				scope = state.mrs_scope,
 				preloaded = state.mrs_data,
 				has_family = #state.family_wts > 1 or state.selected_repo ~= nil,
@@ -2982,6 +3066,7 @@ function M.open(opts)
 			})
 		elseif id == "files" then
 			files_mod.pick_touched_files({
+				split = source,
 				scope = state.files_scope,
 				docs_only = state.files_docs_only,
 				preloaded = state.files_data,
@@ -3027,8 +3112,7 @@ function M.open(opts)
 	vim.keymap.set("n", "e", function()
 		local entry = current_row_entry()
 		if entry and entry.kind == "file" then
-			leave_for_action()
-			files_mod.open_file(entry.file, { mode = "nvim" })
+			files_mod.open_file(entry.file, { mode = "nvim", split = open_beside() })
 		elseif entry and entry.kind == "agent" and entry.ag.worktreeId then
 			local target_wt = nil
 			for _, w in ipairs(state.all_wts) do
@@ -3068,6 +3152,13 @@ function M.open(opts)
 		return roots
 	end
 
+	local split = require("orca.split")
+	local function destination(mode)
+		local opts = split.destination(win, mode)
+		if mode ~= "preview" then leave_for_action() end
+		return opts
+	end
+
 	local function open_chat_link_under_cursor(new_tab)
 		if TABS[state.tab].id ~= "chat" or not is_alive() then
 			return false
@@ -3076,8 +3167,7 @@ function M.open(opts)
 		local line = vim.api.nvim_buf_get_lines(buf, pos[1] - 1, pos[1], false)[1] or ""
 		local target = chat.resolve_link_in_line(line, pos[2] + 1, hub_chat_search_roots())
 		if target then
-			leave_for_action()
-			chat.open_link(target, { new_tab = new_tab == true })
+			chat.open_link(target, destination(new_tab))
 			return true
 		end
 		cli.notify("No file/link on this line — press o to pick any file, report, or MR in this chat", vim.log.levels.INFO)
@@ -3087,13 +3177,24 @@ function M.open(opts)
 	vim.keymap.set("n", "gf", function()
 		open_chat_link_under_cursor(false)
 	end, map_opts)
-	vim.keymap.set("n", "gF", function()
-		open_chat_link_under_cursor(true)
-	end, map_opts)
 
-	vim.keymap.set("n", "<CR>", function()
+	local function open_row_content(entry, new_tab)
+		local opts = destination(new_tab)
+		if entry.kind == "mr" then
+			mrs_mod.open_preview(entry.mr, opts)
+		elseif entry.kind == "file" then
+			opts.mode = new_tab == "preview" and "preview" or "smart"
+			files_mod.open_file(entry.file, opts)
+		elseif entry.kind == "bot_file" then
+			chat.open_link({ kind = "file", path = entry.file.path }, opts)
+		elseif entry.kind == "bot_fact" then
+			chat.open_link({ kind = "file", path = entry.fact.path, line = entry.fact.lnum }, opts)
+		end
+	end
+
+	vim.keymap.set("n", "gF", function()
 		if TABS[state.tab].id == "chat" then
-			open_chat_link_under_cursor(false)
+			open_chat_link_under_cursor(true)
 			return
 		end
 		local entry = current_row_entry()
@@ -3102,7 +3203,26 @@ function M.open(opts)
 		end
 		if entry.kind == "item" then
 			leave_for_action()
+			items_mod.pick_attachments(entry.item, nil, { new_tab = true })
+		elseif vim.tbl_contains({ "mr", "file", "bot_file", "bot_fact" }, entry.kind) then
+			open_row_content(entry, true)
+		end
+	end, map_opts)
+
+	local function open_selected(mode)
+		if TABS[state.tab].id == "chat" then
+			open_chat_link_under_cursor(mode)
+			return
+		end
+		local entry = current_row_entry()
+		if not entry then
+			return
+		end
+		if entry.kind == "item" then
+			local dest = destination(mode)
 			items_mod.open_item_detail(entry.item.number, entry.bot_name, {
+				split = dest.split,
+				new_tab = dest.new_tab,
 				on_sent = function()
 					if is_alive() then
 						load_items(true)
@@ -3120,30 +3240,43 @@ function M.open(opts)
 					end
 				end,
 			})
-		elseif entry.kind == "mr" then
-			leave_for_action()
-			mrs_mod.open_diffview(entry.mr.wt.path, entry.mr.target_branch)
 		elseif entry.kind == "agent" and entry.ag.orcaSessionId then
+			if mode == "preview" then
+				chat.open_reader(entry.ag.orcaSessionId, entry.title or "Agent")
+				return
+			elseif mode ~= "current" then
+				local dest = destination(mode)
+				if dest.new_tab then
+					vim.cmd.tabnew()
+				end
+				local target = vim.iter(state.all_wts):find(function(w)
+					return cli.wt_id(w) == entry.ag.worktreeId
+				end)
+				chat.open_dock({
+					session_id = entry.ag.orcaSessionId,
+					wt = target,
+					label = entry.title,
+					focus = true,
+					split = dest.split or { anchor = vim.api.nvim_get_current_win() },
+				})
+				return
+			end
 			state.chat_session_id = entry.ag.orcaSessionId
 			state.chat_label = entry.ag.workspace or entry.title or entry.ag.agent or "Agent"
 			state.chat_data = nil
 			state.chat_sig = ""
 			state.chat_just_entered = true
 			switch_tab(TAB_INDEX.chat)
-		elseif entry.kind == "bot_file" then
-			leave_for_action()
-			vim.cmd.tabnew(vim.fn.fnameescape(entry.file.path))
-		elseif entry.kind == "bot_fact" then
-			leave_for_action()
-			vim.cmd.tabnew(vim.fn.fnameescape(entry.fact.path))
-			pcall(vim.api.nvim_win_set_cursor, 0, { entry.fact.lnum, 0 })
+		elseif mode == "preview" and entry.kind == "automation" then
+			bot_mod.run_automation(entry.auto, load_bot)
 		elseif entry.kind == "automation" then
 			bot_mod.open_automation_detail(entry.auto, load_bot)
-		elseif entry.kind == "file" then
-			leave_for_action()
-			files_mod.open_file(entry.file, { mode = "smart" })
+		elseif vim.tbl_contains({ "mr", "file", "bot_file", "bot_fact" }, entry.kind) then
+			open_row_content(entry, mode)
 		end
-	end, map_opts)
+	end
+	split.bind_destinations(buf, open_selected)
+	vim.keymap.set("n", "<CR>", function() open_selected("current") end, map_opts)
 
 	for _, lg_key in ipairs({ "L", "l" }) do
 		vim.keymap.set("n", lg_key, function()
@@ -3155,12 +3288,23 @@ function M.open(opts)
 		end, map_opts)
 	end
 
-	vim.keymap.set("n", "d", function()
+	local function open_row_diff(new_tab)
 		local entry = current_row_entry()
-		if entry and entry.kind == "mr" then
-			leave_for_action()
-			mrs_mod.open_diffview(entry.mr.wt.path, entry.mr.target_branch)
+		if not entry or (entry.kind ~= "mr" and entry.kind ~= "item") then
+			return
 		end
+		local opts = { only_kind = "mr", split = open_beside(), diff = true, new_tab = new_tab }
+		if entry.kind == "mr" then
+			mrs_mod.open_preview(entry.mr, opts)
+		else
+			items_mod.pick_attachments(entry.item, nil, opts)
+		end
+	end
+	vim.keymap.set("n", "d", function()
+		open_row_diff(false)
+	end, map_opts)
+	vim.keymap.set("n", "gD", function()
+		open_row_diff(true)
 	end, map_opts)
 
 	vim.keymap.set("n", "O", function()
@@ -3277,12 +3421,12 @@ function M.open(opts)
 	vim.keymap.set("n", "o", function()
 		if TABS[state.tab].id == "chat" and is_alive() then
 			local all_l = vim.api.nvim_buf_get_lines(buf, 2, -1, false)
-			chat.pick_chat_links(all_l, hub_chat_search_roots(), { new_tab = true })
+			chat.pick_chat_links(all_l, hub_chat_search_roots(), destination("current"))
 			return
 		end
 		local entry = current_row_entry()
 		if entry and entry.kind == "item" then
-			items_mod.pick_attachments(entry.item)
+			items_mod.pick_attachments(entry.item, nil, destination("current"))
 		end
 	end, map_opts)
 
@@ -3315,14 +3459,6 @@ function M.open(opts)
 		end
 	end, map_opts)
 
-	vim.keymap.set("n", "p", function()
-		local entry = current_row_entry()
-		if entry and entry.kind == "automation" then
-			bot_mod.run_automation(entry.auto, load_bot)
-		elseif entry and entry.kind == "file" then
-			files_mod.open_file(entry.file, { mode = "preview" })
-		end
-	end, map_opts)
 
 	vim.keymap.set("n", "t", function()
 		local entry = current_row_entry()
@@ -3467,34 +3603,23 @@ function M.open(opts)
 			end
 			if row.kind == "section" or row.kind == "repo" then
 				toggle_fold(row)
-			elseif row.kind == "worktree" and row.wt then
-				mru_mod.record_visit(row.wt)
+			elseif row.kind == "bot" or (row.kind == "worktree" and row.wt) then
+				if row.wt then
+					mru_mod.record_visit(row.wt)
+				end
 				select_tree_node(row)
-				local best = tree_mod.pick_best_agent(row.wt, live_state.agents)
-				if best and best.session_id then
-					state.chat_session_id = best.session_id
-					state.chat_label = best.label or row.label
+				if row.kind == "worktree" then
+					local best = tree_mod.pick_best_agent(row.wt, live_state.agents)
+					if best and best.session_id then
+						state.chat_session_id = best.session_id
+						state.chat_label = best.label or row.label
+					end
 				end
 				switch_tab(TAB_INDEX.chat)
 				if chat_input_box and chat_input_box.is_alive() then
 					chat_input_box.focus(false)
 				elseif vim.api.nvim_win_is_valid(win) then
 					vim.api.nvim_set_current_win(win)
-				end
-			elseif row.kind == "bot" then
-				if row.wt then
-					mru_mod.record_visit(row.wt)
-				end
-				select_tree_node(row)
-				if row.has_children then
-					toggle_fold(row)
-				else
-					switch_tab(TAB_INDEX.chat)
-					if chat_input_box and chat_input_box.is_alive() then
-						chat_input_box.focus(false)
-					elseif vim.api.nvim_win_is_valid(win) then
-						vim.api.nvim_set_current_win(win)
-					end
 				end
 			elseif row.kind == "all" then
 				select_tree_node(row)
@@ -3631,30 +3756,15 @@ function M.open(opts)
 	end
 
 	local au_group = vim.api.nvim_create_augroup("orca_hub_poll_" .. buf, { clear = true })
+	if layout ~= "float" then
+		require("orca.split").track_chat(win, buf, au_group)
+	end
 	vim.api.nvim_create_autocmd({ "BufLeave", "TabLeave" }, {
 		group = au_group,
 		callback = function()
 			if not is_visible() then
 				stop_chat_poll()
 				stop_bg_poll()
-			end
-		end,
-	})
-	vim.api.nvim_create_autocmd("FocusLost", {
-		group = au_group,
-		callback = function()
-			state.has_focus = false
-			stop_bg_poll()
-			stop_chat_poll()
-		end,
-	})
-	vim.api.nvim_create_autocmd("FocusGained", {
-		group = au_group,
-		callback = function()
-			state.has_focus = true
-			if is_visible() then
-				start_bg_poll()
-				refresh_workspaces_bg(true)
 			end
 		end,
 	})
@@ -3684,6 +3794,7 @@ function M.open(opts)
 		callback = function()
 			if not is_alive() then
 				stop_all_timers()
+				if vim.api.nvim_buf_is_valid(buf) and vim.b[buf].orca_suspended then return end
 				pcall(vim.api.nvim_del_augroup_by_id, au_group)
 				return
 			end
@@ -3694,11 +3805,8 @@ function M.open(opts)
 						update_sticky_winbar()
 					end
 				end)
-				if TABS[state.tab].id == "chat" then
-					local st = state.chat_data and state.chat_data.state
-					if st == "working" or state.chat_grace_polls > 0 then
-						load_chat(true)
-					end
+				if state.chat_session_id or state.session_id then
+					start_chat_poll()
 				end
 			end
 		end,
@@ -3708,6 +3816,7 @@ function M.open(opts)
 		once = true,
 		callback = function()
 			stop_all_timers()
+			hubs_by_buf[buf] = nil
 			close_chat_input()
 			if usage_bar then
 				pcall(usage_bar.close)
@@ -3732,6 +3841,14 @@ function M.open(opts)
 	render()
 	sync_chat_input(false)
 	load_accounts(false)
+	if opts.snapshot then
+		load_items()
+		if TABS[state.tab].id ~= "items" then
+			ensure_tab_loaded(state.tab)
+		end
+		start_bg_poll()
+		return
+	end
 	cli.list_workspaces(function(raw, err)
 		if not is_alive() then
 			return

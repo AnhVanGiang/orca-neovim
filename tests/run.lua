@@ -647,9 +647,9 @@ test("hub renders errors cleanly on CLI failure and avoids g vs g? conflict", fu
 	eq(g_map.buffer, nil)
 	local o_map = vim.fn.maparg("O", "n", false, true)
 	eq(o_map.buffer, 1)
-	-- Standalone TUI bot/tree switcher map `B` exists, and winbar places %< after tabs
+	-- Standalone TUI bot/tree switcher map `B` exists, and winbar marks the active tab
 	eq(vim.fn.maparg("B", "n", false, true).buffer, 1)
-	contains(vim.wo[vim.api.nvim_get_current_win()].winbar, "%<%=")
+	contains(vim.wo[vim.api.nvim_get_current_win()].winbar, "%#OrcaTabActive#")
 
 	vim.api.nvim_feedkeys("q", "x", false)
 	cli.list_workspaces = orig_list
@@ -1020,10 +1020,36 @@ test("hub 2-pane sidebar renders tree, toggles with <C-b>, and reacts to live pu
 		end
 	end
 	ok(input_win ~= nil, "expected orca://hub-input on Tab 3 Chat")
+	local draft_buf = vim.api.nvim_win_get_buf(input_win)
+	vim.api.nvim_buf_set_lines(draft_buf, 0, -1, false, { "draft line one", "line two" })
 	vim.api.nvim_set_current_win(input_win)
 	vim.api.nvim_feedkeys("1", "x", false)
 	eq(vim.bo[vim.api.nvim_get_current_buf()].filetype, "orca")
 	eq(#vim.api.nvim_tabpage_list_wins(0), 3) -- tree + hub + persistent usage bar
+	vim.api.nvim_feedkeys("3", "x", false)
+	local _, restored = hub.get_chat_windows(vim.api.nvim_get_current_win())
+	eq(restored.buf, draft_buf)
+	eq(vim.api.nvim_buf_get_lines(restored.buf, 0, -1, false), { "draft line one", "line two" })
+
+	-- Enter selects a parent bot without toggling its children in either direction.
+	local tree_win = vim.fn.bufwinid(tbuf)
+	local mru = require("orca.mru")
+	local visit, run = mru.record_visit, cli.run
+	mru.record_visit = function() end
+	cli.run = function(_, cb) cb({ chats = {} }) end
+	local success, err = pcall(function()
+		for _, key in ipairs({ "zc", "zo" }) do
+			vim.api.nvim_set_current_win(tree_win)
+			ok(vim.fn.search("bot-alpha", "w") > 0)
+			vim.api.nvim_feedkeys(key, "x", false)
+			vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+			eq(vim.api.nvim_get_current_buf(), draft_buf)
+			local text = table.concat(vim.api.nvim_buf_get_lines(tbuf, 0, -1, false), "\n")
+			eq(text:find("feat-ui", 1, true) ~= nil, key == "zo")
+		end
+	end)
+	mru.record_visit, cli.run = visit, run
+	ok(success, err)
 
 	-- Close cleanly
 	vim.api.nvim_feedkeys("q", "x", false)
@@ -1128,6 +1154,28 @@ test("files classifies docs vs code, scans bot folders, and renders in hub Tab 7
 	contains(docs_text, "reports/chart.html")
 	ok(docs_text:find("script.py", 1, true) == nil, "docs-only filter should hide script.py")
 
+	local hub_win = vim.api.nvim_get_current_win()
+	local tab = vim.api.nvim_get_current_tabpage()
+	local row = vim.fn.search("reports/summary.md", "w")
+	ok(row > 0, "expected a report row")
+	vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+	eq(vim.api.nvim_get_current_tabpage(), tab)
+	eq(cli.normalize_path(vim.api.nvim_buf_get_name(0)), cli.normalize_path(dir .. "/reports/summary.md"))
+	eq(vim.api.nvim_get_current_win(), hub_win)
+	vim.api.nvim_feedkeys(vim.keycode("<C-^>"), "x", false)
+	eq(vim.api.nvim_get_current_buf(), hbuf)
+	eq(vim.api.nvim_win_get_cursor(hub_win)[1], row)
+	for _, key in ipairs({"<C-v>", "<C-s>"}) do
+		vim.api.nvim_feedkeys(vim.keycode(key), "x", false)
+		eq(vim.api.nvim_win_get_buf(hub_win), hbuf)
+		local axis = key == "<C-v>" and 2 or 1
+		ok(vim.api.nvim_win_get_position(0)[axis] > vim.api.nvim_win_get_position(hub_win)[axis], "wrong split direction")
+		vim.cmd.close()
+	end
+	vim.api.nvim_feedkeys("gF", "x", false)
+	ok(vim.api.nvim_get_current_tabpage() ~= tab)
+	eq(cli.normalize_path(vim.api.nvim_buf_get_name(0)), cli.normalize_path(dir .. "/reports/summary.md"))
+	vim.cmd.tabclose()
 	vim.api.nvim_feedkeys("q", "x", false)
 	cli.list_workspaces = orig_list
 	cli.resolve_current_bot = orig_resolve
@@ -1828,7 +1876,7 @@ test("chat.format_quote_lines formats multi-line selections and cli.clamp_scroll
 	vim.api.nvim_buf_delete(buf, { force = true })
 end)
 
-test("items extracts attached MRs, markdown docs, and worker reports and opens them in a new tab", function()
+test("items open attached markdown and worker reports beside the source", function()
 	local gl = items_mod.parse_mr_url("https://gitlab.example.com/team/sub/service-api/-/merge_requests/412#note_1")
 	eq(gl.forge, "gitlab")
 	eq(gl.repo, "service-api")
@@ -1874,19 +1922,25 @@ test("items extracts attached MRs, markdown docs, and worker reports and opens t
 	eq(atts[3].title, "Migration report")
 	eq(atts[4].kind, "url")
 
-	-- Opening a worker report opens a markdown buffer in a new tab
-	local before_tabs = #vim.api.nvim_list_tabpages()
+	local tab = vim.api.nvim_get_current_tabpage()
+	local source = vim.api.nvim_get_current_win()
+	local source_buf = vim.api.nvim_get_current_buf()
 	items_mod.open_attachment(atts[3])
-	eq(#vim.api.nvim_list_tabpages(), before_tabs + 1)
+	eq(vim.api.nvim_get_current_tabpage(), tab)
+	ok(vim.api.nvim_get_current_win() ~= source)
 	local rep_text = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
 	contains(rep_text, "Migration report")
 	contains(rep_text, "All checks passed.")
-	vim.cmd.tabclose()
+	vim.cmd.close()
 
-	-- Opening a markdown file opens it in a new tab
 	items_mod.open_attachment(atts[2])
-	eq(#vim.api.nvim_list_tabpages(), before_tabs + 1)
+	eq(vim.api.nvim_get_current_tabpage(), tab)
 	eq(cli.normalize_path(vim.api.nvim_buf_get_name(0)), cli.normalize_path(md_path))
+	eq(vim.api.nvim_win_get_buf(source), source_buf)
+	vim.cmd.close()
+
+	items_mod.open_attachment(atts[2], { new_tab = true })
+	ok(vim.api.nvim_get_current_tabpage() ~= tab)
 	vim.cmd.tabclose()
 end)
 
@@ -1926,6 +1980,20 @@ test("chat resolves file:// URIs, path:line refs, and MR URLs at cursor and open
 	eq(cli.normalize_path(vim.api.nvim_buf_get_name(0)), cli.normalize_path(f2))
 	eq(vim.api.nvim_win_get_cursor(0)[1], 4)
 	vim.cmd.tabclose()
+
+	local url = "https://github.com/example/project/pull/34"
+	local mr = chat.resolve_link_in_line("Review " .. url, 10, dir)
+	cache.set("mr_view:" .. url, { title = "Markdown changes" })
+	local source = vim.api.nvim_get_current_win()
+	eq(chat.open_link(mr), true)
+	eq(#vim.api.nvim_list_tabpages(), before_tabs)
+	ok(vim.api.nvim_get_current_win() ~= source)
+	contains(vim.api.nvim_buf_get_name(0), "orca://mr/")
+	vim.cmd.close()
+	eq(chat.open_link(mr, { new_tab = true }), true)
+	eq(#vim.api.nvim_list_tabpages(), before_tabs + 1)
+	vim.cmd.tabclose()
+	cache.invalidate("mr_view:" .. url)
 end)
 
 test("mru tracks workspace frecency/pins, persists to state, and powers FREQUENT sidebar and OrcaTabs slots", function()
@@ -2294,13 +2362,18 @@ test("chat resolves multi-root/bare filenames, :L10-L20, Item #N, and extracts c
 	eq(refs[3].icon, "🔀")
 	eq(refs[4].icon, "📝")
 
-	-- open_link opens file cleanly in a new tab at the exact line without hijacking through open_worktree_tab
-	local tabs_before = #vim.api.nvim_list_tabpages()
+	local tab = vim.api.nvim_get_current_tabpage()
+	local origin = vim.api.nvim_get_current_win()
 	eq(chat.open_link(r_bare), true)
-	eq(#vim.api.nvim_list_tabpages(), tabs_before + 1)
+	eq(vim.api.nvim_get_current_tabpage(), tab)
+	ok(vim.api.nvim_get_current_win() ~= origin)
 	eq(cli.normalize_path(vim.api.nvim_buf_get_name(0)), cli.normalize_path(code))
 	eq(vim.api.nvim_win_get_cursor(0)[1], 2)
-	vim.cmd.tabclose()
+	local wins = #vim.api.nvim_tabpage_list_wins(tab)
+	vim.api.nvim_set_current_win(origin)
+	eq(chat.open_link(r_bare), true)
+	eq(#vim.api.nvim_tabpage_list_wins(tab), wins)
+	vim.cmd.close()
 end)
 
 test("mentions discovers skills & files, guards emails, and inserts @ mentions at cursor", function()
@@ -2354,6 +2427,14 @@ test("mentions discovers skills & files, guards emails, and inserts @ mentions a
 	vim.api.nvim_win_set_buf(win, prev_buf)
 	vim.api.nvim_buf_delete(buf, { force = true })
 	cache.clear()
+end)
+
+test("working counts leave a cell after the icon in narrow sidebars", function()
+	local lines = tree_mod.render_lines({
+		{ id = "repo:demo", kind = "repo", label = "Long workspace title for testing", prefix = "", status = { state = "working", needs = 0, working = 2 } },
+	}, { win_w = 32 })
+	contains(lines[1], "⟳ 2")
+	ok(vim.fn.strdisplaywidth(lines[1]) <= 32)
 end)
 
 test("tree.render_lines makes waiting-for-reply, unread, working, and done agents visually distinct", function()
@@ -2424,6 +2505,18 @@ test("seen tracker marks workspaces unseen on working->done, clears on read in N
 	seen_mod.reset()
 end)
 
+test("WORKSPACES starts folded and respects manual expansion and explicit overrides", function()
+	local folds = {}
+	tree_mod.init_workspace_fold(folds)
+	eq(folds["sec:workspaces"], true)
+	folds["sec:workspaces"] = false
+	tree_mod.init_workspace_fold(folds)
+	eq(folds["sec:workspaces"], false)
+	local expanded = {}
+	tree_mod.init_workspace_fold(expanded, false)
+	eq(expanded["sec:workspaces"], false)
+end)
+
 test("tree collapses quiet child worktree subtrees by default and expands active ones", function()
 	local wts = {
 		{ worktreeId = "wt-parent-quiet", workspaceKind = "git", repo = "acme", displayName = "coord", sidebarStatus = "active", liveTerminalCount = 1 },
@@ -2480,7 +2573,54 @@ test("items.extract_attachments extracts existing markdown file paths and MR URL
 	eq(atts[3].kind, "report")
 end)
 
-test("Orca split keys open independent sessions and keep files in the same tab", function()
+test("reference picker preserves the source and offers directional opens without swallowing typed p", function()
+	local split = require("orca.split")
+	local win = vim.api.nvim_get_current_win()
+	local config = { actions = {}, win = { input = { keys = {} } } }
+	local result
+	split.picker(config, split.destination(win, "current"), function(_, dest)
+		result = dest
+	end)
+	local keys = config.win.input.keys
+	eq(keys.p.mode, { "n" })
+	local picker = { close = function() end }
+	for key, direction in pairs({ ["<C-v>"] = "right", ["<C-s>"] = "below" }) do
+		config.actions[keys[key][1]](picker, {})
+		eq(result.split.anchor, win)
+		eq(result.split.direction, direction)
+		eq(result.split.explicit, true)
+	end
+	config.actions[keys["<C-t>"][1]](picker, {})
+	eq(result.new_tab, true)
+	config.actions[keys.p[1]](picker, {})
+	eq(result.split.preview, true)
+end)
+
+test("pane headers fit narrow splits, mark focus and escape percent signs", function()
+	local header = require("orca.header")
+	local tabs = {}
+	for i, name in ipairs({"Items","MRs","Chat","Agents","Bot","Files"}) do
+		tabs[i]={id=name:lower(),label=i.." "..name}
+	end
+	local function badge(id) return id=="chat" and "[done]" or "" end
+	vim.cmd.tabnew()
+	vim.cmd.vsplit()
+	local win = vim.api.nvim_get_current_win()
+	vim.api.nvim_win_set_width(win,38)
+	local function render()
+		local bar=header.hub(win,tabs,3,badge,"项目 100% / very long workspace",true)
+		return vim.api.nvim_eval_statusline(bar,{winid=win,use_winbar=true,maxwidth=vim.api.nvim_win_get_width(win)}).str
+	end
+	local active=render()
+	contains(active,"▸")
+	contains(active,"项目 100%")
+	contains(active,"3 Chat [done]")
+	vim.cmd.wincmd("w")
+	ok(not render():find("▸",1,true))
+	vim.cmd.tabclose()
+end)
+
+test("native splits can independently open Orca chats, MRs, items, and files", function()
 	local split = require("orca.split")
 	local dir = make_tmp_dir("orca-split")
 	local path = dir .. "/notes with spaces.md"
@@ -2538,36 +2678,75 @@ test("Orca split keys open independent sessions and keep files in the same tab",
 	vim.cmd.tabnew()
 	local tab = vim.api.nvim_get_current_tabpage()
 	local code = vim.api.nvim_get_current_win()
-	split.setup({ enabled = true })
 	local first = chat.open_dock({ wt = wt, session_id = "split-a", focus = true })
 	local input_a = first.get_input_box()
 	vim.api.nvim_buf_set_lines(input_a.buf, 0, -1, false, { "first draft" })
 
 	local success, err = pcall(function()
-		vim.ui.select = function(entries, opts, cb)
-			if opts.prompt == "Open Orca split" then
-				cb("Chat")
-			else
-				cb(vim.iter(entries):find(function(entry)
-					return entry.ag.orcaSessionId == "split-b"
-				end))
+		vim.api.nvim_create_augroup("OrcaSplitKeymaps", { clear = true })
+		vim.keymap.set("n", "<C-w>v", function()
+			error("the former Orca split mapping must be removed")
+		end, { buffer = first.buf, desc = "Orca: Open split picker" })
+		split.setup()
+		vim.api.nvim_set_current_win(first.win)
+		local here = split.destination(first.win, "current")
+		eq(split.open_file(path,here.split),first.win)
+		ok(not input_a.is_alive(), "inline file must occupy the whole chat column")
+		eq(vim.api.nvim_buf_get_lines(0,0,-1,false),{"# Split notes"})
+		vim.api.nvim_feedkeys(vim.keycode("<C-^>"),"x",false)
+		ok(first.is_alive() and input_a.is_alive(), "dock and reply must survive inline file opens")
+		eq(vim.api.nvim_buf_get_lines(input_a.buf,0,-1,false),{"first draft"})
+		ok(vim.wo[first.win].winfixbuf)
+		for _, from_reply in ipairs({ true, false }) do
+			for _, key in ipairs({ "<C-w>v", "<C-w>s" }) do
+				vim.api.nvim_set_current_win(from_reply and input_a.win or first.win)
+				vim.api.nvim_feedkeys(vim.keycode(key), "x", false)
+				local clone_win = vim.api.nvim_get_current_win()
+				ok(vim.wait(500, function()
+					local dock = chat.get_dock_for_window(clone_win)
+					return dock and dock.win == clone_win and dock.get_input_box() ~= nil
+				end), "expected independent chat " .. key)
+				local clone = chat.get_dock_for_window(clone_win)
+				eq(vim.api.nvim_win_get_height(input_a.win), 4, "source composer height " .. key)
+				local reply = clone.get_input_box()
+				for _, pair in ipairs({ { first.win, input_a.win }, { clone_win, reply.win } }) do
+					local top, bottom = unpack(pair)
+					eq(vim.api.nvim_win_get_width(top), vim.api.nvim_win_get_width(bottom))
+					eq(vim.api.nvim_win_get_position(top)[2], vim.api.nvim_win_get_position(bottom)[2])
+					eq(vim.api.nvim_win_call(top, function() return vim.fn.win_getid(vim.fn.winnr("j")) end), bottom)
+				end
+				clone.close()
+				ok(input_a.is_alive())
 			end
 		end
-		vim.api.nvim_set_current_win(input_a.win)
-		local key = vim.fn.maparg("<C-w>v", "n", false, true)
-		eq(key.buffer, 1)
+		local picker_calls = 0
+		vim.ui.select = function(entries, _, cb)
+			picker_calls = picker_calls + 1
+			cb(vim.iter(entries):find(function(entry)
+				return entry.ag.orcaSessionId == "split-b"
+			end))
+		end
+		vim.api.nvim_set_current_win(first.win)
 		vim.api.nvim_feedkeys(vim.keycode("<C-w>v"), "x", false)
-		local second = chat.get_dock_for_window(vim.api.nvim_get_current_win())
-		ok(second and first.buf ~= second.buf, "expected a new transcript")
+		local native_win = vim.api.nvim_get_current_win()
+		ok(native_win ~= first.win, "expected native split window")
+		ok(vim.wait(500, function()
+			return chat.get_dock_for_window(native_win) ~= nil
+		end), "expected an independent chat pane")
+		local second = chat.get_dock_for_window(native_win)
+		ok(first.buf ~= second.buf, "expected a new transcript")
+		contains(table.concat(vim.api.nvim_buf_get_lines(second.buf, 0, -1, false), "\n"), "split-a")
+		eq(picker_calls, 0)
+		vim.api.nvim_feedkeys("/", "x", false)
+		eq(second.win, native_win)
+		eq(picker_calls, 1)
 		local input_b = second.get_input_box()
 		ok(input_a.buf ~= input_b.buf, "expected a new composer")
 		eq(vim.api.nvim_get_current_tabpage(), tab)
 		contains(table.concat(vim.api.nvim_buf_get_lines(first.buf, 0, -1, false), "\n"), "split-a")
 		contains(table.concat(vim.api.nvim_buf_get_lines(second.buf, 0, -1, false), "\n"), "split-b")
-		eq(vim.api.nvim_win_get_position(first.win)[2], vim.api.nvim_win_get_position(input_a.win)[2])
-		eq(vim.api.nvim_win_get_width(first.win), vim.api.nvim_win_get_width(input_a.win))
 		eq(vim.api.nvim_win_get_position(second.win)[2], vim.api.nvim_win_get_position(input_b.win)[2])
-		ok(vim.api.nvim_win_get_position(first.win)[2] < vim.api.nvim_win_get_position(second.win)[2])
+		ok(vim.api.nvim_win_get_position(first.win)[2] ~= vim.api.nvim_win_get_position(second.win)[2])
 		vim.api.nvim_win_set_cursor(first.win, { 1, 0 })
 		local first_view = vim.api.nvim_win_call(first.win, vim.fn.winsaveview)
 		local first_lines = vim.api.nvim_buf_get_lines(first.buf, 0, -1, false)
@@ -2587,41 +2766,87 @@ test("Orca split keys open independent sessions and keep files in the same tab",
 		eq(vim.api.nvim_buf_get_lines(input_a.buf, 0, -1, false), { "first draft" })
 		eq(vim.api.nvim_buf_get_lines(first.buf, 0, -1, false), first_lines)
 		eq(vim.api.nvim_win_call(first.win, vim.fn.winsaveview), first_view)
-		vim.api.nvim_win_close(second.win, false)
+		vim.api.nvim_set_current_win(second.win)
+		vim.api.nvim_buf_set_lines(input_b.buf, 0, -1, false, { "saved draft" })
+		chat.open_link({ kind = "url", url = mr_url }, split.destination(second.win, "current"))
+		ok(not input_b.is_alive() and input_a.is_alive(), "only the MR pane should lose its composer")
+		vim.api.nvim_feedkeys("q", "x", false)
+		ok(input_b.is_alive() and second.is_alive())
+		eq(vim.api.nvim_buf_get_lines(input_b.buf, 0, -1, false), { "saved draft" })
+		vim.cmd.edit(vim.fn.fnameescape(path))
 		ok(vim.wait(500, function()
 			return not input_b.is_alive()
-		end), "expected closed split to clean up its composer")
+		end), "expected replacing a chat to clean up its composer")
+		eq(vim.api.nvim_get_current_win(), native_win)
+		eq(vim.api.nvim_buf_get_lines(0, 0, -1, false), { "# Split notes" })
+		vim.api.nvim_feedkeys(vim.keycode("<C-^>"), "x", false)
+		ok(second.is_alive() and input_b.is_alive(), "native alternate buffer should restore the chat")
+		eq(vim.api.nvim_buf_get_lines(input_b.buf, 0, -1, false), { "saved draft" })
+		second.close()
 		ok(first.is_alive() and input_a.is_alive())
 
-		for _, kind in ipairs({ "MR / PR", "Item" }) do
-			vim.ui.select = function(entries, opts, cb)
-				cb(opts.prompt == "Open Orca split" and kind or entries[1])
+		for _, kind in ipairs({ "mr", "item" }) do
+			vim.ui.select = function(entries, _, cb)
+				cb(entries[1])
 			end
 			vim.api.nvim_set_current_win(first.win)
-			local key = vim.fn.maparg("<leader>vs", "n", false, true)
-			eq(key.buffer, 1)
-			key.callback()
+			vim.api.nvim_feedkeys(vim.keycode("<C-w>v"), "x", false)
+			local target = vim.api.nvim_get_current_win()
+			vim.cmd.OrcaPane(kind)
+			eq(vim.api.nvim_get_current_win(), target)
 			eq(vim.api.nvim_get_current_tabpage(), tab)
-			local expected = kind == "Item" and "orca://item/" or "orca://mr/"
+			local expected = kind == "item" and "orca://item/" or "orca://mr/"
 			contains(vim.api.nvim_buf_get_name(0), expected)
+			local source = vim.api.nvim_get_current_buf()
+			vim.api.nvim_feedkeys(vim.keycode("<C-w>v"), "x", false)
+			local duplicate = vim.api.nvim_get_current_win()
+			ok(vim.wait(500, function()
+				return vim.api.nvim_win_get_buf(duplicate) ~= source
+			end), "expected an independent " .. kind .. " pane")
+			vim.fn.maparg("q", "n", false, true).callback()
+			eq(vim.api.nvim_win_get_buf(target), source)
+			vim.api.nvim_set_current_win(target)
 			vim.fn.maparg("q", "n", false, true).callback()
 			eq(vim.api.nvim_get_current_tabpage(), tab)
 			ok(first.is_alive())
 		end
 
-		vim.ui.select = function(entries, opts, cb)
-			cb(opts.prompt == "Open Orca split" and "File" or entries[1])
+		vim.ui.select = function(entries, _, cb)
+			cb(entries[1])
 		end
 		vim.api.nvim_set_current_win(first.win)
 		vim.api.nvim_feedkeys(vim.keycode("<C-w>s"), "x", false)
+		local file_win = vim.api.nvim_get_current_win()
+		ok(file_win ~= first.win, "expected native horizontal split window")
+		ok(vim.wait(500, function()
+			return chat.get_dock_for_window(file_win) ~= nil
+		end))
+		vim.cmd.OrcaPane("file")
 		local opened = vim.wait(2000, function()
 			return vim.uv.fs_realpath(vim.api.nvim_buf_get_name(0)) == vim.uv.fs_realpath(path)
 		end)
 		ok(opened, "expected local file in a split, got " .. vim.api.nvim_buf_get_name(0))
 		eq(vim.api.nvim_get_current_tabpage(), tab)
+		eq(vim.api.nvim_get_current_win(), file_win)
 		eq(vim.api.nvim_buf_get_lines(0, 0, -1, false), { "# Split notes" })
-		ok(vim.api.nvim_win_get_position(0)[1] > vim.api.nvim_win_get_position(input_a.win)[1])
+		ok(vim.api.nvim_win_get_position(file_win)[1] ~= vim.api.nvim_win_get_position(first.win)[1])
 		ok(first.is_alive())
+
+		vim.api.nvim_set_current_win(first.win)
+		local windows_before_file = #vim.api.nvim_tabpage_list_wins(tab)
+		vim.cmd.vsplit(vim.fn.fnameescape(path))
+		local native_file = vim.api.nvim_get_current_win()
+		local scheduled = false
+		vim.schedule(function()
+			scheduled = true
+		end)
+		ok(vim.wait(500, function()
+			return scheduled
+		end))
+		eq(#vim.api.nvim_tabpage_list_wins(tab), windows_before_file + 1)
+		eq(vim.uv.fs_realpath(vim.api.nvim_buf_get_name(0)), vim.uv.fs_realpath(path))
+		eq(chat.get_dock_for_window(native_file), nil)
+		eq(vim.api.nvim_win_get_width(first.win), vim.api.nvim_win_get_width(input_a.win), "vsplit file must span the whole chat")
 
 		vim.ui.select = function(_, _, cb)
 			cb(nil)
@@ -2631,10 +2856,45 @@ test("Orca split keys open independent sessions and keep files in the same tab",
 		eq(#vim.api.nvim_tabpage_list_wins(tab), before)
 		vim.api.nvim_set_current_win(code)
 		eq(vim.fn.maparg("<C-w>v", "n"), "")
+
+		hub.open({ tab = "items", sidebar = false, usage_bar = false })
+		local hub_tab = vim.api.nvim_get_current_tabpage()
+		local original_hub_win = vim.api.nvim_get_current_win()
+		local original_hub_buf = vim.api.nvim_get_current_buf()
+		contains(vim.wo[original_hub_win].winbar, "%#OrcaTabActive# 1")
+		vim.api.nvim_feedkeys(vim.keycode("<C-w>v"), "x", false)
+		local cloned_hub_win = vim.api.nvim_get_current_win()
+		ok(vim.wait(500, function()
+			return vim.api.nvim_win_get_buf(cloned_hub_win) ~= original_hub_buf
+		end), "expected an independent hub view")
+		contains(vim.wo[cloned_hub_win].winbar, "%#OrcaTabActive# 1")
+		vim.api.nvim_feedkeys("3", "x", false)
+		contains(vim.wo[cloned_hub_win].winbar, "%#OrcaTabActive# 3")
+		contains(vim.wo[original_hub_win].winbar, "%#OrcaTabActive# 1")
+		local _, cloned_reply = hub.get_chat_windows(cloned_hub_win)
+		ok(cloned_reply and cloned_reply.is_alive())
+		vim.api.nvim_buf_set_lines(cloned_reply.buf, 0, -1, false, { "hub draft" })
+		vim.api.nvim_set_current_win(cloned_reply.win)
+		vim.api.nvim_feedkeys(vim.keycode("<C-w>v"), "x", false)
+		local third = vim.api.nvim_get_current_win()
+		ok(vim.wait(500, function() return hub.get_chat_windows(third) == third end))
+		local _, third_reply = hub.get_chat_windows(third)
+		eq(vim.api.nvim_win_get_width(cloned_hub_win), vim.api.nvim_win_get_width(cloned_reply.win))
+		eq(vim.api.nvim_win_get_width(third), vim.api.nvim_win_get_width(third_reply.win))
+		eq(vim.api.nvim_buf_get_lines(third_reply.buf, 0, -1, false), { "" })
+		vim.api.nvim_feedkeys("2", "x", false)
+		ok(not third_reply.is_alive() and cloned_reply.is_alive())
+		vim.api.nvim_feedkeys("q", "x", false)
+		vim.api.nvim_set_current_win(cloned_hub_win)
+		eq(vim.api.nvim_buf_get_lines(cloned_reply.buf, 0, -1, false), { "hub draft" })
+		vim.api.nvim_feedkeys("q", "x", false)
+		eq(vim.api.nvim_get_current_tabpage(), hub_tab)
+		ok(vim.api.nvim_win_is_valid(original_hub_win))
+		ok(not cloned_reply.is_alive())
+		vim.cmd.tabclose()
 	end)
 	first.close()
 	vim.cmd.tabclose()
-	split.setup({ enabled = false })
 	mrs.pick_mrs, items_mod.pick_items = original_mrs, original_items
 	cache.invalidate("mr_view:" .. mr_url)
 	cli.run, cli.list_agents, cli.list_workspaces = original_run, original_agents, original_workspaces
@@ -2643,6 +2903,277 @@ test("Orca split keys open independent sessions and keep files in the same tab",
 	if not success then
 		error(err)
 	end
+end)
+
+test("visible Orca chats and Hub status keep polling after FocusLost", function()
+	local original_run, original_workspaces = cli.run, cli.list_workspaces
+	local original_bots, original_resolve = cli.list_bots, cli.resolve_current_bot
+	local tab, dock, reader
+	local workspace_reads = 0
+	local reads = {}
+	local wt = { worktreeId = "polling-test", path = make_tmp_dir("polling-test"), repo = "example" }
+	cli.list_workspaces = function(cb)
+		workspace_reads = workspace_reads + 1
+		cb({ wt })
+	end
+	cli.list_bots = function(cb)
+		cb({})
+	end
+	cli.resolve_current_bot = function(_, cb)
+		cb(nil)
+	end
+	cli.run = function(args, cb)
+		if args[1] == "agent" and args[2] == "read" then
+			local address = args[3]
+			reads[address] = (reads[address] or 0) + 1
+			cb({ state = address == "orca_session_id:polling-hub" and "working" or "done", entries = {
+				{ kind = "message", role = "assistant", text = address .. " read " .. reads[address] },
+			} })
+			return
+		end
+		cb({})
+	end
+	local success, err = pcall(function()
+		hub.open({
+			tab = "chat",
+			sidebar = false,
+			usage_bar = false,
+			workspace_id = wt.worktreeId,
+			session_id = "polling-hub",
+			poll_interval_ms = 2000,
+		})
+		tab = vim.api.nvim_get_current_tabpage()
+		local hub_buf = vim.api.nvim_get_current_buf()
+		local hub_win = vim.api.nvim_get_current_win()
+		contains(vim.wo[hub_win].winbar, "[working]")
+		dock = chat.open_dock({ wt = wt, session_id = "polling-dock" })
+		chat.open_reader("polling-reader", "Reader")
+		reader = vim.api.nvim_get_current_win()
+		local baseline = workspace_reads
+		vim.api.nvim_exec_autocmds("FocusLost", { modeline = false })
+		ok(vim.wait(3500, function()
+			return workspace_reads > baseline
+				and (reads["orca_session_id:polling-hub"] or 0) >= 3
+				and (reads["orca_session_id:polling-dock"] or 0) >= 3
+				and (reads["orca_session_id:polling-reader"] or 0) >= 2
+		end), "expected chat and workspace polls while idle and unfocused")
+		contains(vim.wo[hub_win].winbar, "[working]")
+		contains(table.concat(vim.api.nvim_buf_get_lines(hub_buf, 0, -1, false), "\n"), "polling-hub read " .. reads["orca_session_id:polling-hub"])
+		contains(table.concat(vim.api.nvim_buf_get_lines(dock.buf, 0, -1, false), "\n"), "polling-dock read " .. reads["orca_session_id:polling-dock"])
+
+		vim.cmd.tabnew()
+		local paused = vim.deepcopy(reads)
+		ok(not vim.wait(1300, function()
+			return not vim.deep_equal(reads, paused)
+		end), "hidden tab should not poll chats")
+		vim.cmd.tabclose()
+		ok(vim.wait(1800, function()
+			return reads["orca_session_id:polling-hub"] > paused["orca_session_id:polling-hub"]
+				and reads["orca_session_id:polling-dock"] > paused["orca_session_id:polling-dock"]
+				and reads["orca_session_id:polling-reader"] > paused["orca_session_id:polling-reader"]
+		end), "chats should resume polling on tab return")
+	end)
+	if reader and vim.api.nvim_win_is_valid(reader) then
+		vim.api.nvim_win_close(reader, true)
+	end
+	if dock then
+		dock.close()
+	end
+	if tab and vim.api.nvim_tabpage_is_valid(tab) then
+		vim.api.nvim_set_current_tabpage(tab)
+		vim.cmd.tabclose()
+	end
+	cli.run, cli.list_workspaces = original_run, original_workspaces
+	cli.list_bots, cli.resolve_current_bot = original_bots, original_resolve
+	vim.api.nvim_exec_autocmds("FocusGained", { modeline = false })
+	if not success then
+		error(err)
+	end
+end)
+
+test("Hub MRs and item attachments open unified diffs in one same-tab split", function()
+	local original_run, original_workspaces = cli.run, cli.list_workspaces
+	local original_bots, original_mrs = cli.list_bots, mrs.fetch_mrs_parallel
+	local original_exec = vim.fn.executable
+	local url = "https://github.com/example/project/pull/42"
+	local wt = { worktreeId = "mr-diff-split", path = make_tmp_dir("mr-diff-split"), branch = "topic", repo = "example" }
+	local changed_lines = { "diff --git a/main.lua b/main.lua", "+return 42" }
+	local tab
+	cache.set("mr_diff:" .. url, changed_lines)
+	cache.set("mr_view:" .. url, { title = "Diff candidate", body = "Review in a tab" })
+	vim.fn.executable = function(bin)
+		return bin == "gh" and 1 or original_exec(bin)
+	end
+	cli.list_workspaces = function(cb)
+		cb({ wt })
+	end
+	cli.list_bots = function(cb)
+		cb({})
+	end
+	cli.run = function(args, cb)
+		if args[1] == "bot" and args[3] == "show" then
+			cb({ item = { number = 42, title = "Review example", links = { { kind = "url", ref = url } } } })
+			return
+		end
+		cb({})
+	end
+	mrs.fetch_mrs_parallel = function(_, cb)
+		cb({ { ref_label = "#42", title = "Diff candidate", web_url = url, wt = wt, target_branch = "main" } })
+	end
+	local success, err = pcall(function()
+		hub.open({ tab = "mrs", sidebar = false, usage_bar = false })
+		tab = vim.api.nvim_get_current_tabpage()
+		local hub_win = vim.api.nvim_get_current_win()
+		local hub_buf = vim.api.nvim_get_current_buf()
+		local windows = #vim.api.nvim_tabpage_list_wins(tab)
+		ok(vim.fn.search("Diff candidate", "w") > 0)
+		for _, key in ipairs({"<CR>", "p"}) do
+			vim.api.nvim_feedkeys(vim.keycode(key), "x", false)
+			eq(vim.bo.filetype,"markdown")
+			eq(vim.api.nvim_win_get_config(0).relative, key == "p" and "editor" or "")
+			eq(#vim.api.nvim_tabpage_list_wins(tab), windows + (key == "p" and 1 or 0))
+			vim.api.nvim_feedkeys("q","x",false)
+			eq(vim.api.nvim_get_current_buf(),hub_buf)
+		end
+		vim.api.nvim_feedkeys("d", "x", false)
+		eq(vim.api.nvim_get_current_tabpage(), tab)
+		eq(#vim.api.nvim_tabpage_list_wins(tab), windows + 1)
+		eq(vim.bo.filetype, "diff")
+		eq(vim.api.nvim_buf_get_lines(0, 0, -1, false), changed_lines)
+		eq(vim.api.nvim_win_get_buf(hub_win), hub_buf)
+		vim.api.nvim_feedkeys("q", "x", false)
+		vim.api.nvim_feedkeys("gD", "x", false)
+		ok(vim.api.nvim_get_current_tabpage() ~= tab, "expected unified diff in a new tab")
+		eq(vim.bo.filetype, "diff")
+		eq(vim.api.nvim_buf_get_lines(0, 0, -1, false), changed_lines)
+		vim.cmd.tabclose()
+		vim.api.nvim_feedkeys("gF", "x", false)
+		ok(vim.api.nvim_get_current_tabpage() ~= tab, "expected MR summary in a new tab")
+		eq(vim.bo.filetype, "markdown")
+		contains(table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n"), "Review in a tab")
+		vim.cmd.tabclose()
+
+		items_mod.open_item_detail(42, "Review bot")
+		vim.api.nvim_feedkeys("d", "x", false)
+		eq(vim.api.nvim_get_current_tabpage(), tab)
+		eq(#vim.api.nvim_tabpage_list_wins(tab), windows + 1)
+		eq(vim.bo.filetype, "diff")
+		eq(vim.api.nvim_buf_get_lines(0, 0, -1, false), changed_lines)
+		eq(vim.api.nvim_win_get_buf(hub_win), hub_buf)
+		vim.api.nvim_feedkeys("q", "x", false)
+		items_mod.open_item_detail(42, "Review bot")
+		vim.api.nvim_feedkeys("gD", "x", false)
+		ok(vim.api.nvim_get_current_tabpage() ~= tab, "expected the attached diff in a new tab")
+		eq(vim.bo.filetype, "diff")
+		eq(vim.api.nvim_buf_get_lines(0, 0, -1, false), changed_lines)
+		vim.cmd.tabclose()
+	end)
+	if tab and vim.api.nvim_tabpage_is_valid(tab) then
+		vim.api.nvim_set_current_tabpage(tab)
+		vim.cmd.tabclose()
+	end
+	vim.fn.executable = original_exec
+	cli.run, cli.list_workspaces = original_run, original_workspaces
+	cli.list_bots, mrs.fetch_mrs_parallel = original_bots, original_mrs
+	cache.invalidate("mr_diff:" .. url)
+	cache.invalidate("mr_view:" .. url)
+	if not success then
+		error(err)
+	end
+end)
+
+test("Hub replies reach the exact terminal agent and retain a rejected draft", function()
+	local original_run, original_agents = cli.run, cli.list_agents
+	local original_workspaces, original_bots = cli.list_workspaces, cli.list_bots
+	local wt = { worktreeId = "reply-routing", path = make_tmp_dir("reply-routing") }
+	local pane = "terminal-tab:terminal-leaf"
+	local sends = {}
+	local available = true
+	local effects_applied = false
+	local tab
+	local input
+	cli.list_workspaces = function(cb)
+		cb({ wt })
+	end
+	cli.list_bots = function(cb)
+		cb({})
+	end
+	cli.list_agents = function(cb)
+		cb({ { orcaSessionId = "terminal-reply", kind = "terminal", agent = "claude", worktreeId = wt.worktreeId, paneKey = pane } })
+	end
+	cli.run = function(args, cb)
+		if args[1] == "agent" and args[2] == "send" then
+			cb(nil, "Terminal agents cannot receive chat sends", {
+				code = "agent_terminal_unsupported",
+				data = { effectsApplied = effects_applied },
+			})
+		elseif args[1] == "terminal" and args[2] == "list" then
+			local terminals = { { handle = "term_decoy", agentIdentity = "claude", recordedPaneKey = "wrong:pane" } }
+			if available then
+				table.insert(terminals, { handle = "term_exact", agentIdentity = "claude", recordedPaneKey = pane, writable = true })
+			end
+			cb({ terminals = terminals })
+		elseif args[1] == "terminal" and args[2] == "send" then
+			table.insert(sends, args)
+			cb({})
+		else
+			cb({ entries = {}, state = "done" })
+		end
+	end
+	local success, err = pcall(function()
+		hub.open({ tab = "chat", sidebar = false, usage_bar = false, workspace_id = wt.worktreeId, session_id = "terminal-reply" })
+		tab = vim.api.nvim_get_current_tabpage()
+		local _, reply = hub.get_chat_windows(vim.api.nvim_get_current_win())
+		input = reply
+		ok(input and input.is_alive())
+		vim.api.nvim_set_current_win(input.win)
+		vim.api.nvim_buf_set_lines(input.buf, 0, -1, false, { "synthetic reply" })
+		vim.api.nvim_feedkeys(vim.keycode("<C-s>"), "x", false)
+		eq(sends[1], { "terminal", "send", "--terminal", "term_exact", "--text=synthetic reply", "--json", "--enter" })
+		eq(vim.api.nvim_buf_get_lines(input.buf, 0, -1, false), { "" })
+		available = false
+		vim.api.nvim_buf_set_lines(input.buf, 0, -1, false, { "keep this draft" })
+		vim.api.nvim_feedkeys(vim.keycode("<C-s>"), "x", false)
+		eq(#sends, 1)
+		eq(vim.api.nvim_buf_get_lines(input.buf, 0, -1, false), { "keep this draft" })
+		available = true
+		effects_applied = true
+		vim.api.nvim_feedkeys(vim.keycode("<C-s>"), "x", false)
+		eq(#sends, 1, "a send that may have applied must not fall back to terminal input")
+		eq(vim.api.nvim_buf_get_lines(input.buf, 0, -1, false), { "keep this draft" })
+	end)
+	if input and input.is_alive() then
+		input.close()
+	end
+	if tab and vim.api.nvim_tabpage_is_valid(tab) then
+		vim.api.nvim_set_current_tabpage(tab)
+		vim.cmd.tabclose({ bang = true })
+	end
+	cli.run, cli.list_agents = original_run, original_agents
+	cli.list_workspaces, cli.list_bots = original_workspaces, original_bots
+	if not success then
+		error(err)
+	end
+end)
+
+test("CLI preserves structured Orca errors from nonzero exits", function()
+	local original_system, original_bin = vim.system, cli.orca_bin
+	local detail = { code = "agent_terminal_unsupported", message = "Terminal send unavailable", data = { effectsApplied = false } }
+	local reply
+	cli.orca_bin = function()
+		return "orca"
+	end
+	vim.system = function(_, _, cb)
+		cb({ code = 1, stdout = vim.json.encode({ ok = false, error = detail }), stderr = "" })
+	end
+	cli.run({ "agent", "send", "--json" }, function(result, err, structured)
+		reply = { result = result, err = err, detail = structured }
+	end)
+	vim.system, cli.orca_bin = original_system, original_bin
+	ok(vim.wait(500, function()
+		return reply ~= nil
+	end))
+	eq(reply, { err = detail.message, detail = detail })
 end)
 
 -- Cleanup temp directories

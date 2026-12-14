@@ -647,10 +647,69 @@ local function reconcile_queued_messages(session_id, entries)
 	return remaining
 end
 
+local function terminal_for_agent(agent, cb)
+	if type(agent.paneKey) ~= "string" or agent.paneKey == "" or type(agent.worktreeId) ~= "string" or agent.worktreeId == "" then
+		cb(nil)
+		return
+	end
+	local selector = cli.wt_selector({ worktreeId = agent.worktreeId })
+	cli.run({ "terminal", "list", "--worktree", selector, "--json" }, function(result)
+		local handle
+		for _, terminal in ipairs(result and result.terminals or {}) do
+			local pane_matches = terminal.recordedPaneKey == agent.paneKey
+				or (terminal.tabId and terminal.leafId and (terminal.tabId .. ":" .. terminal.leafId) == agent.paneKey)
+			if pane_matches and terminal.connected ~= false and terminal.writable ~= false
+				and type(terminal.agentIdentity) == "string" and terminal.agentIdentity ~= ""
+				and (not agent.agent or terminal.agentIdentity == agent.agent)
+				and type(terminal.handle) == "string" and terminal.handle ~= ""
+			then
+				if handle and handle ~= terminal.handle then
+					cb(nil)
+					return
+				end
+				handle = terminal.handle
+			end
+		end
+		cb(handle)
+	end, { silent = true })
+end
+
+local function send_to_terminal_session(address, label, text, cb)
+	cli.list_agents(function(agents)
+		for _, agent in ipairs(agents or {}) do
+			if agent.kind == "terminal" and type(agent.orcaSessionId) == "string"
+				and cli.session_address(agent.orcaSessionId) == address
+			then
+				terminal_for_agent(agent, function(handle)
+					if handle then
+						M.send_to_terminal(handle, label, text, true, cb)
+					else
+						cli.notify("No writable terminal found for " .. label, vim.log.levels.ERROR)
+						cb(false)
+					end
+				end)
+				return
+			end
+		end
+		cli.notify("Could not locate the terminal agent for " .. label, vim.log.levels.ERROR)
+		cb(false)
+	end, { force = true, silent = true })
+end
+
 function M.send_to_session(session_id, label, text, cb)
 	local addr = cli.session_address(session_id)
-	cli.run({ "agent", "send", "--id", addr, "--text=" .. tostring(text or ""), "--json" }, function(res, err)
+	cli.run({ "agent", "send", "--id", addr, "--text=" .. tostring(text or ""), "--json" }, function(res, err, detail)
 		if err then
+			if type(detail) == "table" and detail.code == "agent_terminal_unsupported" and type(detail.data) == "table"
+				and detail.data.effectsApplied == false
+			then
+				send_to_terminal_session(addr, label, text, function(ok)
+					if cb then
+						cb(ok, nil, "terminal")
+					end
+				end)
+				return
+			end
 			cli.notify("Failed to send to " .. label .. ": " .. err, vim.log.levels.ERROR)
 			if cb then
 				cb(false, nil)
@@ -1342,7 +1401,7 @@ local function resolve_link_in_line(line, col, base_cwd)
 	return nil
 end
 
---- Open a resolved chat link (file in code pane or clean new tab at line/col, MR URL in MR tab, Orca item detail, Orca chat, or external URL in browser).
+--- Open a resolved chat link, using a split for local files or MR summaries by default.
 local function open_link(target, opts)
 	opts = opts or {}
 	if type(target) ~= "table" then
@@ -1351,12 +1410,20 @@ local function open_link(target, opts)
 	if target.kind == "item" and tonumber(target.number) then
 		local ok_items, items_mod = pcall(require, "orca.items")
 		if ok_items and items_mod and items_mod.open_item_detail then
-			items_mod.open_item_detail(tonumber(target.number))
+			items_mod.open_item_detail(tonumber(target.number), nil, opts)
 			return true
 		end
 		return false
 	end
 	if target.kind == "chat" and type(target.session_id) == "string" and target.session_id ~= "" then
+		local layout = opts.split
+		if opts.new_tab then
+			vim.cmd.tabnew()
+			layout = { anchor = vim.api.nvim_get_current_win() }
+		end
+		if opts.new_tab or (layout and layout.explicit) then
+			return M.open_dock({ session_id = target.session_id, label = target.label, split = layout, focus = true }) ~= nil
+		end
 		M.open_reader(target.session_id, target.label or "Agent Chat")
 		return true
 	end
@@ -1375,7 +1442,7 @@ local function open_link(target, opts)
 				ref = mr.ref_label,
 				title = target.label or (mr.repo .. " " .. mr.ref_label),
 				url = mr.url,
-			})
+			}, opts)
 			return true
 		end
 		vim.ui.open(target.url)
@@ -1388,38 +1455,14 @@ local function open_link(target, opts)
 			return false
 		end
 		local ext = (target.path:match("%.([%w]+)$") or ""):lower()
-		if ext == "pdf" or ext == "png" or ext == "jpg" or ext == "jpeg" or ext == "gif" or ext == "webp" or ext == "html" then
+		if opts.browser or ext == "pdf" or ext == "png" or ext == "jpg" or ext == "jpeg" or ext == "gif" or ext == "webp" or ext == "html" then
 			vim.ui.open(target.path)
 			return true
 		end
-		if opts.prefer_split_left_of and not opts.new_tab and vim.api.nvim_win_is_valid(opts.prefer_split_left_of) then
-			-- Reuse an existing code window in this tab, or split left of the chat dock cleanly
-			local code_win = nil
-			for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
-				local b = vim.api.nvim_win_get_buf(w)
-				local ft = vim.bo[b].filetype or ""
-				local bname = vim.api.nvim_buf_get_name(b)
-				if not vim.startswith(ft, "snacks_") and not vim.startswith(bname, "orca://") and vim.bo[b].buftype == "" then
-					code_win = w
-					break
-				end
-			end
-			if not code_win then
-				local new_buf = vim.api.nvim_create_buf(true, false)
-				local ok_w, new_win = pcall(vim.api.nvim_open_win, new_buf, true, { split = "left", win = opts.prefer_split_left_of })
-				if ok_w and new_win then
-					code_win = new_win
-				end
-			end
-			if code_win and vim.api.nvim_win_is_valid(code_win) then
-				vim.api.nvim_set_current_win(code_win)
-				vim.cmd.edit(vim.fn.fnameescape(target.path))
-			else
-				vim.cmd("tabedit " .. vim.fn.fnameescape(target.path))
-			end
-		else
-			-- Open directly in a clean new tab (works reliably from :Orca Hub & float reader without explorer hijack)
+		if opts.new_tab then
 			vim.cmd("tabedit " .. vim.fn.fnameescape(target.path))
+		elseif not require("orca.split").open_file(target.path, opts.split) then
+			return false
 		end
 		if target.line and target.line > 0 then
 			local max_l = vim.api.nvim_buf_line_count(0)
@@ -1568,6 +1611,9 @@ end
 --- Fuzzy-pick any file, Markdown report, MR, item, or URL referenced in a chat transcript.
 local function pick_chat_links(lines, base_cwd, open_opts)
 	open_opts = open_opts or {}
+	if not open_opts.new_tab and not open_opts.split then
+		open_opts = vim.tbl_extend("force", open_opts, { split = require("orca.split").adjacent() })
+	end
 	local refs = extract_links_from_lines(lines or {}, base_cwd)
 	if #refs == 0 then
 		cli.notify("No files, reports, MRs, or URLs found in this chat", vim.log.levels.INFO)
@@ -1586,8 +1632,8 @@ local function pick_chat_links(lines, base_cwd, open_opts)
 				ref = r,
 			})
 		end
-		snacks.picker.pick({
-			title = string.format("📎 Chat References (%d) · <CR> open · <C-t> new tab · <C-b> browser", #refs),
+		snacks.picker.pick(require("orca.split").picker({
+			title = string.format("📎 Chat References (%d) · <CR> open · <C-v>/<C-s> split · <C-t> tab · p preview", #refs),
 			items = picker_items,
 			format = function(p)
 				local r = p.ref
@@ -1605,12 +1651,6 @@ local function pick_chat_links(lines, base_cwd, open_opts)
 				end
 			end,
 			actions = {
-				open_new_tab = function(picker, chosen)
-					picker:close()
-					if chosen and chosen.ref then
-						open_link(chosen.ref.target, vim.tbl_extend("force", open_opts, { new_tab = true }))
-					end
-				end,
 				open_browser = function(picker, chosen)
 					picker:close()
 					if chosen and chosen.ref then
@@ -1621,12 +1661,13 @@ local function pick_chat_links(lines, base_cwd, open_opts)
 			win = {
 				input = {
 					keys = {
-						["<C-t>"] = { "open_new_tab", mode = { "i", "n" } },
 						["<C-b>"] = { "open_browser", mode = { "i", "n" } },
 					},
 				},
 			},
-		})
+		}, open_opts, function(chosen, dest)
+			open_link(chosen.ref.target, dest)
+		end))
 		return true
 	end
 
@@ -1759,11 +1800,11 @@ function M.open_reader(session_id, label)
 	local addr = cli.session_address(session_id)
 	local buf, win = nil, nil
 	local timer = nil
+	local tab_enter_autocmd
 	local active_wait = nil
 	local closed = false
 	local in_flight = false
 	local last_sig = ""
-	local grace_polls = 0
 
 	local function stop_poll()
 		if timer then
@@ -1784,6 +1825,10 @@ function M.open_reader(session_id, label)
 		closed = true
 		stop_poll()
 		cancel_wait()
+		if tab_enter_autocmd then
+			pcall(vim.api.nvim_del_autocmd, tab_enter_autocmd)
+			tab_enter_autocmd = nil
+		end
 	end
 
 	local fetch_and_render
@@ -1872,7 +1917,7 @@ function M.open_reader(session_id, label)
 				apply_chat_highlights(buf, CHAT_HL_NS, lines)
 				vim.api.nvim_win_set_cursor(win, { math.max(1, #lines), 0 })
 
-				vim.keymap.set("n", "<CR>", function()
+				local function open_reference(mode)
 					if not (buf and vim.api.nvim_buf_is_valid(buf) and win and vim.api.nvim_win_is_valid(win)) then
 						return
 					end
@@ -1880,11 +1925,18 @@ function M.open_reader(session_id, label)
 					local cur = vim.api.nvim_buf_get_lines(buf, pos[1] - 1, pos[1], false)[1] or ""
 					local target = resolve_link_in_line(cur, pos[2] + 1, vim.uv.cwd())
 					if target then
-						pcall(vim.api.nvim_win_close, win, true)
-						open_link(target, { new_tab = true })
+						local dest = require("orca.split").destination(win, mode)
+						if mode ~= "preview" then
+							pcall(vim.api.nvim_win_close, win, true)
+						end
+						open_link(target, dest)
 					else
 						cli.notify("No file/link on this line — press o to pick any reference in this chat", vim.log.levels.INFO)
 					end
+				end
+				require("orca.split").bind_destinations(buf, open_reference)
+				vim.keymap.set("n", "<CR>", function()
+					open_reference("current")
 				end, { buffer = buf, nowait = true, silent = true })
 
 				vim.keymap.set("n", "o", function()
@@ -1893,13 +1945,16 @@ function M.open_reader(session_id, label)
 					end
 					local all_l = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
 					pcall(vim.api.nvim_win_close, win, true)
-					pick_chat_links(all_l, vim.uv.cwd(), { new_tab = true })
+					pick_chat_links(all_l, vim.uv.cwd(), require("orca.split").destination(nil, "current"))
 				end, { buffer = buf, nowait = true, silent = true })
 
 				vim.api.nvim_create_autocmd("BufWipeout", {
 					buffer = buf,
 					once = true,
 					callback = mark_closed,
+				})
+				tab_enter_autocmd = vim.api.nvim_create_autocmd("TabEnter", {
+					callback = start_poll,
 				})
 
 				vim.keymap.set("n", "R", function()
@@ -1918,7 +1973,6 @@ function M.open_reader(session_id, label)
 								if closed or not ok then
 									return
 								end
-								grace_polls = 8
 								start_poll()
 								fetch_and_render(false)
 								cancel_wait()
@@ -1927,7 +1981,6 @@ function M.open_reader(session_id, label)
 									if closed then
 										return
 									end
-									grace_polls = 0
 									fetch_and_render(false)
 								end)
 							end)
@@ -1936,15 +1989,7 @@ function M.open_reader(session_id, label)
 				end, { buffer = buf, nowait = true, silent = true })
 			end
 
-			if is_visible() and (state == "working" or pending_q ~= nil) then
-				grace_polls = 0
-				start_poll()
-			elseif is_visible() and grace_polls > 0 then
-				grace_polls = grace_polls - 1
-				start_poll()
-			else
-				stop_poll()
-			end
+			start_poll()
 		end)
 	end
 
@@ -2232,10 +2277,6 @@ end
 local dock_by_tab = {} -- [tabpage] = dock handle
 local docks_by_buf = {}
 
-local function esc_wb(s)
-	return (tostring(s or ""):gsub("%%", "%%%%"))
-end
-
 local function agent_priority_score(ag)
 	local st = type(ag.state) == "string" and ag.state:lower() or ""
 	local s_rank = (st == "blocked" or st == "waiting") and 400
@@ -2335,28 +2376,17 @@ local function resolve_workspace_chat_target(wt, explicit_sid, explicit_label, c
 			local title = (type(pick.title) == "string" and pick.title ~= "") and pick.title or pick.agent
 			local lbl = (title and title ~= "" and title ~= wt_label) and (wt_label .. " · " .. title) or wt_label
 			if pick.kind == "terminal" then
-				-- Also resolve terminal handle so terminal agents can read scrollback & accept replies
-				local selector = type(wt) == "table" and cli.wt_selector(wt) or nil
-				if selector then
-					cli.run({ "terminal", "list", "--worktree", selector, "--json" }, function(tres)
-						local handle = nil
-						for _, t in ipairs(tres and tres.terminals or {}) do
-							if t.handle and (not pick.agent or t.agentIdentity == pick.agent) then
-								handle = t.handle
-								break
-							end
-						end
-						cb({
-							session_id = pick.orcaSessionId,
-							kind = "terminal",
-							terminal_handle = handle,
-							label = lbl,
-							ag = pick,
-							wt = wt,
-						})
-					end, { silent = true })
-					return
-				end
+				terminal_for_agent(pick, function(handle)
+					cb({
+						session_id = pick.orcaSessionId,
+						kind = "terminal",
+						terminal_handle = handle,
+						label = lbl,
+						ag = pick,
+						wt = wt,
+					})
+				end)
+				return
 			end
 			cb({
 				session_id = pick.orcaSessionId,
@@ -2521,10 +2551,13 @@ function M.open_dock(opts)
 	vim.wo[win].fillchars = "eob: "
 	vim.wo[win].conceallevel = 2
 	vim.wo[win].concealcursor = "nc"
-	vim.wo[win].winfixwidth = true
-	pcall(function()
-		vim.wo[win].winfixbuf = true
-	end)
+	local replaceable = opts.split and not opts.split.direction
+	if not replaceable then
+		vim.wo[win].winfixwidth = true
+		pcall(function()
+			vim.wo[win].winfixbuf = true
+		end)
+	end
 
 	local state = {
 		wt = wt,
@@ -2585,7 +2618,7 @@ function M.open_dock(opts)
 
 	local input_box = nil
 
-	local function close()
+	local function close(keep_buffer)
 		if state.closed then
 			return
 		end
@@ -2604,7 +2637,7 @@ function M.open_dock(opts)
 		if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == buf then
 			pcall(vim.api.nvim_win_close, win, true)
 		end
-		if vim.api.nvim_buf_is_valid(buf) then
+		if not keep_buffer and vim.api.nvim_buf_is_valid(buf) then
 			pcall(vim.api.nvim_buf_delete, buf, { force = true })
 		end
 	end
@@ -2643,15 +2676,11 @@ function M.open_dock(opts)
 		else
 			st_txt = st ~= "" and (" [" .. st .. "]") or ""
 		end
-		local meta_txt = (type(state.meta_badge) == "string" and state.meta_badge ~= "")
-				and (" %#Comment#(" .. esc_wb(state.meta_badge) .. ")%#WinBar#")
-			or ""
-		vim.wo[win].winbar = "%#OrcaBrand# 💬 Chat %#WinBar# "
-			.. esc_wb(lbl)
-			.. meta_txt
-			.. st_hl
-			.. esc_wb(st_txt)
-			.. "%<%#WinBar#%=%#Comment# o:files · i:reply · v+<CR>:quote · O:Orca · q:close "
+		local meta = state.meta_badge and state.meta_badge ~= "" and (" (" .. state.meta_badge .. ")") or ""
+		local label = "Chat " .. lbl
+		if vim.fn.strdisplaywidth(label .. meta .. st_txt) + 2 <= vim.api.nvim_win_get_width(win) then label = label .. meta end
+		vim.wo[win].winbar = require("orca.header").bar(win, label, st_txt,
+			{" o:files · i:reply · v+<CR>:quote · O:Orca · q:close", " o:files · i:reply"}, nil, st_hl:sub(3,-2))
 		if input_box and input_box.is_alive() then
 			input_box.set_label(lbl, has_pending and "Prompt pending in Orca" or false)
 		end
@@ -2727,7 +2756,8 @@ function M.open_dock(opts)
 	local fetch_and_render
 
 	local function start_poll()
-		if state.closed or state.timer or not is_visible() then
+		local target = state.target
+		if state.closed or state.timer or not is_visible() or not target or not (target.session_id or target.terminal_handle) then
 			return
 		end
 		state.timer = vim.uv.new_timer()
@@ -2762,6 +2792,7 @@ function M.open_dock(opts)
 			}, true)
 			return
 		end
+		start_poll()
 		if state.in_flight then
 			return
 		end
@@ -2839,9 +2870,9 @@ function M.open_dock(opts)
 				end
 				state.in_flight = false
 				if not is_poll then
+					state.last_sig = ""
 					write_lines({ "_Failed to read chat: " .. err .. "_" }, false)
 				end
-				stop_poll()
 				return
 			end
 			if tgt.kind == "terminal" and type(res.entries) == "table" and #res.entries == 0 and tgt.terminal_handle then
@@ -2870,6 +2901,11 @@ function M.open_dock(opts)
 			local st = pending_q and "waiting" or (res and res.state or (tgt.kind == "terminal" and "terminal" or "idle"))
 			local lines = format_chat_entries(res, { session_id = tgt.session_id })
 			state.last_state = st
+			if st == "working" then
+				state.grace_polls = 0
+			elseif is_poll and state.grace_polls > 0 then
+				state.grace_polls = state.grace_polls - 1
+			end
 			local still_working = is_effectively_working()
 			if still_working then
 				if not state.working_since then
@@ -2894,17 +2930,6 @@ function M.open_dock(opts)
 				start_anim()
 			else
 				stop_anim()
-			end
-			if is_visible() and (st == "working" or pending_q ~= nil or has_queued_messages(tgt.session_id)) then
-				if st == "working" then
-					state.grace_polls = 0
-				end
-				start_poll()
-			elseif is_visible() and state.grace_polls > 0 then
-				state.grace_polls = state.grace_polls - 1
-				start_poll()
-			else
-				stop_poll()
 			end
 		end, { silent = true })
 	end
@@ -2936,28 +2961,39 @@ function M.open_dock(opts)
 		end)
 	end
 
-	local function submit_reply_text(input)
+	local function refresh_after_terminal_reply()
+		state.grace_polls = 6
+		start_poll()
+		vim.defer_fn(function()
+			if is_alive() then
+				fetch_and_render(false, true)
+			end
+		end, 400)
+	end
+
+	local function submit_reply_text(input, finish)
 		if not is_alive() then
+			finish(false)
 			return
 		end
 		local tgt = state.target
 		if not tgt then
 			cli.notify("No active agent session selected — press / to pick one", vim.log.levels.WARN)
+			finish(false)
 			return
 		end
 		if tgt.kind == "terminal" and tgt.terminal_handle then
-			M.send_to_terminal(tgt.terminal_handle, tgt.label or "Agent", input, true)
-			state.grace_polls = 6
-			start_poll()
-			vim.defer_fn(function()
-				if is_alive() then
-					fetch_and_render(false, true)
+			M.send_to_terminal(tgt.terminal_handle, tgt.label or "Agent", input, true, function(ok)
+				finish(ok)
+				if ok and is_alive() and state.target == tgt then
+					refresh_after_terminal_reply()
 				end
-			end, 400)
+			end)
 			return
 		end
 		if not tgt.session_id then
 			cli.notify("Cannot send to this session directly — press O to open in Orca GUI", vim.log.levels.WARN)
+			finish(false)
 			return
 		end
 		if state.pending_question then
@@ -2966,8 +3002,13 @@ function M.open_dock(opts)
 				vim.log.levels.WARN
 			)
 		end
-		M.send_to_session(tgt.session_id, tgt.label or "Agent", input, function(ok, req_id)
-			if not is_alive() or not ok then
+		M.send_to_session(tgt.session_id, tgt.label or "Agent", input, function(ok, req_id, kind)
+			finish(ok)
+			if not is_alive() or not ok or state.target ~= tgt then
+				return
+			end
+			if kind == "terminal" then
+				refresh_after_terminal_reply()
 				return
 			end
 			if not state.pending_question then
@@ -3110,14 +3151,15 @@ function M.open_dock(opts)
 		local line = vim.api.nvim_buf_get_lines(buf, pos[1] - 1, pos[1], false)[1] or ""
 		local target = resolve_link_in_line(line, pos[2] + 1, dock_search_roots())
 		if target then
-			open_link(target, { new_tab = new_tab == true, prefer_split_left_of = win })
+			open_link(target, require("orca.split").destination(win, new_tab))
 		else
 			cli.notify("No file/link on this line — press o to pick any file, report, or MR in this chat", vim.log.levels.INFO)
 		end
 	end
 	vim.keymap.set("n", "<CR>", function()
-		open_link_under_cursor(false)
+		open_link_under_cursor("current")
 	end, m)
+	require("orca.split").bind_destinations(buf, open_link_under_cursor)
 	vim.keymap.set("n", "gf", function()
 		open_link_under_cursor(false)
 	end, m)
@@ -3126,7 +3168,7 @@ function M.open_dock(opts)
 	end, m)
 	vim.keymap.set("n", "o", function()
 		local all_l = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
-		pick_chat_links(all_l, dock_search_roots(), { prefer_split_left_of = win })
+		pick_chat_links(all_l, dock_search_roots(), require("orca.split").destination(win, "current"))
 	end, m)
 	for _, k in ipairs({ "zz", "zt" }) do
 		vim.keymap.set("n", k, function()
@@ -3165,12 +3207,13 @@ function M.open_dock(opts)
 			end
 		end,
 	})
-	vim.api.nvim_create_autocmd({ "TabEnter", "WinEnter" }, {
+	vim.api.nvim_create_autocmd({ "TabEnter", "WinEnter", "BufWinEnter", "WinResized", "VimResized" }, {
 		group = au,
 		callback = function()
 			if not is_alive() then
 				stop_poll()
 				stop_anim()
+				if vim.api.nvim_buf_is_valid(buf) and vim.b[buf].orca_suspended then return end
 				pcall(vim.api.nvim_del_augroup_by_id, au)
 				return
 			end
@@ -3179,9 +3222,7 @@ function M.open_dock(opts)
 				if state.last_state == "working" and not state.pending_question then
 					start_anim()
 				end
-				if state.last_state == "working" or state.grace_polls > 0 then
-					fetch_and_render(true, false)
-				end
+				start_poll()
 			end
 		end,
 	})
@@ -3213,6 +3254,15 @@ function M.open_dock(opts)
 		end,
 		get_worktree = function()
 			return state.wt
+		end,
+		duplicate = function(target_win, source_buf)
+			local target = state.target
+			return M.open_dock({
+				wt = state.wt,
+				session_id = target and target.session_id,
+				label = target and target.label,
+				split = { anchor = target_win, buffer = source_buf },
+			})
 		end,
 		tabpage = tabpage,
 		wt_id = wt_id,
@@ -3250,6 +3300,9 @@ function M.open_dock(opts)
 			vim.schedule(close)
 		end,
 	})
+	if replaceable then
+		require("orca.split").track_chat(win, buf, au)
+	end
 	load_target(wt, opts.session_id, opts.label)
 	return handle
 end
@@ -3287,13 +3340,34 @@ function M.notify_event(evt)
 	end
 end
 
-function M.get_dock_for_window(win)
+function M.get_dock_for_window(win, include_duplicate)
 	for _, dock in pairs(docks_by_buf) do
 		local input = dock.get_input_box()
 		if dock.is_alive() and (dock.win == win or (input and input.win == win)) then
 			return dock
 		end
 	end
+	if include_duplicate then
+		local dock = docks_by_buf[vim.api.nvim_win_get_buf(win)]
+		if dock and dock.is_alive() then
+			return dock
+		end
+	end
+end
+
+function M.duplicate_window(win, buf)
+	local tabpage = vim.api.nvim_win_get_tabpage(win)
+	local dock = docks_by_buf[buf]
+	if dock and dock.tabpage == tabpage and dock.is_alive() and dock.win ~= win then
+		return dock.duplicate(win, buf) ~= nil
+	end
+	for _, candidate in pairs(docks_by_buf) do
+		local input = candidate.get_input_box()
+		if candidate.tabpage == tabpage and candidate.is_alive() and input and input.buf == buf and input.win ~= win then
+			return candidate.duplicate(win, buf) ~= nil
+		end
+	end
+	return false
 end
 
 --- Collect deduplicated effort options for a model (merging standard `efforts` + `chatEfforts`).

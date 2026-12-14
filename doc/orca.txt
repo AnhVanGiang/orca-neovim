@@ -107,11 +107,25 @@ Top-level `opts.prefix` is a shorthand for `opts.keymaps.prefix`.
 `:OrcaFiles[!]`                                                  *:OrcaFiles*
     Pick changed/touched files with `+N -M` stats (`!` scans whole tree).
 
+`:OrcaPane [chat|mr|item|file]`                                    *:OrcaPane*
+    Open Orca content in the focused window. Create the window first with
+    a regular split such as <C-w>v or <C-w>s. The new window starts in the
+    same Orca view and has independent navigation and its own reply draft.
+    Splitting from either the transcript or the reply box keeps them
+    together. Other Hub views, files and MRs use the full pane. Return
+    to Chat to restore that pane's draft. Use :edit or :buffer to switch
+    to a file and <C-^> to return to the alternate buffer.
+
 `:OrcaSplit [right|below]`                                       *:OrcaSplit*
-    Pick a chat session, MR/PR, item, or file to open in the current tab.
-    Defaults to a split on the right. In an Orca pane, use <C-w>v or
-    <leader>vs for a split on the right or <C-w>s for a split below.
-    Each chat split has its own session and reply draft.
+    Pick Orca content and create a new split for it in the current tab.
+    Defaults to a split on the right.
+
+    In Hub lists, chat references and attachment pickers, use <CR> for
+    the current pane, <C-v> for a right split, <C-s> for a split below,
+    <C-t> for a tab or p in Normal mode for a floating preview.
+    Use q to return from Orca details or <C-^> for the alternate buffer
+    after opening a file. In reply boxes <C-s> still sends.
+    For MR diffs use d for a split, gD for a tab or D for Diffview.
 
 `:OrcaMessage[!]` / `:OrcaRead[!]`                             *:OrcaMessage*
     Send file/selection to the tree bot or open the live-polling chat float

@@ -432,7 +432,8 @@ local function open_scratch_tab(uri, title_bar, lines, ft, split)
 	vim.bo[buf].buflisted = false
 	vim.bo[buf].filetype = ft or "markdown"
 	vim.b[buf].barbecue_entries = nil
-	pcall(vim.api.nvim_buf_set_name, buf, split and (uri .. "/" .. buf) or uri)
+	local name = (split or vim.fn.bufnr(uri) ~= -1) and (uri .. "/" .. buf) or uri
+	pcall(vim.api.nvim_buf_set_name, buf, name)
 	vim.api.nvim_buf_set_lines(buf, 0, -1, false, cli.sanitize_lines(lines))
 	vim.bo[buf].modifiable = false
 	local win
@@ -454,13 +455,18 @@ local function open_scratch_tab(uri, title_bar, lines, ft, split)
 	vim.wo[win].signcolumn = "no"
 	vim.wo[win].winbar = title_bar
 	local function close()
-		if split then
+		if split and split.inline and vim.api.nvim_buf_is_valid(split.buffer) then
+			vim.api.nvim_win_set_buf(win, split.buffer)
+		elseif split then
 			pcall(vim.api.nvim_win_close, win, false)
 		elseif #vim.api.nvim_list_tabpages() > 1 then
 			pcall(vim.cmd.tabclose)
 		elseif vim.api.nvim_buf_is_valid(buf) then
 			pcall(vim.api.nvim_buf_delete, buf, { force = true })
 		end
+	end
+	if split and split.preview then
+		vim.keymap.set("n", "<Esc>", close, { buffer = buf, nowait = true, silent = true })
 	end
 	vim.keymap.set("n", "q", close, { buffer = buf, nowait = true, silent = true })
 	return buf, win, close
@@ -580,7 +586,60 @@ local function open_mr_native_diff(att, mr_data)
 	end)
 end
 
---- Open an attached MR/PR in a new Neovim tab with cached details (`glab`/`gh`), `d` cached diff split, `D` native DiffviewOpen, `r` refresh, and `b` browser.
+--- Open a cached unified diff for an attached MR/PR.
+local function open_mr_diff(att, split)
+	local label = (att.repo or "MR") .. " " .. (att.ref or "")
+	local uri = "orca://mr/" .. (att.repo or "repo"):gsub("[^%w%-%._]", "_") .. "_" .. tostring(att.number or "0") .. "/diff"
+	local winbar = "%#OrcaBrand# 🔀 Diff · " .. label:gsub("%%", "%%%%")
+		.. " %=%#Comment# D:git diffview · r:refresh · b:browser · q:close "
+	local buf, win = open_scratch_tab(uri, winbar, { "Loading diff…" }, "diff", split)
+	if not buf then
+		return
+	end
+	vim.wo[win].wrap = false
+	require("orca.split").register_pane(buf, win, function(target)
+		open_mr_diff(att, target)
+	end)
+	local function is_alive()
+		return vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == buf
+	end
+	local function write(lines)
+		if is_alive() then
+			vim.bo[buf].modifiable = true
+			vim.api.nvim_buf_set_lines(buf, 0, -1, false, cli.sanitize_lines(lines))
+			vim.bo[buf].modifiable = false
+		end
+	end
+	local function refresh(force)
+		fetch_mr_diff(att, function(lines, err)
+			if lines then
+				write(lines)
+			elseif err == "no_cli" then
+				write({ "Install gh or glab to load the diff, or press b to open the MR in your browser." })
+			else
+				write({ "Could not load diff: " .. tostring(err or "unknown error") })
+			end
+		end, { force = force, on_refresh = write })
+	end
+	local map = { buffer = buf, nowait = true, silent = true }
+	for _, key in ipairs({ "r", "R" }) do
+		vim.keymap.set("n", key, function()
+			refresh(true)
+		end, map)
+	end
+	vim.keymap.set("n", "D", function()
+		open_mr_native_diff(att, cache.get("mr_view:" .. mr_cache_id(att)))
+	end, map)
+	vim.keymap.set("n", "b", function()
+		if att.url then
+			vim.ui.open(att.url)
+		end
+	end, map)
+	refresh(false)
+	return { win = win, is_alive = is_alive, refresh = refresh }
+end
+
+--- Open the cached MR/PR summary and its navigation actions.
 local function open_mr_tab(att, split)
 	local label = (att.repo or "MR") .. " " .. (att.ref or "")
 	local uri = "orca://mr/" .. (att.repo or "repo"):gsub("[^%w%-%._]", "_") .. "_" .. tostring(att.number or "0")
@@ -597,10 +656,12 @@ local function open_mr_tab(att, split)
 	if not buf then
 		return
 	end
+	require("orca.split").register_pane(buf, win, function(target)
+		open_mr_tab(att, target)
+	end)
 
 	local latest_mr_data = nil
-	local diff_buf = nil
-	local diff_win = nil
+	local diff_view
 
 	local function set_buf_lines(target_buf, new_lines)
 		if not (target_buf and vim.api.nvim_buf_is_valid(target_buf)) then
@@ -658,75 +719,14 @@ local function open_mr_tab(att, split)
 	end
 
 	local function show_diff_split(force)
-		local function open_or_update(diff_lines)
-			if diff_win and vim.api.nvim_win_is_valid(diff_win) and diff_buf and vim.api.nvim_buf_is_valid(diff_buf) then
-				set_buf_lines(diff_buf, diff_lines)
-				vim.api.nvim_set_current_win(diff_win)
-				return
+		if diff_view and diff_view.is_alive() then
+			vim.api.nvim_set_current_win(diff_view.win)
+			if force then
+				diff_view.refresh(true)
 			end
-			local dbuf = vim.api.nvim_create_buf(false, true)
-			vim.bo[dbuf].buftype = "nofile"
-			vim.bo[dbuf].bufhidden = "wipe"
-			vim.bo[dbuf].swapfile = false
-			vim.bo[dbuf].filetype = "diff"
-			pcall(vim.api.nvim_buf_set_name, dbuf, uri .. "/diff")
-			vim.api.nvim_buf_set_lines(dbuf, 0, -1, false, diff_lines)
-			vim.bo[dbuf].modifiable = false
-			local target_win = vim.api.nvim_win_is_valid(win) and win or vim.api.nvim_get_current_win()
-			local dwin = vim.api.nvim_open_win(dbuf, true, { split = "right", win = target_win })
-			vim.wo[dwin].wrap = false
-			vim.wo[dwin].winbar = "%#OrcaBrand# 🔀 Diff · "
-				.. label:gsub("%%", "%%%%")
-				.. " %#WinBar#%%=%#Comment# D:git diffview · r:refresh · b:browser · q:close "
-			diff_buf = dbuf
-			diff_win = dwin
-			vim.keymap.set("n", "q", function()
-				if vim.api.nvim_win_is_valid(dwin) then
-					pcall(vim.api.nvim_win_close, dwin, true)
-				end
-			end, { buffer = dbuf, nowait = true, silent = true })
-			vim.keymap.set("n", "D", function()
-				open_mr_native_diff(att, latest_mr_data)
-			end, { buffer = dbuf, nowait = true, silent = true })
-			vim.keymap.set("n", "r", function()
-				show_diff_split(true)
-			end, { buffer = dbuf, nowait = true, silent = true })
-			vim.keymap.set("n", "R", function()
-				show_diff_split(true)
-			end, { buffer = dbuf, nowait = true, silent = true })
-			vim.keymap.set("n", "b", function()
-				if att.url then
-					vim.ui.open(att.url)
-				end
-			end, { buffer = dbuf, nowait = true, silent = true })
+			return
 		end
-
-		if not force and not cache.get("mr_diff:" .. mr_cache_id(att)) then
-			cli.notify("Loading diff for " .. label .. "…")
-		elseif force then
-			cli.notify("Refreshing diff for " .. label .. "…")
-		end
-		fetch_mr_diff(att, function(diff_lines, err)
-			if err == "no_cli" then
-				cli.notify("No glab/gh CLI available for MR diff — opening in browser", vim.log.levels.INFO)
-				if att.url then
-					vim.ui.open(att.url)
-				end
-				return
-			end
-			if err or not diff_lines then
-				cli.notify("Failed to load diff: " .. tostring(err or "error"), vim.log.levels.WARN)
-				return
-			end
-			open_or_update(diff_lines)
-		end, {
-			force = force == true,
-			on_refresh = function(fresh_lines)
-				if diff_buf and vim.api.nvim_buf_is_valid(diff_buf) and type(fresh_lines) == "table" then
-					set_buf_lines(diff_buf, fresh_lines)
-				end
-			end,
-		})
+		diff_view = open_mr_diff(att, require("orca.split").adjacent(win))
 	end
 
 	local function load_mr_view(force)
@@ -775,6 +775,10 @@ local function open_mr_tab(att, split)
 		show_diff_split(false)
 	end, { buffer = buf, nowait = true, silent = true })
 
+	vim.keymap.set("n", "gD", function()
+		open_mr_diff(att)
+	end, { buffer = buf, nowait = true, silent = true })
+
 	vim.keymap.set("n", "D", function()
 		open_mr_native_diff(att, latest_mr_data)
 	end, { buffer = buf, nowait = true, silent = true })
@@ -782,7 +786,7 @@ local function open_mr_tab(att, split)
 	vim.keymap.set("n", "r", function()
 		cli.notify("Refreshing " .. label .. "…")
 		load_mr_view(true)
-		if diff_win and vim.api.nvim_win_is_valid(diff_win) then
+		if diff_view and diff_view.is_alive() then
 			show_diff_split(true)
 		end
 	end, { buffer = buf, nowait = true, silent = true })
@@ -790,7 +794,7 @@ local function open_mr_tab(att, split)
 	vim.keymap.set("n", "R", function()
 		cli.notify("Refreshing " .. label .. "…")
 		load_mr_view(true)
-		if diff_win and vim.api.nvim_win_is_valid(diff_win) then
+		if diff_view and diff_view.is_alive() then
 			show_diff_split(true)
 		end
 	end, { buffer = buf, nowait = true, silent = true })
@@ -798,26 +802,32 @@ local function open_mr_tab(att, split)
 	load_mr_view(false)
 end
 
---- Open a single item attachment (MR in new tab, native git diffview, markdown/code file in new tab, worker report in new tab, or URL in browser).
+--- Open an item attachment beside the current pane by default.
 local function open_attachment(att, opts)
 	opts = opts or {}
 	if type(att) ~= "table" then
 		return
 	end
+	local split = require("orca.split")
+	local placement = not opts.new_tab and (opts.split or split.adjacent()) or nil
 	if att.kind == "mr" then
 		if opts.browser == true then
 			vim.ui.open(att.url)
 		elseif opts.native_diff == true then
 			open_mr_native_diff(att)
+		elseif opts.diff then
+			open_mr_diff(att, placement)
 		else
-			open_mr_tab(att, opts.split)
+			open_mr_tab(att, placement)
 		end
 	elseif att.kind == "file" and type(att.path) == "string" and att.path ~= "" then
 		local ext = (att.ext or ""):lower()
-		if ext == "pdf" or ext == "png" or ext == "jpg" or ext == "jpeg" or ext == "gif" or ext == "webp" or ext == "html" then
+		if opts.browser or ext == "pdf" or ext == "png" or ext == "jpg" or ext == "jpeg" or ext == "gif" or ext == "webp" or ext == "html" then
 			vim.ui.open(att.path)
-		else
+		elseif opts.new_tab then
 			vim.cmd("tabedit " .. vim.fn.fnameescape(att.path))
+		else
+			split.open_file(att.path, placement)
 		end
 	elseif att.kind == "report" then
 		local uri = "orca://report/item_" .. tostring(att.item_number or 0) .. "_" .. tostring(att.ref or "1"):gsub("[^%w%-%._]", "_")
@@ -839,26 +849,37 @@ local function open_attachment(att, opts)
 			end
 		end
 		append_multiline(clean, att.body or "")
-		local rbuf, rwin = open_scratch_tab(uri, wb, clean, "markdown")
+		local rbuf, rwin = open_scratch_tab(uri, wb, clean, "markdown", placement)
+		if not rbuf then
+			return
+		end
+		split.register_pane(rbuf, rwin, function(target)
+			open_attachment(att, { split = target })
+		end)
 		chat.apply_chat_highlights(rbuf, nil, clean)
-		local function open_report_link()
+		local function open_report_link(new_tab)
 			if not (vim.api.nvim_buf_is_valid(rbuf) and vim.api.nvim_win_is_valid(rwin)) then
 				return
 			end
 			local pos = vim.api.nvim_win_get_cursor(rwin)
 			local cur = vim.api.nvim_buf_get_lines(rbuf, pos[1] - 1, pos[1], false)[1] or ""
 			local target = chat.resolve_link_in_line(cur, pos[2] + 1, vim.uv.cwd())
+			local open_opts = split.destination(rwin, new_tab or "current")
 			if target then
-				chat.open_link(target, { new_tab = true })
+				chat.open_link(target, open_opts)
 			else
-				chat.pick_chat_links(vim.api.nvim_buf_get_lines(rbuf, 0, -1, false), vim.uv.cwd(), { new_tab = true })
+				chat.pick_chat_links(vim.api.nvim_buf_get_lines(rbuf, 0, -1, false), vim.uv.cwd(), open_opts)
 			end
 		end
+		split.bind_destinations(rbuf, open_report_link)
 		vim.keymap.set("n", "<CR>", open_report_link, { buffer = rbuf, nowait = true, silent = true })
 		vim.keymap.set("n", "gf", open_report_link, { buffer = rbuf, nowait = true, silent = true })
+		vim.keymap.set("n", "gF", function()
+			open_report_link(true)
+		end, { buffer = rbuf, nowait = true, silent = true })
 		vim.keymap.set("n", "o", function()
 			if vim.api.nvim_buf_is_valid(rbuf) then
-				chat.pick_chat_links(vim.api.nvim_buf_get_lines(rbuf, 0, -1, false), vim.uv.cwd(), { new_tab = true })
+				chat.pick_chat_links(vim.api.nvim_buf_get_lines(rbuf, 0, -1, false), vim.uv.cwd(), split.destination(rwin, "current"))
 			end
 		end, { buffer = rbuf, nowait = true, silent = true })
 	elseif att.url then
@@ -869,6 +890,9 @@ end
 --- Pick & open one of an item's attachments (opens immediately if there is only one).
 local function pick_attachments(item, events, opts)
 	opts = opts or {}
+	if not opts.new_tab and not opts.split then
+		opts = vim.tbl_extend("force", opts, { split = require("orca.split").adjacent() })
+	end
 	local atts = extract_attachments(item, events)
 	if opts.only_kind then
 		atts = vim.tbl_filter(function(a)
@@ -893,8 +917,8 @@ local function pick_attachments(item, events, opts)
 				att = a,
 			})
 		end
-		snacks.picker.pick({
-			title = string.format("Item #%d Attachments · <CR> open in tab · <C-b> browser", item.number or 0),
+		snacks.picker.pick(require("orca.split").picker({
+			title = string.format("Item #%d Attachments · <CR> open · <C-v>/<C-s> split · <C-t> tab · p preview", item.number or 0),
 			items = picker_items,
 			format = function(p)
 				local a = p.att
@@ -927,7 +951,9 @@ local function pick_attachments(item, events, opts)
 					},
 				},
 			},
-		})
+		}, opts, function(chosen, dest)
+			open_attachment(chosen.att, dest)
+		end))
 		return
 	end
 
@@ -972,7 +998,7 @@ local function format_item_detail(item, events)
 
 	if #atts > 0 then
 		table.insert(lines, "")
-		table.insert(lines, "## 📎 Attachments (`<CR>` open in tab · `D` git DiffviewOpen · `o` picker · `b` browser)")
+		table.insert(lines, "## 📎 Attachments (`<CR>` open · `D` git DiffviewOpen · `o` picker · `b` browser)")
 		for _, a in ipairs(atts) do
 			local suffix = a.url and (" — `" .. a.url .. "`") or (a.path and (" — `" .. a.path .. "`") or "")
 			local label = (a.title or "attachment"):gsub("[\r\n]+", " ")
@@ -1169,59 +1195,76 @@ local function set_item_status(item, opts)
 end
 
 function M.open_item_detail(item_number, bot_name, opts)
-	opts = opts or {}
-	cli.run({ "bot", "item", "show", tostring(item_number), "--json" }, function(res, err)
-		if err then
-			cli.notify("Failed to load item #" .. tostring(item_number) .. ": " .. err, vim.log.levels.ERROR)
-			return
-		end
-		local item = res and res.item
-		if not item then
-			cli.notify("Item #" .. tostring(item_number) .. " not found", vim.log.levels.WARN)
-			return
-		end
-		item._botName = bot_name or (item.owner and item.owner.name)
-		local events = res and res.events or {}
+	local function show_item_detail(item, events, opts)
 		local lines, ask, atts, att_line_map = format_item_detail(item, events)
 
 		local title = string.format("📋 %s · Item #%d [%s]", item._botName or "Bot", item.number, item.status or "")
-		local footer = "a: answer · gs: status · <CR>/o: open MR/doc · D: git diff · b: browser · r: chat · O: GUI · q: close"
+		local footer = "a: answer · gs: status · <CR>/o: open MR/doc · d: diff · D: Diffview · b: browser · r: chat · O: GUI · q: close"
 		local buf, win, close
-		if opts.split then
+		if opts.split or opts.new_tab then
 			local winbar = "%#OrcaBrand# " .. title:gsub("%%", "%%%%") .. " %=%#Comment# " .. footer
 			buf, win, close = open_scratch_tab("orca://item/" .. item.number, winbar, lines, "markdown", opts.split)
 			if not buf then
 				return
 			end
+			require("orca.split").register_pane(buf, win, function(target)
+				show_item_detail(vim.deepcopy(item), events, { split = target })
+			end)
 		else
 			buf, win, close = cli.open_float({ lines = lines, title = title, footer = footer, ft = "markdown" })
 		end
+		local function attachment_options(new_tab)
+			local dest = require("orca.split").destination(win, new_tab)
+			if vim.api.nvim_win_get_config(win).relative ~= "" and new_tab ~= "preview" then
+				close()
+			end
+			return dest
+		end
 
-		vim.keymap.set("n", "<CR>", function()
+		local function open_reference(new_tab)
 			local pos = vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_cursor(win) or { 1, 0 }
 			local hovered = att_line_map[pos[1]]
 			if hovered then
-				close()
-				open_attachment(hovered)
+				open_attachment(hovered, attachment_options(new_tab))
 				return
 			end
 			local cur = vim.api.nvim_buf_get_lines(buf, pos[1] - 1, pos[1], false)[1] or ""
 			local inline_target = chat.resolve_link_in_line(cur, pos[2] + 1, vim.uv.cwd())
 			if inline_target then
-				close()
-				chat.open_link(inline_target, { new_tab = true })
+				chat.open_link(inline_target, attachment_options(new_tab))
 				return
 			end
 			if #atts > 0 then
-				close()
-				pick_attachments(item, events)
+				pick_attachments(item, events, attachment_options(new_tab))
 			end
-		end, { buffer = buf, nowait = true, silent = true })
+		end
+		local map = { buffer = buf, nowait = true, silent = true }
+		require("orca.split").bind_destinations(buf, open_reference)
+		vim.keymap.set("n", "<CR>", function() open_reference("current") end, map)
+		vim.keymap.set("n", "gF", function()
+			open_reference(true)
+		end, map)
 
 		vim.keymap.set("n", "o", function()
-			close()
-			pick_attachments(item, events)
-		end, { buffer = buf, nowait = true, silent = true })
+			pick_attachments(item, events, attachment_options("current"))
+		end, map)
+
+		local function open_diff(new_tab)
+			local row = vim.api.nvim_win_get_cursor(win)[1]
+			local hovered = att_line_map[row]
+			local attachment_opts = attachment_options(new_tab)
+			attachment_opts.diff = true
+			if hovered and hovered.kind == "mr" then
+				open_attachment(hovered, attachment_opts)
+				return
+			end
+			attachment_opts.only_kind = "mr"
+			pick_attachments(item, events, attachment_opts)
+		end
+		vim.keymap.set("n", "d", open_diff, map)
+		vim.keymap.set("n", "gD", function()
+			open_diff(true)
+		end, map)
 
 		vim.keymap.set("n", "D", function()
 			local row = vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_cursor(win)[1] or 1
@@ -1291,6 +1334,20 @@ function M.open_item_detail(item_number, bot_name, opts)
 		end
 		vim.keymap.set("n", "O", open_gui, { buffer = buf, nowait = true, silent = true })
 		vim.keymap.set("n", "g", open_gui, { buffer = buf, nowait = true, silent = true })
+	end
+
+	cli.run({ "bot", "item", "show", tostring(item_number), "--json" }, function(res, err)
+		if err then
+			cli.notify("Failed to load item #" .. tostring(item_number) .. ": " .. err, vim.log.levels.ERROR)
+			return
+		end
+		local item = res and res.item
+		if not item then
+			cli.notify("Item #" .. tostring(item_number) .. " not found", vim.log.levels.WARN)
+			return
+		end
+		item._botName = bot_name or (item.owner and item.owner.name)
+		show_item_detail(item, res.events or {}, opts or {})
 	end)
 end
 
@@ -1412,7 +1469,7 @@ local function show_items_picker(all_items, opts)
 
 	local has_snacks, snacks = pcall(require, "snacks")
 	if has_snacks and snacks.picker then
-		snacks.picker.pick({
+		snacks.picker.pick(require("orca.split").picker({
 			title = title,
 			items = items,
 			preview = "preview",
@@ -1479,7 +1536,9 @@ local function show_items_picker(all_items, opts)
 					},
 				},
 			},
-		})
+		}, opts, function(chosen, dest)
+			M.open_item_detail(chosen.item.number, chosen.bot_name, dest)
+		end))
 		return
 	end
 
