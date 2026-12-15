@@ -658,6 +658,45 @@ function M.open_file(entry, opts)
 	vim.cmd.edit(vim.fn.fnameescape(entry.abs))
 end
 
+--- Label for a workspace or bot in the files-target chooser.
+local function target_label(wt)
+	local name = wt.displayName or vim.fs.basename(wt.path or "")
+	if type(wt.bot) == "string" and wt.bot ~= "" then
+		return "🤖 " .. (name ~= wt.bot and (wt.bot .. " · " .. name) or wt.bot)
+	end
+	return name .. "  [" .. cli.repo_label(wt) .. "]"
+end
+
+--- Pick any workspace or bot (frequent first, then most recently active) and call `on_pick(wt)`.
+function M.pick_workspace(on_pick)
+	cli.list_workspaces(function(raw, err)
+		if err then
+			cli.notify("Failed to list workspaces: " .. err, vim.log.levels.ERROR)
+			return
+		end
+		local list = vim.tbl_filter(function(w)
+			return not w.isArchived
+		end, raw or {})
+		local mru = require("orca.mru")
+		local now = os.time()
+		local score = {}
+		for _, w in ipairs(list) do
+			score[w] = mru.score(w, now)
+		end
+		table.sort(list, function(a, b)
+			if score[a] ~= score[b] then
+				return score[a] > score[b]
+			end
+			return (tonumber(a.lastActivityAt) or 0) > (tonumber(b.lastActivityAt) or 0)
+		end)
+		vim.ui.select(list, { prompt = "Orca files in workspace or bot", format_item = target_label }, function(w)
+			if w then
+				on_pick(w)
+			end
+		end)
+	end)
+end
+
 local function open_files_picker(entries, opts)
 	opts = opts or {}
 	local active_scope = opts.scope or "current"
@@ -705,7 +744,7 @@ local function open_files_picker(entries, opts)
 	local toggle_hint = has_tree and (active_scope == "tree" and " · <C-a> current" or " · <C-a> tree") or ""
 	local doc_hint = docs_only and " · <C-f> all files" or " · <C-f> docs only"
 	local title = string.format(
-		"Orca %s: %s (%d) · <CR> open · <C-e> edit · <C-o> browser%s%s",
+		"Orca %s: %s (%d) · <CR> open · <C-e> edit · <C-o> browser · <C-l> workspace%s%s",
 		docs_only and "Docs" or "Files",
 		scope_label,
 		#items,
@@ -781,9 +820,16 @@ local function open_files_picker(entries, opts)
 					picker:close()
 					M.pick_touched_files({
 						scope = active_scope == "tree" and "current" or "tree",
+						wt = opts.wt,
 						split = opts.split,
 						docs_only = docs_only,
 					})
+				end,
+				choose_workspace = function(picker)
+					picker:close()
+					M.pick_workspace(function(w)
+						M.pick_touched_files({ wt = w, split = opts.split, docs_only = docs_only })
+					end)
 				end,
 			},
 			win = {
@@ -794,6 +840,7 @@ local function open_files_picker(entries, opts)
 						["<C-d>"] = { "open_diffview", mode = { "i", "n" } },
 						["<C-f>"] = { "toggle_docs", mode = { "i", "n" } },
 						["<C-a>"] = { "toggle_scope", mode = { "i", "n" } },
+						["<C-l>"] = { "choose_workspace", mode = { "i", "n" } },
 					},
 				},
 			},
@@ -836,7 +883,22 @@ function M.pick_touched_files(opts)
 		local visible = vim.tbl_filter(function(w)
 			return not w.isArchived
 		end, raw)
-		local current = cli.find_current_worktree(visible, cwd)
+		local current = opts.wt
+		if current then
+			local wid = cli.wt_id(current)
+			current = vim.iter(visible):find(function(w)
+				return cli.wt_id(w) == wid
+			end) or current
+		else
+			current = cli.find_current_worktree(visible, cwd)
+		end
+		if not current or opts.choose then
+			-- Not inside an Orca workspace (or asked): choose which workspace or bot to list.
+			M.pick_workspace(function(w)
+				M.pick_touched_files({ wt = w, scope = requested_scope, docs_only = opts.docs_only, split = opts.split })
+			end)
+			return
+		end
 		local family, family_root = cli.get_family_subtree(visible, current)
 		local has_tree = family ~= nil and #family > 1
 
@@ -846,24 +908,24 @@ function M.pick_touched_files(opts)
 			targets = visible
 		elseif active_scope == "tree" and has_tree then
 			targets = family
-		elseif current then
+		else
 			targets = { current }
-		elseif cwd ~= "" then
-			targets = { { path = cwd, displayName = vim.fs.basename(cwd), repo = vim.fs.basename(cwd) } }
 		end
 
 		local scope_label = active_scope == "all" and "All Workspaces"
 			or (active_scope == "tree" and ("Tree: " .. ((family_root and family_root.displayName) or "tree")))
-			or ((current and (current.displayName or current.bot)) or vim.fs.basename(cwd))
+			or (current.displayName or current.bot or vim.fs.basename(current.path or ""))
 
 		M.fetch_files(targets, function(entries)
 			if #entries == 0 and active_scope == "current" and has_tree then
 				cli.notify("No docs or changed files here — scanning whole tree...", vim.log.levels.INFO)
-				M.pick_touched_files({ scope = "tree", docs_only = opts.docs_only, split=opts.split })
+				M.pick_touched_files({ scope = "tree", wt = current, docs_only = opts.docs_only, split = opts.split })
 				return
 			end
 			open_files_picker(entries, {
-				split = opts.split,				scope = active_scope,
+				split = opts.split,
+				scope = active_scope,
+				wt = current,
 				docs_only = opts.docs_only == true,
 				has_tree = has_tree,
 				scope_label = scope_label,

@@ -104,8 +104,10 @@ Top-level `opts.prefix` is a shorthand for `opts.keymaps.prefix`.
     List open GitHub PRs (`gh`) or GitLab MRs (`glab`) detected from git
     `origin` remote URL (`!` checks all worktrees).
 
-`:OrcaFiles[!]`                                                  *:OrcaFiles*
+`:OrcaFiles[!] [pick]`                                           *:OrcaFiles*
     Pick changed/touched files with `+N -M` stats (`!` scans whole tree).
+    Outside an Orca workspace, or with `pick`, first choose which workspace
+    or bot to list. In the picker, <C-l> switches to another one.
 
 `:OrcaPane [chat|mr|item|file]`                                    *:OrcaPane*
     Open Orca content in the focused window. Create the window first with

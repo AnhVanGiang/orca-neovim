@@ -3318,6 +3318,48 @@ test("Hub Chat tab keeps b/e as Vim motions instead of row actions", function()
 	end
 end)
 
+test("OrcaFiles chooses a workspace or bot when Neovim is not inside one", function()
+	local original_list, original_select, original_fetch = cli.list_workspaces, vim.ui.select, files.fetch_files
+	local bot = { worktreeId = "bot-1", path = make_tmp_dir("files-bot"), displayName = "Slack Watch Bot", bot = "Slack Watch Bot", lastActivityAt = 20 }
+	local ws = { worktreeId = "ws-1", path = make_tmp_dir("files-ws"), displayName = "MP-1 Feature", repo = "repo-a", lastActivityAt = 10 }
+	local old = { worktreeId = "ws-old", path = make_tmp_dir("files-old"), displayName = "Archived", isArchived = true }
+	local prompts, chooser_labels, fetched = {}, nil, nil
+	cli.list_workspaces = function(cb)
+		cb({ ws, bot, old })
+	end
+	files.fetch_files = function(targets, cb)
+		fetched = targets
+		cb({ { abs = targets[1].path .. "/notes.md", path = "notes.md", badge = "MD", is_doc = true, wt = targets[1] } })
+	end
+	vim.ui.select = function(items, o, on_choice)
+		table.insert(prompts, o.prompt)
+		if #prompts == 1 then
+			chooser_labels = vim.tbl_map(o.format_item, items)
+			on_choice(items[1])
+		end
+	end
+	local original_cwd = vim.uv.cwd()
+	local success, err = pcall(function()
+		vim.cmd.cd(make_tmp_dir("not-a-workspace"))
+		files.pick_touched_files({})
+		eq(prompts[1], "Orca files in workspace or bot")
+		eq(#chooser_labels, 2, "archived workspaces are hidden")
+		eq(chooser_labels[1], "🤖 Slack Watch Bot", "most recently active first, bots marked")
+		eq(fetched, { bot }, "files are listed for the chosen bot")
+		assert(prompts[2]:find("Slack Watch Bot", 1, true), "files picker is titled with the chosen bot")
+
+		prompts, fetched = {}, nil
+		files.pick_touched_files({ wt = ws })
+		eq(fetched, { ws }, "an explicit workspace skips the chooser")
+		eq(#prompts, 1)
+	end)
+	cli.list_workspaces, vim.ui.select, files.fetch_files = original_list, original_select, original_fetch
+	vim.cmd.cd(original_cwd)
+	if not success then
+		error(err)
+	end
+end)
+
 test("CLI preserves structured Orca errors from nonzero exits", function()
 	local original_system, original_bin = vim.system, cli.orca_bin
 	local detail = { code = "agent_terminal_unsupported", message = "Terminal send unavailable", data = { effectsApplied = false } }

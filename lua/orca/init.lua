@@ -1962,8 +1962,15 @@ function M.setup(opts)
 	end, { bang = true, desc = "Pick open MRs/PRs in this tree (! checks all worktrees)" })
 
 	vim.api.nvim_create_user_command("OrcaFiles", function(cmd_opts)
-		M.pick_touched_files({ scope = cmd_opts.bang and "tree" or "current" })
-	end, { bang = true, desc = "Pick agent-touched/changed files with diff stats (! scans whole tree)" })
+		M.pick_touched_files({ scope = cmd_opts.bang and "tree" or "current", choose = cmd_opts.args == "pick" })
+	end, {
+		bang = true,
+		nargs = "?",
+		complete = function()
+			return { "pick" }
+		end,
+		desc = "Pick agent-touched/changed files (! whole tree, `pick` chooses the workspace or bot)",
+	})
 
 	vim.api.nvim_create_user_command("OrcaComment", function(cmd_opts)
 		local add_opts = {}
