@@ -39,6 +39,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- Messages Orca cuts at 1,200 characters (agents in terminal tabs) end with a dimmed "cut by Orca" hint pointing to `O`, instead of a bare `… (truncated)`.
+
 - In the Hub Chat tab, `b`, `e`, `f`, `t` and `n` work as Vim motions again instead of doing nothing as row actions.
 
 - Completed workspaces stay under WORKSPACES even with no live terminals. Polling now uses the same workspace states as live updates.

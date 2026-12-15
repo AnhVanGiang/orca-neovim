@@ -1684,6 +1684,23 @@ local function pick_chat_links(lines, base_cwd, open_opts)
 	return true
 end
 
+local ORCA_CUT_MARK = "… (truncated)"
+local ORCA_CUT_HINT = "> _… cut by Orca at 1,200 chars · `O` opens it in Orca_"
+
+--- Split `text` into lines, swapping Orca's terminal-transcript cut marker for a visible hint.
+local function message_lines(text)
+	local cut = vim.endswith(text, ORCA_CUT_MARK)
+	if cut then
+		text = text:sub(1, #text - #ORCA_CUT_MARK):gsub("%s+$", "")
+	end
+	local out = vim.split(text, "\n", { plain = true })
+	if cut then
+		table.insert(out, "")
+		table.insert(out, ORCA_CUT_HINT)
+	end
+	return out
+end
+
 local function format_chat_entries(res, opts)
 	local lines = {}
 	local entries = res and res.entries or {}
@@ -1710,7 +1727,7 @@ local function format_chat_entries(res, opts)
 			local header = e.role == "user" and "## 👤 You" or agent_hdr
 			table.insert(lines, header)
 			table.insert(lines, "")
-			for _, l in ipairs(vim.split(e.text, "\n", { plain = true })) do
+			for _, l in ipairs(message_lines(e.text)) do
 				table.insert(lines, l)
 			end
 			table.insert(lines, "")
@@ -1764,7 +1781,7 @@ local function format_chat_entries(res, opts)
 				or "Update"
 			table.insert(lines, "## " .. kind_lbl .. (e.pending == true and " (pending)" or ""))
 			table.insert(lines, "")
-			for _, l in ipairs(vim.split(e.text, "\n", { plain = true })) do
+			for _, l in ipairs(message_lines(e.text)) do
 				table.insert(lines, l)
 			end
 			table.insert(lines, "")

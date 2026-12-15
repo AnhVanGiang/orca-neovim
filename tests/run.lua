@@ -1792,6 +1792,21 @@ test("chat launcher builds safe launch args, merges model efforts, and remembers
 	eq(chat.format_session_meta({ agent = "claude", orcaSessionId = "sid-123" }), "claude · Opus Demo · high")
 end)
 
+test("chat shows a dim hint where Orca cut a terminal agent message", function()
+	local lines = chat.format_chat_entries({
+		entries = {
+			{ kind = "message", role = "assistant", text = "first part\nlast kept line\n… (truncated)" },
+			{ kind = "message", role = "user", text = "short and whole" },
+		},
+	})
+	local joined = table.concat(lines, "\n")
+	assert(not joined:find("(truncated)", 1, true), "raw Orca marker is gone")
+	assert(joined:find("last kept line\n\n> _… cut by Orca at 1,200 chars", 1, true), "hint follows the kept text")
+	local hints = select(2, joined:gsub("cut by Orca", ""))
+	eq(hints, 1, "only the cut message gets a hint")
+	assert(joined:find("short and whole", 1, true))
+end)
+
 test("handoff prompt carries transcript excerpt, saved path and a safe fence", function()
 	local res = {
 		agent = "codex",
