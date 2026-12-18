@@ -1959,10 +1959,13 @@ function M.open(opts)
 			return
 		end
 		state.chat_timer = vim.uv.new_timer()
-		state.chat_timer:start(450, 450, function()
+		state.chat_timer:start(chat.POLL_MS, chat.POLL_MS, function()
 			vim.schedule(function()
 				if not is_visible() or TABS[state.tab].id ~= "chat" then
 					stop_chat_poll()
+					return
+				end
+				if not chat.poll_due(state.chat_fetched_at, is_chat_effectively_working()) then
 					return
 				end
 				load_chat(true)
@@ -1984,6 +1987,7 @@ function M.open(opts)
 		end
 		local seq = state.ctx_seq
 		state.chat_in_flight = true
+		state.chat_fetched_at = vim.uv.now()
 		if not is_poll then
 			state.chat_loading = true
 			render()

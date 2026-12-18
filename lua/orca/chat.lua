@@ -7,6 +7,17 @@ local chat_hl_au_installed = false
 
 local DEFAULT_HISTORY_LIMIT = 100
 local MAX_RETAINED_ENTRIES = 500
+
+-- Every chat poll spawns an `orca agent read` process (~0.2 s of CPU). Poll fast
+-- only while the agent works; an idle chat relies on agent.status.changed pushes
+-- plus a slow catch-up poll.
+M.POLL_MS = 450
+M.IDLE_POLL_MS = 5000
+
+--- True when a chat poll tick should fetch: always while working, else once per IDLE_POLL_MS.
+function M.poll_due(last_fetch_at, working)
+	return working or vim.uv.now() - (last_fetch_at or 0) >= M.IDLE_POLL_MS
+end
 local session_history = {} -- [session_id] = { entries = {...} }
 
 local function entry_fingerprint(e)
@@ -1822,6 +1833,8 @@ function M.open_reader(session_id, label)
 	local closed = false
 	local in_flight = false
 	local last_sig = ""
+	local working = false
+	local last_fetch_at = nil
 
 	local function stop_poll()
 		if timer then
@@ -1870,6 +1883,9 @@ function M.open_reader(session_id, label)
 					stop_poll()
 					return
 				end
+				if not M.poll_due(last_fetch_at, working) then
+					return
+				end
 				fetch_and_render(true)
 			end)
 		end)
@@ -1880,6 +1896,7 @@ function M.open_reader(session_id, label)
 			return
 		end
 		in_flight = true
+		last_fetch_at = vim.uv.now()
 		cli.run({ "agent", "read", addr, "--limit", tostring(DEFAULT_HISTORY_LIMIT), "--json" }, function(res, err)
 			in_flight = false
 			if closed then
@@ -1894,6 +1911,7 @@ function M.open_reader(session_id, label)
 			res = merge_session_history(session_id, res)
 			local pending_q = has_pending_question(res)
 			local state = pending_q and "waiting" or (res and res.state or "unknown")
+			working = state == "working"
 			local lines = format_chat_entries(res)
 			local live_tag = pending_q and "? prompt in Orca" or (state == "working" and "working ⟳" or state)
 			local title = string.format("%s [%s]", label, live_tag)
@@ -2782,10 +2800,13 @@ function M.open_dock(opts)
 			return
 		end
 		state.timer = vim.uv.new_timer()
-		state.timer:start(450, 450, function()
+		state.timer:start(M.POLL_MS, M.POLL_MS, function()
 			vim.schedule(function()
 				if state.closed or not is_visible() then
 					stop_poll()
+					return
+				end
+				if not M.poll_due(state.last_fetch_at, is_effectively_working()) then
 					return
 				end
 				fetch_and_render(true)
@@ -2819,6 +2840,7 @@ function M.open_dock(opts)
 		end
 		local seq = state.seq
 		state.in_flight = true
+		state.last_fetch_at = vim.uv.now()
 		if not is_poll and state.last_sig == "" then
 			write_lines({ "_Loading chat for " .. (tgt.label or "agent") .. "..._" }, true)
 		end

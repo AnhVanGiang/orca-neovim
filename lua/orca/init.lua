@@ -20,7 +20,7 @@ local DEFAULT_CONFIG = {
 		sidebar_width = 32, -- columns for left tree sidebar
 		usage_bar = true, -- dedicated 1-line bottom agent rate-limits & usage statusbar in :Orca
 		collapse_workspaces = true, -- start with the WORKSPACES worktree section collapsed (toggle with W)
-		poll_interval_ms = 3000, -- background CLI status sync while :Orca is in the current tab
+		poll_interval_ms = 10000, -- background CLI status sync while :Orca is in the current tab (push events cover live changes)
 	},
 	worktrees = {
 		open = "tab", -- "tab" (single nvim tab per worktree) | "orca_nvim" (separate nvim in Orca)
@@ -1446,7 +1446,7 @@ function M.open_hub(tab, opts)
 		sidebar_width = opts.sidebar_width or hcfg.sidebar_width or 32,
 		usage_bar = opts.usage_bar ~= nil and opts.usage_bar or (hcfg.usage_bar ~= false),
 		collapse_workspaces = opts.collapse_workspaces,
-		poll_interval_ms = opts.poll_interval_ms or hcfg.poll_interval_ms or 3000,
+		poll_interval_ms = opts.poll_interval_ms or hcfg.poll_interval_ms or 10000,
 		focus = opts.focus,
 		files_docs_only = opts.files_docs_only == true,
 		workspace_id = opts.workspace_id,

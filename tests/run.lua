@@ -3088,8 +3088,10 @@ test("native splits can independently open Orca chats, MRs, items, and files", f
 	end
 end)
 
-test("visible Orca chats and Hub status keep polling after FocusLost", function()
+test("visible Orca chats keep polling after FocusLost, fast while working and slow while idle", function()
 	local original_run, original_workspaces = cli.run, cli.list_workspaces
+	local original_idle_ms = chat.IDLE_POLL_MS
+	chat.IDLE_POLL_MS = 1500
 	local original_bots, original_resolve = cli.list_bots, cli.resolve_current_bot
 	local tab, dock, reader
 	local workspace_reads = 0
@@ -3137,9 +3139,18 @@ test("visible Orca chats and Hub status keep polling after FocusLost", function(
 		ok(vim.wait(3500, function()
 			return workspace_reads > baseline
 				and (reads["orca_session_id:polling-hub"] or 0) >= 3
-				and (reads["orca_session_id:polling-dock"] or 0) >= 3
+				and (reads["orca_session_id:polling-dock"] or 0) >= 2
 				and (reads["orca_session_id:polling-reader"] or 0) >= 2
-		end), "expected chat and workspace polls while idle and unfocused")
+		end), "expected chat and workspace polls while unfocused")
+		-- The working Hub chat polls every POLL_MS; the idle dock waits IDLE_POLL_MS between reads.
+		local before = vim.deepcopy(reads)
+		vim.wait(2000, function()
+			return false
+		end)
+		local hub_delta = reads["orca_session_id:polling-hub"] - before["orca_session_id:polling-hub"]
+		local dock_delta = reads["orca_session_id:polling-dock"] - before["orca_session_id:polling-dock"]
+		ok(hub_delta >= 3, "working chat should poll fast, got " .. hub_delta .. " reads in 2s")
+		ok(dock_delta <= 2, "idle chat should back off, got " .. dock_delta .. " reads in 2s")
 		contains(vim.wo[hub_win].winbar, "[working]")
 		contains(table.concat(vim.api.nvim_buf_get_lines(hub_buf, 0, -1, false), "\n"), "polling-hub read " .. reads["orca_session_id:polling-hub"])
 		contains(table.concat(vim.api.nvim_buf_get_lines(dock.buf, 0, -1, false), "\n"), "polling-dock read " .. reads["orca_session_id:polling-dock"])
@@ -3168,6 +3179,7 @@ test("visible Orca chats and Hub status keep polling after FocusLost", function(
 	end
 	cli.run, cli.list_workspaces = original_run, original_workspaces
 	cli.list_bots, cli.resolve_current_bot = original_bots, original_resolve
+	chat.IDLE_POLL_MS = original_idle_ms
 	vim.api.nvim_exec_autocmds("FocusGained", { modeline = false })
 	if not success then
 		error(err)
