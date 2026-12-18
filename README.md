@@ -147,7 +147,7 @@ Remap every binding in one line with `opts = { prefix = "<leader>g" }`, disable 
 | `<prefix>c` | `n` | Agent docs & changed files (`MD`/`HTML`/`PDF` + `+N -M` git stats). Lists the workspace or bot in focus (Hub selection, docked chat, current file; bots open on their whole tree, `<C-a>` narrows); with nothing in focus, or with `:OrcaFiles pick`, it first asks which; `<C-l>` in the picker switches |
 | `<prefix>n` | `n`, `v` | Add extmark-anchored code-review comment (line or visual range, works in `DiffviewOpen`) |
 | `<prefix>N` | `n` | List / jump / edit / delete queued review comments |
-| `<prefix>s` | `n` | Send batched review comments (grouped by repo/branch with `file:L1-L2` + 3-line snippet) to Bot Home or terminal agent |
+| `<prefix>s` | `n` | Send batched review comments (grouped by repo/branch with `file:L1-L2` + 3-line snippet) to the agent in each commented file's workspace (asks when the workspace has several) |
 | `<prefix>y` / `<prefix>Y` | `n`, `v` | Drop `path:line` ref / bracketed-paste context into live Orca terminal agent |
 | `<prefix>o` / `<prefix>D` | `n` | Open current file / diff in Orca GUI |
 
@@ -165,7 +165,7 @@ See `:help orca` for full reference.
 - Use `<C-w>v` or `<C-w>s` in either the transcript or reply box to split the entire chat. Each chat has independent navigation and its own draft. Opening a file, MR or another Hub view in one pane hides only that pane’s reply box. Returning to Chat restores the draft. Use `/` in a docked chat to switch sessions, `:edit` or `:buffer` to switch files, or `:OrcaPane [chat|mr|item|file]` to open other Orca content in the focused window. `:OrcaSplit [right|below]` picks content and creates a split in one step.
 - In Hub views, chat references and attachment pickers, use `<CR>` to open here, `<C-v>` to split right, `<C-s>` to split below, `<C-t>` for a tab or `p` for a floating preview (Normal mode). External files and web links still use their system app. In the reply box, `<C-s>` sends and `<CR>` inserts a newline in Insert mode.
 - Use `q` to return from Orca details or `<C-^>` to switch back from a file via the alternate buffer. `gF` still opens references in a new tab. For MRs, `d` opens a unified diff beside the source, `gD` opens it in a tab and `D` opens Diffview.
-- Batched code-review annotations: `:OrcaComment [text]` (supports ranges), `:OrcaComments`, `:OrcaCommentsSend [bot|paste|submit|clipboard]` (clears only the delivered batch on success), `:OrcaCommentsClear`.
+- Batched code-review annotations: `:OrcaComment [text]` (supports ranges), `:OrcaComments`, `:OrcaCommentsSend [workspace|bot|paste|submit|clipboard|menu]` (default `workspace`; clears only the delivered batch on success), `:OrcaCommentsClear`.
 - Diagnostics & docs: `:checkhealth orca`, `:help orca`.
 
 ## Development & Tests

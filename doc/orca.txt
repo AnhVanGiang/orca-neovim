@@ -185,10 +185,13 @@ Inside `:Orca` hub:
     Open the queued comments picker (`<CR>` jump, `<C-e>` edit, `<C-x>`
     delete, `<C-s>` send).
 
-`:OrcaCommentsSend [bot|paste|submit|clipboard]`           *:OrcaCommentsSend*
+`:OrcaCommentsSend [target]`                                *:OrcaCommentsSend*
     Send the grouped repo/branch markdown batch (with `file:L1-L2` + 3-line
-    snippets) to Bot Home chat or a terminal agent. Only the comments in
-    the delivered batch are removed on success.
+    snippets). Default `workspace`: each commented file's workspace gets its
+    own batch, sent to that workspace's agent (asks when it has several;
+    falls back to the bot chat, then any chat). Other targets: `bot`,
+    `paste`, `submit`, `clipboard`, `menu`. Only the comments in a
+    delivered batch are removed on success.
 
 `:OrcaCommentsClear`                                     *:OrcaCommentsClear*
     Clear all queued review comments and extmarks.

@@ -472,6 +472,79 @@ test("comments.format_batch groups by repo/branch with file:L1-L2 and 3-line sni
 	contains(formatted, "Comment: Split function")
 end)
 
+test("comments.send defaults to the agent in each commented file's workspace", function()
+	comments.clear()
+	local ws_a, ws_b = make_tmp_dir("comments_ws_a"), make_tmp_dir("comments_ws_b")
+	local file_a, file_b = ws_a .. "/plan.md", ws_b .. "/notes.md"
+	vim.fn.writefile({ "# Plan", "step one" }, file_a)
+	vim.fn.writefile({ "# Notes", "idea" }, file_b)
+	local orig = {
+		list_workspaces = cli.list_workspaces,
+		list_agents = cli.list_agents,
+		resolve_bot = cli.resolve_current_bot,
+		send = chat.send_to_session,
+		select = vim.ui.select,
+	}
+	local sends, prompts, fail_sid = {}, {}, nil
+	cli.list_workspaces = function(cb)
+		cb({
+			{ worktreeId = "wt-a", path = ws_a, displayName = "Workspace A" },
+			{ worktreeId = "wt-b", path = ws_b, displayName = "Workspace B" },
+		})
+	end
+	cli.list_agents = function(cb)
+		cb({
+			{ orcaSessionId = "a-only", worktreeId = "wt-a", agent = "claude", state = "done", updatedAt = 5 },
+			{ orcaSessionId = "b-old", worktreeId = "wt-b", agent = "codex", state = "done", updatedAt = 1 },
+			{ orcaSessionId = "b-new", worktreeId = "wt-b", agent = "claude", state = "working", updatedAt = 9 },
+			{ orcaSessionId = "elsewhere", worktreeId = "wt-c", agent = "claude", updatedAt = 99 },
+		})
+	end
+	cli.resolve_current_bot = function()
+		error("bot fallback must not run when the workspace has agents")
+	end
+	chat.send_to_session = function(sid, _, text, cb)
+		table.insert(sends, { sid = sid, text = text })
+		cb(sid ~= fail_sid)
+	end
+	vim.ui.select = function(items, o, on_choice)
+		table.insert(prompts, o.prompt)
+		eq(vim.tbl_map(function(a)
+			return a.orcaSessionId
+		end, items), { "b-new", "b-old" }, "only this workspace's agents, most recent first")
+		on_choice(items[2])
+	end
+	local success, err = pcall(function()
+		vim.cmd.edit(vim.fn.fnameescape(file_a))
+		comments.add({ bufnr = vim.api.nvim_get_current_buf(), start_line = 2, end_line = 2, text = "Clarify step" })
+		vim.cmd.edit(vim.fn.fnameescape(file_b))
+		comments.add({ bufnr = vim.api.nvim_get_current_buf(), start_line = 2, end_line = 2, text = "Expand idea" })
+
+		fail_sid = "b-old"
+		comments.send()
+		eq(#sends, 2, "one batch per workspace")
+		eq(sends[1].sid, "a-only", "a workspace with one agent gets it without asking")
+		contains(sends[1].text, "Clarify step")
+		assert(not sends[1].text:find("Expand idea", 1, true), "batches do not mix workspaces")
+		eq(sends[2].sid, "b-old")
+		contains(prompts[1], "Workspace B")
+		eq(comments.count(), 1, "the failed workspace keeps its comment")
+		eq(comments.get_all()[1].text, "Expand idea")
+	end)
+	cli.list_workspaces, cli.list_agents, cli.resolve_current_bot = orig.list_workspaces, orig.list_agents, orig.resolve_bot
+	chat.send_to_session, vim.ui.select = orig.send, orig.select
+	comments.clear()
+	for _, f in ipairs({ file_a, file_b }) do
+		local b = vim.fn.bufnr(f)
+		if b > 0 then
+			vim.api.nvim_buf_delete(b, { force = true })
+		end
+	end
+	if not success then
+		error(err)
+	end
+end)
+
 test("comments.send clears queue only on success and preserves queue on failure", function()
 	comments.clear()
 	local dir = make_tmp_dir("comments_send")

@@ -1988,7 +1988,7 @@ function M.setup(opts)
 		M.list_comments()
 	end, { desc = "List, jump to, edit, delete, or send queued review comments" })
 
-	local send_targets = { "bot", "paste", "submit", "clipboard" }
+	local send_targets = { "workspace", "bot", "paste", "submit", "clipboard", "menu" }
 	vim.api.nvim_create_user_command("OrcaCommentsSend", function(cmd_opts)
 		local target = vim.trim(cmd_opts.args or ""):lower()
 		M.send_comments({ target = target ~= "" and target or nil })
@@ -1999,7 +1999,7 @@ function M.setup(opts)
 				return vim.startswith(s, arg_lead)
 			end, send_targets)
 		end,
-		desc = "Send queued code-review comments (bot | paste | submit | clipboard)",
+		desc = "Send queued code-review comments (default: agent in each file's workspace; bot | paste | submit | clipboard | menu)",
 	})
 
 	vim.api.nvim_create_user_command("OrcaCommentsClear", function()

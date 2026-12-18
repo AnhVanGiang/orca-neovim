@@ -926,6 +926,96 @@ local function deliver_to_terminal(payload, sent_ids, submit, cb)
 	end)
 end
 
+local function agent_label(ag)
+	local name = ag.title or ag.workspace or ag.agent or "agent"
+	return string.format("%s %s · %s [%s]", chat.agent_icon(ag.agent), ag.agent or "agent", name, ag.state or "?")
+end
+
+--- Send each workspace's comments to an agent in that workspace, one workspace at a time.
+--- One agent there: send straight to it. Several: pick among them. None: the workspace's bot chat, else any chat.
+local function deliver_to_workspaces(snapshot, cb)
+	cli.list_workspaces(function(raw)
+		local wts = vim.tbl_filter(function(w)
+			return not w.isArchived
+		end, raw or {})
+		local groups, order = {}, {}
+		for _, c in ipairs(snapshot) do
+			local wt = cli.find_current_worktree(wts, c.file)
+			local key = wt and cli.wt_id(wt) or ""
+			if not groups[key] then
+				groups[key] = { wt = wt, list = {} }
+				table.insert(order, key)
+			end
+			table.insert(groups[key].list, c)
+		end
+		cli.list_agents(function(agents)
+			local all_ok = true
+			local step
+			step = function(i)
+				if i > #order then
+					if cb then
+						cb(all_ok)
+					end
+					return
+				end
+				local g = groups[order[i]]
+				local payload = M.format_batch(g.list)
+				local ids = vim.tbl_map(function(c)
+					return c.id
+				end, g.list)
+				local function sent(ok)
+					if ok then
+						M.delete_many(ids)
+					else
+						all_ok = false
+					end
+					step(i + 1)
+				end
+				local function send(sid, label)
+					chat.send_to_session(sid, label, payload, sent)
+				end
+				local where = g.wt and (g.wt.displayName or g.wt.bot or cli.repo_label(g.wt)) or "files outside Orca"
+				local cands = {}
+				if g.wt then
+					for _, ag in ipairs(agents or {}) do
+						if ag.worktreeId == cli.wt_id(g.wt) and type(ag.orcaSessionId) == "string" and ag.orcaSessionId ~= "" then
+							table.insert(cands, ag)
+						end
+					end
+					table.sort(cands, function(a, b)
+						return (tonumber(a.updatedAt) or 0) > (tonumber(b.updatedAt) or 0)
+					end)
+				end
+				if #cands == 1 then
+					send(cands[1].orcaSessionId, agent_label(cands[1]))
+				elseif #cands > 1 then
+					vim.ui.select(cands, {
+						prompt = string.format("Send %d comment(s) on %s to:", #g.list, where),
+						format_item = agent_label,
+					}, function(ag)
+						if ag then
+							send(ag.orcaSessionId, agent_label(ag))
+						elseif cb then
+							cb(false)
+						end
+					end)
+				else
+					local dir = g.wt and g.wt.path or vim.fs.dirname(g.list[1].file)
+					cli.resolve_current_bot(dir, function(info)
+						if info and info.session_id and info.bot_name then
+							send(info.session_id, info.bot_name)
+						else
+							cli.notify("No agent in " .. where .. " — pick a chat", vim.log.levels.INFO)
+							chat.pick_chat_target(send)
+						end
+					end)
+				end
+			end
+			step(1)
+		end, { force = true, silent = true })
+	end)
+end
+
 --- Action 3: Send formatted comment batch to tree Bot Home chat or terminal agent (paste vs submit),
 --- clearing ONLY the comments included in the sent batch on successful delivery.
 function M.send(opts)
@@ -943,9 +1033,12 @@ function M.send(opts)
 		table.insert(sent_ids, c.id)
 	end
 	local payload = M.format_batch(snapshot)
-	local target = opts.target
+	local target = opts.target or "workspace"
 
-	if target == "bot" then
+	if target == "workspace" then
+		deliver_to_workspaces(snapshot, opts.on_done)
+		return
+	elseif target == "bot" then
 		deliver_to_bot(payload, sent_ids, false, opts.on_done)
 		return
 	elseif target == "bot_pick" then
@@ -967,6 +1060,7 @@ function M.send(opts)
 	end
 
 	local choices = {
+		{ id = "workspace", label = "Agent in each file's workspace" },
 		{ id = "bot", label = "Bot Home chat (current tree)" },
 		{ id = "terminal_paste", label = "Terminal agent — Paste (no Enter)" },
 		{ id = "terminal_submit", label = "Terminal agent — Submit (with Enter)" },
