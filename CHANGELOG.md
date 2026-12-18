@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
-- `:OrcaFiles` (`<prefix>c`) lists any workspace or bot. Outside an Orca workspace, or with `:OrcaFiles pick`, it first asks which one (frequent and recently active first). `<C-l>` in the files picker switches to another.
+- `:OrcaFiles` (`<prefix>c`) lists the workspace or bot in focus: a docked chat's, the Hub's selection, then the current file's. With nothing in focus, or with `:OrcaFiles pick`, it first asks which one (frequent and recently active first). A bot opens on its whole tree, nested workspaces included; `<C-a>` narrows it to the bot's own folder. `<C-l>` in the files picker switches to another.
 
 - `H` in any agent chat (Hub Chat tab, docked Workspace Chat, float reader) hands the conversation off to a newly launched agent. You pick the agent, model and effort; the new agent gets the recent transcript plus a path to the full saved record under `stdpath("state")/orca/handoffs`, and the chat switches to it.
 

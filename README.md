@@ -144,7 +144,7 @@ Remap every binding in one line with `opts = { prefix = "<leader>g" }`, disable 
 | `<prefix>m` / `<prefix>M` | `n`, `v` | Message tree bot (or pick any chat) with file/selection |
 | `<prefix>r` | `n` | Read bot chat in live-polling float |
 | `<prefix>p` | `n` | Open PRs / MRs picker (`gh`/`glab` auto-detected from git remote) |
-| `<prefix>c` | `n` | Agent docs & changed files (`MD`/`HTML`/`PDF` + `+N -M` git stats). Outside a workspace, or with `:OrcaFiles pick`, it first asks which workspace or bot; `<C-l>` in the picker switches |
+| `<prefix>c` | `n` | Agent docs & changed files (`MD`/`HTML`/`PDF` + `+N -M` git stats). Lists the workspace or bot in focus (Hub selection, docked chat, current file; bots open on their whole tree, `<C-a>` narrows); with nothing in focus, or with `:OrcaFiles pick`, it first asks which; `<C-l>` in the picker switches |
 | `<prefix>n` | `n`, `v` | Add extmark-anchored code-review comment (line or visual range, works in `DiffviewOpen`) |
 | `<prefix>N` | `n` | List / jump / edit / delete queued review comments |
 | `<prefix>s` | `n` | Send batched review comments (grouped by repo/branch with `file:L1-L2` + 3-line snippet) to Bot Home or terminal agent |

@@ -329,15 +329,7 @@ function M.status_style(status)
 	return M.STATUS_STYLE[state] or M.STATUS_STYLE.idle
 end
 
-local function is_bot_root(wt)
-	if wt.botHome == true then
-		return true
-	end
-	if cli.is_folder_workspace(wt) and type(wt.bot) == "string" and wt.bot ~= "" then
-		return true
-	end
-	return false
-end
+local is_bot_root = cli.is_bot_root
 
 local function wt_display_name(wt)
 	if type(wt.displayName) == "string" and wt.displayName ~= "" then

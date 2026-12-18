@@ -1659,7 +1659,7 @@ local function register_keymaps(km)
 		M.pick_mrs({ scope = "tree" })
 	end, "Orca: Open MRs/PRs (this tree)")
 	bind("n", km.files, function()
-		M.pick_touched_files({ scope = "current" })
+		M.pick_touched_files({})
 	end, "Orca: Touched/changed files (+N -M)")
 	bind("n", km.ref, function()
 		M.drop_reference({ visual = false })
@@ -1962,7 +1962,7 @@ function M.setup(opts)
 	end, { bang = true, desc = "Pick open MRs/PRs in this tree (! checks all worktrees)" })
 
 	vim.api.nvim_create_user_command("OrcaFiles", function(cmd_opts)
-		M.pick_touched_files({ scope = cmd_opts.bang and "tree" or "current", choose = cmd_opts.args == "pick" })
+		M.pick_touched_files({ scope = cmd_opts.bang and "tree" or nil, choose = cmd_opts.args == "pick" })
 	end, {
 		bang = true,
 		nargs = "?",

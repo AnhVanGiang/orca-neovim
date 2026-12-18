@@ -658,6 +658,20 @@ function M.open_file(entry, opts)
 	vim.cmd.edit(vim.fn.fnameescape(entry.abs))
 end
 
+--- The workspace or bot in focus: a docked chat's, the Hub's selection, then the current file's.
+--- Lazy requires: hub and chat require this module.
+local function focused_worktree(visible)
+	local dock = require("orca.chat").get_dock_for_window(vim.api.nvim_get_current_win(), true)
+	local wt = (dock and dock.get_worktree()) or require("orca.hub").get_worktree(vim.api.nvim_get_current_tabpage())
+	if wt then
+		return wt
+	end
+	local file = vim.api.nvim_buf_get_name(0)
+	if file ~= "" and vim.bo.buftype == "" then
+		return cli.find_current_worktree(visible, file)
+	end
+end
+
 --- Label for a workspace or bot in the files-target chooser.
 local function target_label(wt)
 	local name = wt.displayName or vim.fs.basename(wt.path or "")
@@ -872,7 +886,6 @@ function M.pick_touched_files(opts)
 		return
 	end
 
-	local requested_scope = opts.scope or "current" -- "current" | "tree" | "all"
 	local cwd = vim.uv.cwd() or ""
 
 	cli.list_workspaces(function(raw, err)
@@ -883,26 +896,25 @@ function M.pick_touched_files(opts)
 		local visible = vim.tbl_filter(function(w)
 			return not w.isArchived
 		end, raw)
-		local current = opts.wt
+		local current = opts.wt or focused_worktree(visible) or cli.find_current_worktree(visible, cwd)
 		if current then
 			local wid = cli.wt_id(current)
 			current = vim.iter(visible):find(function(w)
 				return cli.wt_id(w) == wid
 			end) or current
-		else
-			current = cli.find_current_worktree(visible, cwd)
 		end
 		if not current or opts.choose then
-			-- Not inside an Orca workspace (or asked): choose which workspace or bot to list.
+			-- Nothing in focus and not inside an Orca workspace (or asked): choose which workspace or bot to list.
 			M.pick_workspace(function(w)
-				M.pick_touched_files({ wt = w, scope = requested_scope, docs_only = opts.docs_only, split = opts.split })
+				M.pick_touched_files({ wt = w, scope = opts.scope, docs_only = opts.docs_only, split = opts.split })
 			end)
 			return
 		end
 		local family, family_root = cli.get_family_subtree(visible, current)
 		local has_tree = family ~= nil and #family > 1
 
-		local active_scope = requested_scope
+		-- "current" | "tree" | "all". A bot's own folder holds mostly its system files, so bots open on their tree.
+		local active_scope = opts.scope or ((has_tree and cli.is_bot_root(current)) and "tree" or "current")
 		local targets = {}
 		if active_scope == "all" then
 			targets = visible

@@ -106,8 +106,11 @@ Top-level `opts.prefix` is a shorthand for `opts.keymaps.prefix`.
 
 `:OrcaFiles[!] [pick]`                                           *:OrcaFiles*
     Pick changed/touched files with `+N -M` stats (`!` scans whole tree).
-    Outside an Orca workspace, or with `pick`, first choose which workspace
-    or bot to list. In the picker, <C-l> switches to another one.
+    Lists the workspace or bot in focus: a docked chat's, the Hub's
+    selection, then the current file's or the working directory's. With
+    nothing in focus, or with `pick`, first choose which one to list.
+    A bot opens on its whole tree (its nested workspaces included); <C-a>
+    narrows it to the bot's own folder. In the picker, <C-l> switches to another one.
 
 `:OrcaPane [chat|mr|item|file]`                                    *:OrcaPane*
     Open Orca content in the focused window. Create the window first with

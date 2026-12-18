@@ -175,6 +175,14 @@ function M.is_folder_workspace(wt)
 	return wt.workspaceKind == "folder-workspace" or vim.startswith(M.wt_id(wt), "folder:")
 end
 
+--- A bot's home workspace (its own folder), as opposed to the workspaces nested under it.
+function M.is_bot_root(wt)
+	if wt.botHome == true then
+		return true
+	end
+	return M.is_folder_workspace(wt) and type(wt.bot) == "string" and wt.bot ~= ""
+end
+
 function M.wt_selector(wt)
 	if type(wt.address) == "table" and type(wt.address.worktree) == "string" and wt.address.worktree ~= "" then
 		return wt.address.worktree

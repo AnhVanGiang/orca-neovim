@@ -3318,14 +3318,15 @@ test("Hub Chat tab keeps b/e as Vim motions instead of row actions", function()
 	end
 end)
 
-test("OrcaFiles chooses a workspace or bot when Neovim is not inside one", function()
+test("OrcaFiles lists the focused workspace or bot, else asks which one", function()
 	local original_list, original_select, original_fetch = cli.list_workspaces, vim.ui.select, files.fetch_files
-	local bot = { worktreeId = "bot-1", path = make_tmp_dir("files-bot"), displayName = "Slack Watch Bot", bot = "Slack Watch Bot", lastActivityAt = 20 }
+	local bot = { worktreeId = "folder:bot-1", path = make_tmp_dir("files-bot"), displayName = "Slack Watch Bot", bot = "Slack Watch Bot", lastActivityAt = 20 }
+	local bot_child = { worktreeId = "bot-child", parentWorktreeId = "folder:bot-1", path = make_tmp_dir("files-bot-child"), displayName = "adhoc review", bot = "Slack Watch Bot", lastActivityAt = 15 }
 	local ws = { worktreeId = "ws-1", path = make_tmp_dir("files-ws"), displayName = "MP-1 Feature", repo = "repo-a", lastActivityAt = 10 }
 	local old = { worktreeId = "ws-old", path = make_tmp_dir("files-old"), displayName = "Archived", isArchived = true }
 	local prompts, chooser_labels, fetched = {}, nil, nil
 	cli.list_workspaces = function(cb)
-		cb({ ws, bot, old })
+		cb({ ws, bot, bot_child, old })
 	end
 	files.fetch_files = function(targets, cb)
 		fetched = targets
@@ -3343,15 +3344,41 @@ test("OrcaFiles chooses a workspace or bot when Neovim is not inside one", funct
 		vim.cmd.cd(make_tmp_dir("not-a-workspace"))
 		files.pick_touched_files({})
 		eq(prompts[1], "Orca files in workspace or bot")
-		eq(#chooser_labels, 2, "archived workspaces are hidden")
+		eq(#chooser_labels, 3, "archived workspaces are hidden")
 		eq(chooser_labels[1], "🤖 Slack Watch Bot", "most recently active first, bots marked")
-		eq(fetched, { bot }, "files are listed for the chosen bot")
+		eq(fetched, { bot, bot_child }, "a bot opens on its whole tree, nested workspaces included")
 		assert(prompts[2]:find("Slack Watch Bot", 1, true), "files picker is titled with the chosen bot")
 
 		prompts, fetched = {}, nil
 		files.pick_touched_files({ wt = ws })
 		eq(fetched, { ws }, "an explicit workspace skips the chooser")
 		eq(#prompts, 1)
+
+		-- The workspace or bot in focus wins over the chooser: first the Hub's selection...
+		local original_hub_wt = hub.get_worktree
+		hub.get_worktree = function()
+			return { worktreeId = "folder:bot-1" }
+		end
+		prompts, fetched = {}, nil
+		local ok_focus, focus_err = pcall(files.pick_touched_files, {})
+		hub.get_worktree = original_hub_wt
+		assert(ok_focus, focus_err)
+		eq(fetched, { bot, bot_child }, "Hub selection is matched to the full workspace record")
+		eq(#prompts, 1, "no chooser when the Hub has a workspace in focus")
+
+		prompts, fetched = {}, nil
+		files.pick_touched_files({ wt = bot, scope = "current" })
+		eq(fetched, { bot }, "an explicit scope (<C-a>) narrows a bot to its own folder")
+
+		-- ...then the workspace that holds the current file.
+		local doc = ws.path .. "/plan.md"
+		vim.fn.writefile({ "# Plan" }, doc)
+		vim.cmd.edit(vim.fn.fnameescape(doc))
+		prompts, fetched = {}, nil
+		files.pick_touched_files({})
+		eq(fetched, { ws }, "the current file's workspace is used")
+		eq(#prompts, 1)
+		vim.api.nvim_buf_delete(0, { force = true })
 	end)
 	cli.list_workspaces, vim.ui.select, files.fetch_files = original_list, original_select, original_fetch
 	vim.cmd.cd(original_cwd)
