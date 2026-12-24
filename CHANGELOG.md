@@ -4,7 +4,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-24
+
 ### Added
+
+- **What's new:** `:help orca-news` lists the main changes in each release. The Hub points to it once after an update; turn that off with `notifications.news = false`.
 
 - Review comments (`<prefix>s`, `:OrcaCommentsSend`) go to the agent in the commented file's own workspace by default, one batch per workspace. A workspace with several agents asks which; one with none falls back to its bot chat, then any chat. `:OrcaCommentsSend menu` shows the old target menu.
 

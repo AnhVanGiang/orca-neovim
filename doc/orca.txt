@@ -10,6 +10,7 @@ CONTENTS                                                      *orca-contents*
     5. Keymaps ...................................... |orca-keymaps|
     6. Batched Review Annotations ................... |orca-comments|
     7. Statusline & Healthcheck ..................... |orca-statusline|
+    8. What's New ................................... |orca-news|
 
 ==============================================================================
 1. INTRODUCTION                                                  *orca-intro*
@@ -212,5 +213,34 @@ Statusline helper for `lualine.nvim`: >lua
 Run `:checkhealth orca` to verify Neovim version, `orca` CLI, RPC socket
 status, and optional integrations (`snacks.nvim`, `diffview.nvim`, `lazygit`,
 `gh`, `glab`).                                                  *orca-health*
+
+==============================================================================
+8. WHAT'S NEW                                                      *orca-news*
+
+Keys below use the default `<leader>o` prefix. The full list is in
+CHANGELOG.md.
+
+0.5.0 ~
+
+Try these first:
+- `<leader>oc`  Open files your agents created, for the workspace or bot in
+              focus. `<C-l>` in the picker switches to another one.
+- `<leader>on`  Comment on a line or selection, then `<leader>os` sends the
+              comments to the agent in that file's workspace.
+- `H`           In a chat: hand the conversation to a new agent.
+- `@`           In a reply box: mention a file, skill or bot item.
+- `<leader>oL`  Launch an agent with the model and effort you pick.
+
+Also new:
+- `:Orca` has a sidebar with your bots and workspaces, and chats have a reply
+  box. `<C-s>` sends and `<CR>` adds a new line.
+- `:OrcaPane` opens another Orca view in the current window.
+- `<leader>o1` to `<leader>o5` jump to your frequent and pinned workspaces.
+- The tree is wider and long names stay readable.
+- Idle chats use less CPU.
+
+The Hub points here once after an update. To turn that off: >lua
+    require("orca").setup({ notifications = { news = false } })
+<
 
 vim:tw=78:ts=8:ft=help:norl:

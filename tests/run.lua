@@ -26,6 +26,7 @@ mru_mod._set_store_path(vim.fn.tempname() .. "_orca_test_mru.json")
 mru_mod.reset()
 seen_mod._set_store_path(vim.fn.tempname() .. "_orca_test_seen.json")
 seen_mod.reset()
+require("orca.news")._dir = vim.fn.tempname() .. "_orca_test_news"
 
 local passed = 0
 local failed = 0
@@ -3505,6 +3506,46 @@ test("CLI preserves structured Orca errors from nonzero exits", function()
 		return reply ~= nil
 	end))
 	eq(reply, { err = detail.message, detail = detail })
+end)
+
+test("the Hub points to :help orca-news once per release, never on a fresh install", function()
+	local news = require("orca.news")
+	local orig = { open = hub.open, notify = vim.notify, dir = news._dir, news = orca.config.notifications.news }
+	local shown = {}
+	hub.open = function() end
+	vim.notify = function(msg)
+		table.insert(shown, msg)
+	end
+	local function open_with(dir)
+		shown, news._dir = {}, dir
+		orca.open_hub()
+		orca.open_hub()
+		vim.wait(20)
+		return #shown
+	end
+	local success, err = pcall(function()
+		eq(open_with(make_tmp_dir("news-fresh")), 0, "fresh install stays quiet")
+
+		local used = make_tmp_dir("news-used")
+		vim.fn.writefile({ "{}" }, used .. "/mru.json")
+		orca.config.notifications.news = false
+		eq(open_with(used), 0, "news = false stays quiet")
+		orca.config.notifications.news = true
+		vim.fn.delete(repo_root .. "/doc/tags") -- generated file; a leftover would hide a missing rebuild
+		eq(open_with(used), 1, "existing user sees it once")
+		contains(shown[1], ":help orca-news")
+		eq(vim.fn.getcompletion("orca-news", "help"), { "orca-news" }, "the help link opens without prebuilt tags")
+		vim.fn.writefile({ "0.0.1" }, used .. "/news")
+		eq(open_with(used), 1, "next release shows it again")
+	end)
+	hub.open, vim.notify, news._dir, orca.config.notifications.news = orig.open, orig.notify, orig.dir, orig.news
+	ok(success, err)
+
+	local help = table.concat(vim.fn.readfile(repo_root .. "/doc/orca.txt"), "\n")
+	contains(help, "*orca-news*")
+	contains(help, "\n" .. news.version .. " ~\n", "help page describes the announced release")
+	local plugin = vim.json.decode(table.concat(vim.fn.readfile(repo_root .. "/orca-plugin.json"), "\n"))
+	eq(plugin.version:match("^%d+%.%d+"), news.version:match("^%d+%.%d+"), "news version matches the plugin release")
 end)
 
 -- Cleanup temp directories

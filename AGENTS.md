@@ -23,6 +23,7 @@ Single-repo dual plugin:
   - `lua/orca/comments.lua` — extmark-anchored batched code-review annotations (normal buffers + `DiffviewOpen`).
   - `lua/orca/chat.lua` — bot/agent chat reader float, session messaging, safe bracketed-paste terminal sending.
   - `lua/orca/items.lua`, `lua/orca/mrs.lua`, `lua/orca/bot.lua`, `lua/orca/files.lua` — feature modules.
+  - `lua/orca/news.lua` — one-time pointer to `:help orca-news` after an update (bump `M.version` with the help page).
   - `lua/orca/health.lua` — `:checkhealth orca`.
   - `tests/run.lua` — zero-dependency headless Neovim Lua test suite.
   - `doc/orca.txt` — vimdoc (`:help orca`).

@@ -57,6 +57,7 @@ local DEFAULT_CONFIG = {
 		only_outside_hub = false, -- set true to suppress toasts while viewing the :Orca tab
 		cooldown_ms = 3000, -- minimum interval per pane+state to avoid duplicate spam
 		item_poll_ms = 60000, -- slow background bot-item poll when focused (0 to disable)
+		news = true, -- point to :help orca-news once after an update
 	},
 	comments = {
 		sign_text = "◆",
@@ -1439,6 +1440,10 @@ end
 function M.open_hub(tab, opts)
 	opts = opts or {}
 	local hcfg = M.config.hub or {}
+	local ncfg = M.config.notifications or {}
+	if ncfg.enabled ~= false and ncfg.news ~= false then
+		require("orca.news").announce()
+	end
 	hub.open({
 		tab = tab,
 		layout = opts.layout or hcfg.layout or "tab",

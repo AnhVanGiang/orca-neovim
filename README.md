@@ -74,6 +74,7 @@ return {
       enabled = true, -- in-editor toasts on live agent status transitions (requires Orca desktop plugin push)
       on_needs_you = true,
       on_done = true,
+      news = true, -- point to `:help orca-news` once after an update
     },
     comments = {
       sign_text = "◆",
