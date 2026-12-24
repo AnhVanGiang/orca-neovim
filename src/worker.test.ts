@@ -135,13 +135,13 @@ test('resolveTreeFromPs walks multi-level git and bot folder lineage to the root
       },
       {
         worktreeId: 'wt-leaf',
-        path: '/repo/hatta-child',
+        path: '/repo/myrepo-child',
         parentWorktreeId: 'wt-mid'
       }
     ],
     'wt-leaf'
   )
-  assert.deepEqual(res, { rootId: 'folder:bot-1', targetPath: '/repo/hatta-child' })
+  assert.deepEqual(res, { rootId: 'folder:bot-1', targetPath: '/repo/myrepo-child' })
 })
 
 test('focusOther jumps to the first non-Neovim terminal in the workspace', async () => {
