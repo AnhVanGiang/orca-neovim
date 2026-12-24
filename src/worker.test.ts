@@ -87,8 +87,8 @@ test('open from a child worktree reuses the tree root nvim and calls RPC open_pa
     results: {
       'workspace.readContext': {
         workspaceId: 'child-wt',
-        branch: 'feat/MP-1154/ksa-feast-snapshots',
-        displayName: 'ksa-feast-snapshots',
+        branch: 'feat/ABC-104/daily-report-export',
+        displayName: 'daily-report-export',
         terminals: [{ id: 't-child-shell', title: 'zsh' }]
       },
       'terminal.list': {
@@ -103,7 +103,7 @@ test('open from a child worktree reuses the tree root nvim and calls RPC open_pa
   const deps = makeDeps({
     resolveTree: async () => ({
       rootId: 'folder:bot-root',
-      targetPath: '/repo/.worktree/hatta/ksa-feast-snapshots'
+      targetPath: '/repo/.worktree/myrepo/daily-report-export'
     }),
     rpcOpenPath: async (sock, path) => {
       rpcCalls.push({ sock, path })
@@ -118,7 +118,7 @@ test('open from a child worktree reuses the tree root nvim and calls RPC open_pa
   assert.equal(host.callsOf('terminal.create').length, 0)
   assert.deepEqual(host.callsOf('terminal.focus'), [{ terminalId: 't-root-nvim' }])
   assert.deepEqual(rpcCalls, [
-    { sock: socketPathFor('folder:bot-root'), path: '/repo/.worktree/hatta/ksa-feast-snapshots' }
+    { sock: socketPathFor('folder:bot-root'), path: '/repo/.worktree/myrepo/daily-report-export' }
   ])
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
