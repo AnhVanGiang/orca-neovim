@@ -272,11 +272,26 @@ test("files.parse_porcelain_z handles spaces, untracked files, renames, and skip
 	eq(map["removed.lua"], nil)
 end)
 
+test("tree names drop the branch type and ticket key before being cut at the end", function()
+	local fit = require("orca.tree").fit_tree_name
+	eq(fit("short-name", 20), "short-name")
+	eq(fit("feat/ABC-101/search-api-cache-warmup-job", 30), "search-api-cache-warmup-job")
+	eq(fit("fix--ABC-102--login-form-retry-loop", 30), "login-form-retry-loop")
+	eq(fit("[2] feat/ABC-103/realtime-metrics-dashboard", 30), "[2] realtime-metrics-dashboard")
+	eq(fit("feat/ABC-101/search-api-cache-warmup-job", 12), "search-api-…")
+	eq(fit("Realtime Metrics Dashboard", 20), "Realtime Metrics Da…")
+	eq(fit("release/2026-12", 10), "release/2…")
+end)
+
 test("chat.format_chat_entries formats messages and groups tool calls", function()
 	local lines = chat.format_chat_entries({
 		agent = "claude",
 		entries = {
 			{ kind = "message", role = "user", text = "Check this" },
+			{ kind = "tool", name = "read_file", state = "completed" },
+			{ kind = "tool", name = "Bash", state = "completed" },
+			{ kind = "tool", name = "read_file", state = "completed" },
+			{ kind = "tool", name = "Bash", state = "completed" },
 			{ kind = "tool", name = "read_file", state = "completed" },
 			{ kind = "tool", name = "run_test", state = "running" },
 			{ kind = "message", role = "assistant", text = "Line 1\nLine 2" },
@@ -285,7 +300,7 @@ test("chat.format_chat_entries formats messages and groups tool calls", function
 	local joined = table.concat(lines, "\n")
 	contains(joined, "## 👤 You")
 	contains(joined, "Check this")
-	contains(joined, "> 🔧 _Tools: read_file, run_test (running)_")
+	contains(joined, "> 🔧 _Tools: read_file ×3, Bash ×2, run_test (running)_")
 	contains(joined, "## ✨ Claude")
 	contains(joined, "Line 2")
 

@@ -17,7 +17,7 @@ local DEFAULT_CONFIG = {
 	hub = {
 		layout = "tab", -- "tab" | "float"
 		sidebar = true, -- 2-pane Orca GUI layout with left bots/workspaces tree (toggle with S or <C-b>)
-		sidebar_width = 32, -- columns for left tree sidebar
+		sidebar_width = "auto", -- left tree columns; "auto" = 15% of the screen, 32-48
 		usage_bar = true, -- dedicated 1-line bottom agent rate-limits & usage statusbar in :Orca
 		collapse_workspaces = true, -- start with the WORKSPACES worktree section collapsed (toggle with W)
 		poll_interval_ms = 10000, -- background CLI status sync while :Orca is in the current tab (push events cover live changes)
@@ -1443,7 +1443,7 @@ function M.open_hub(tab, opts)
 		tab = tab,
 		layout = opts.layout or hcfg.layout or "tab",
 		sidebar = opts.sidebar ~= nil and opts.sidebar or (hcfg.sidebar == false and false or nil),
-		sidebar_width = opts.sidebar_width or hcfg.sidebar_width or 32,
+		sidebar_width = opts.sidebar_width or hcfg.sidebar_width,
 		usage_bar = opts.usage_bar ~= nil and opts.usage_bar or (hcfg.usage_bar ~= false),
 		collapse_workspaces = opts.collapse_workspaces,
 		poll_interval_ms = opts.poll_interval_ms or hcfg.poll_interval_ms or 10000,
@@ -1463,8 +1463,8 @@ function M.toggle_sidebar(opts)
 		return hub.toggle_sidebar()
 	end
 	local w = (opts and opts.width)
-		or (M.config.worktrees and M.config.worktrees.sidebar_width)
-		or (M.config.hub and M.config.hub.sidebar_width)
+		or tonumber(M.config.worktrees and M.config.worktrees.sidebar_width)
+		or tonumber(M.config.hub and M.config.hub.sidebar_width)
 		or 28
 	return sidebar.toggle(vim.tbl_extend("force", { width = w }, opts or {}))
 end

@@ -232,26 +232,7 @@ local function trunc_display(str, max_w)
 	return pad_display(chars, max_w)
 end
 
---- Middle-truncate long branch/workspace names (`feat/AP-370/find-skills` -> `feat/…find-skills`)
---- so sibling branches sharing a prefix remain distinguishable at 32 columns.
-local function fit_tree_name(str, max_w)
-	local s = tostring(str or "")
-	if max_w <= 0 then
-		return ""
-	end
-	if vim.fn.strdisplaywidth(s) <= max_w then
-		return s
-	end
-	if max_w <= 6 then
-		return vim.fn.strcharpart(s, 0, math.max(1, max_w - 1)) .. "…"
-	end
-	local total_chars = vim.fn.strchars(s)
-	local keep_tail = math.floor((max_w - 1) * 0.65)
-	local keep_head = math.max(1, (max_w - 1) - keep_tail)
-	local head = vim.fn.strcharpart(s, 0, keep_head)
-	local tail = vim.fn.strcharpart(s, math.max(0, total_chars - keep_tail), keep_tail)
-	return head .. "…" .. tail
-end
+local fit_tree_name = tree_mod.fit_tree_name
 
 -- Track active singleton hub instance and session-level sidebar/fold preferences.
 local active_hub = nil
@@ -509,7 +490,9 @@ function M.open(opts)
 		sidebar_pref = saved_sidebar_open
 	end
 	local sidebar_enabled = layout == "tab" and sidebar_pref ~= false
-	local sidebar_width = math.max(24, math.min(52, tonumber(opts.sidebar_width) or 32))
+	-- "auto" (default) gives the tree 15% of the screen, 32-48 columns.
+	local sidebar_width = tonumber(opts.sidebar_width) and math.max(24, math.min(52, tonumber(opts.sidebar_width)))
+		or math.max(32, math.min(48, math.floor(vim.o.columns * 0.15)))
 	local poll_interval_ms = math.max(2000, tonumber(opts.poll_interval_ms) or 8000)
 	local has_deep_link = opts.workspace_id ~= nil or opts.bot_name ~= nil or opts.node_id ~= nil or opts.session_id ~= nil
 	local initial_focus = opts.focus

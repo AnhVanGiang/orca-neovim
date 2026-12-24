@@ -62,7 +62,7 @@ return {
     hub = {
       layout = "tab", -- "tab" | "float"
       sidebar = true, -- 2-pane Orca GUI sidebar tree (toggle with S or <C-b>)
-      sidebar_width = 32,
+      sidebar_width = "auto", -- tree columns: "auto" = 15% of the screen (32-48), or a number
       collapse_workspaces = true, -- W toggles WORKSPACES in either sidebar. Set false to start expanded.
     },
     worktrees = {

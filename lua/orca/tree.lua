@@ -1119,11 +1119,37 @@ function M.ensure_highlights()
 	end
 end
 
+local BRANCH_TYPES = { feat = true, feature = true, fix = true, hotfix = true, chore = true, ci = true, docs = true, refactor = true, test = true, perf = true }
+
+--- Drop a branch type and ticket key (`feat/ABC-101/`, `fix--ABC-102--`) from a
+--- label, keeping a leading `[n] ` quick-jump index.
+local function strip_branch_prefix(s)
+	local idx, rest = s:match("^(%[%d+%] )(.*)$")
+	if not idx then
+		idx, rest = "", s
+	end
+	local kind, after = rest:match("^(%l+)/(.+)$")
+	if not kind then
+		kind, after = rest:match("^(%l+)%-%-(.+)$")
+	end
+	if kind and BRANCH_TYPES[kind] then
+		rest = after
+	end
+	rest = rest:gsub("^%u+%-%d+/", "", 1):gsub("^%u+%-%d+%-%-", "", 1)
+	return rest ~= "" and (idx .. rest) or s
+end
+
+--- Fit a tree label to `max_w` columns: full name when it fits, else drop the
+--- branch prefix and ticket key, then cut the end.
 local function fit_tree_name(s, max_w)
 	local clean = tostring(s or ""):gsub("[\r\n]+", " ")
 	if max_w <= 1 then
 		return ""
 	end
+	if vim.fn.strdisplaywidth(clean) <= max_w then
+		return clean
+	end
+	clean = strip_branch_prefix(clean)
 	if vim.fn.strdisplaywidth(clean) <= max_w then
 		return clean
 	end
@@ -1140,6 +1166,8 @@ local function fit_tree_name(s, max_w)
 	end
 	return table.concat(out) .. "…"
 end
+
+M.fit_tree_name = fit_tree_name
 
 --- Render tree rows into buffer lines, extmark highlight descriptors, and 1-based line->row lookup.
 function M.render_lines(rows, opts)

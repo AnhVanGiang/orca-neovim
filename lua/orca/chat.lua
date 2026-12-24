@@ -1722,7 +1722,20 @@ local function format_chat_entries(res, opts)
 		if #tools == 0 then
 			return
 		end
-		table.insert(lines, "> 🔧 _Tools: " .. table.concat(tools, ", ") .. "_")
+		-- Repeats collapse to `Bash ×3`, in first-use order.
+		local order, counts = {}, {}
+		for _, t in ipairs(tools) do
+			if not counts[t] then
+				table.insert(order, t)
+			end
+			counts[t] = (counts[t] or 0) + 1
+		end
+		for i, t in ipairs(order) do
+			if counts[t] > 1 then
+				order[i] = t .. " ×" .. counts[t]
+			end
+		end
+		table.insert(lines, "> 🔧 _Tools: " .. table.concat(order, ", ") .. "_")
 		table.insert(lines, "")
 		tools = {}
 	end
